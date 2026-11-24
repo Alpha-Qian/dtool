@@ -1,3 +1,7 @@
+//!集中下载区间管理
+//!
+
+
 use std::num::NonZero;
 
 use compio::fs::File;
@@ -7,12 +11,13 @@ use std::ops::{Index, IndexMut};
 
 struct DownloadTasks {
     tasks: Slab<SliceRange>,
-    file: File,
+    file_index: usize,
 }
 
 struct SliceRange {
     remain: NonZero<u64>,
     end: u64,
+    // handle_index: usize,
 }
 
 impl DownloadTasks {

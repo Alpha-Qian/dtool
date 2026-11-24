@@ -2,8 +2,101 @@ use std::io::Write;
 use compio::{
     buf::BufResult, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, net::TcpStream,
 };
+use httparse::Response;
+use httparse::Header
+
+use httparse::Header;
+
+/// Content-Range: bytes <start>-<end>/<total|*>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    /// `None` 表示服务器返回的是 `*`(总长度未知)
+    pub total: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResponseMeta<'a> {
+    pub content_length: Option<u64>,
+    /// Accept-Ranges 含有 `bytes`
+    pub accept_ranges: bool,
+    pub content_range: Option<ContentRange>,
+    pub etag: Option<&'a [u8]>,
+    pub last_modified: Option<&'a [u8]>,
+}
+
+impl<'a> ResponseMeta<'a> {
+    pub fn range_total(&self) -> Option<u64> {
+        self.content_range?.total
+    }
+
+    pub fn from_headers(headers: &[Header<'a>]) -> Self {
+        let mut meta = Self::default();
+
+        for h in headers {
+            let name = h.name;
+            let value = h.value;
+            let eq = str::eq_ignore_ascii_case;
+
+            if eq(name, "content-length") {
+                if meta.content_length.is_none() {
+                    meta.content_length = parse_u64(value);
+                }
+            } else if eq(name, "accept-ranges") {
+                // 可能是 "bytes" / "none" / "bytes, foo"
+                if value
+                    .split(|&b| b == b',')
+                    .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"bytes"))
+                {
+                    meta.accept_ranges = true;
+                }
+            } else if eq(name, "content-range") {
+                if meta.content_range.is_none() {
+                    meta.content_range = parse_content_range(value);
+                }
+            } else if eq(name, "etag") {
+                meta.etag.get_or_insert(value.trim_ascii());
+            } else if eq(name, "last-modified") {
+                meta.last_modified.get_or_insert(value.trim_ascii());
+            }
+        }
+
+        meta
+    }
+}
+
+fn parse_u64(v: &[u8]) -> Option<u64> {
+    std::str::from_utf8(v.trim_ascii()).ok()?.parse().ok()
+}
+
+fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
+    let s = std::str::from_utf8(v).ok()?.trim();
+    let rest = s.strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+
+    // "bytes */1234"(416 响应)里 range 是 "*",这里会返回 None
+    let (start, end) = range.trim().split_once('-')?;
+    Some(ContentRange {
+        start: start.trim().parse().ok()?,
+        end: end.trim().parse().ok()?,
+        total,
+    })
+}
 
 
+
+
+
+
+
+
+// ============================
 #[compio::main]
 async fn main() -> std::io::Result<()> {
     let mut stream = TcpStream::connect("example.com:80").await?;

@@ -7,13 +7,16 @@ edition = "2024"
 #命令行解析
 clap = { version = "4.6.7", features = ["derive"] }
 #完成式异步运行时/
-compio = { version = "0.19.2", features = ["macros", "fs", "bytes"] }
+compio = { version = "0.19.2", features = ["macros", "fs", "bytes", "net"] }
 futures = "0.3.34"
 #数据结构
 slab = "0.4.12"
-wreq = { version = "0.16", features = ["compio-rt", "stream"] }
+
+
+#wreq = { version = "0.16", features = ["compio-rt", "stream"] }
 
 
 httparse = "1.10.1"
 http = "1.5.0"
 smallvec = "1.16.5"
+thiserror = "2.0.21"

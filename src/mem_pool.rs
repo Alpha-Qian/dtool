@@ -1,4 +1,5 @@
 //! 缓冲区复用池
+//! (大内存分配器)
 use core::ptr::NonNull;
 use core::slice;
 use std::iter;
@@ -129,7 +130,7 @@ impl MemPool {
 pub fn get_4k_page(cap: usize) -> Mem{
     let page_num = (cap + 4093) / 4096;
     let v = Vec::<Page4K>::with_capacity(page_num);
-    let v = unsafe {Vec::from_parts(v.as_ptr(), 0, page_num * 4096) }
+    let v = unsafe { Vec::from_parts(v.as_ptr(), 0, page_num * 4096) };
     vec_to_mem(v)
 }
 
@@ -163,7 +164,7 @@ fn check_4k_align(buffer: Vec<u8>) {
     assert!(buffer.len() / 4096 == 0)
 }
 
-//!强制用4K大小分配的Vec<u8>
+// 强制用4K大小分配的Vec<u8>
 
 use compio::buf::{IoBuf, IoBufMut};
 
