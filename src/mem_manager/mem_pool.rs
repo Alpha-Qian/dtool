@@ -3,7 +3,7 @@
 use core::ptr::NonNull;
 use core::slice;
 use std::iter;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 
 use compio::buf::{IoBuf, IoBufMut};
 pub type Mem = Box<[MaybeUninit<u8>]>;
@@ -11,18 +11,26 @@ pub type Mem = Box<[MaybeUninit<u8>]>;
 ///空闲的内存池
 pub(crate) struct MemPool {
     inner: Vec<Box<[MaybeUninit<u8>]>>,
+    total_len: usize,
+    // page_len: usize,
 }
 
 impl MemPool {
     pub fn new() -> Self {
-        Self { inner: Vec::new() }
+        Self {
+            inner: Vec::new(),
+            total_len: 0,
+        }
     }
 
     pub fn new_with_capacity(buffer_num: usize, buffer_size: usize) -> Self {
         let inner = iter::repeat_with(|| Vec::with_capacity(buffer_size))
             .take(buffer_num)
             .collect();
-        Self { inner }
+        Self {
+            inner,
+            total_len: buffer_num * buffer_size,
+        }
     }
 
     pub fn new_buffer(&mut self) -> Vec<u8> {
@@ -118,23 +126,27 @@ impl MemPool {
         })
     }
 
-    // pub fn inner_raw(&self) -> &Vec<Vec<u8>> {
-    //     &self.inner
-    // }
-    //
-    // pub fn inner_raw_mut(&mut self) -> &mut Vec<Vec<u8>> {
-    //     &mut self.inner
-    // }
+    pub fn drain_exact(&mut self, len: usize) -> impl Iterator<Item = Box<[MaybeUninit<u8>]>> {
+        iter::from_fn(move || {
+            let last = self.inner.last()?;
+            if self.total_len < len + last.len() {
+                return None;
+            }
+            return Some(self.inner.pop());
+        })
+    }
+
+    pub fn reserve_exact(&mut self, len: usize) {
+        self.drain_exact(len).for_each(|_| {});
+    }
 }
 
-pub fn get_4k_page(cap: usize) -> Mem{
+pub fn get_4k_page(cap: usize) -> Mem {
     let page_num = (cap + 4093) / 4096;
     let v = Vec::<Page4K>::with_capacity(page_num);
     let v = unsafe { Vec::from_parts(v.as_ptr(), 0, page_num * 4096) };
     vec_to_mem(v)
 }
-
-
 
 pub(crate) fn mem_to_vec(mem: Box<[MaybeUninit<u8>]>) -> Vec<u8> {
     let (ptr, alloc) = Box::into_non_null_with_allocator(mem);
@@ -151,13 +163,9 @@ pub(crate) fn vec_to_mem(v: Vec<u8>) -> Box<[MaybeUninit<u8>]> {
     unsafe { Box::from_non_null_in(slice, alloc) }
 }
 
-
-
-
 #[repr(transparent, align(4096))]
 #[derive(Clone)]
 pub struct Page4K(pub [MaybeUninit<u8>; 4096]);
-
 
 fn check_4k_align(buffer: Vec<u8>) {
     assert!(buffer.as_ptr() as usize / 4096 == 0);
@@ -176,6 +184,7 @@ impl IoBuf for PagedBuffer {
         self.0.as_init()
     }
 }
+use compio::buf::{ReserveError, ReserveExactError};
 
 impl IoBufMut for PagedBuffer {
     fn as_uninit(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
@@ -191,6 +200,4 @@ impl IoBufMut for PagedBuffer {
         let need_capacity = (self.0.len() + len + 4095) / 4096 * 4096;
         <Vec<u8> as IoBufMut>::reserve_exact(self.0, need_capacity - self.0.capacity())
     }
-
-    
 }

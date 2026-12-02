@@ -1,14 +1,15 @@
-use std::cell::UnsafeCell;
-use std::io::{self, Write as _};
+//! http客户端实现
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http::{HeaderName, HeaderValue, Uri};
 use httparse::{EMPTY_HEADER, Header, Response as RawResponse, Status};
 
-use crate::handle_slab::{HandleClient, WriteChannel};
-use crate::mem_pool::MemPool;
-use crate::write_client::WriteClient;
+use std::cell::UnsafeCell;
+use std::io::{self, Write as _};
+
+use crate::handle_client::{HandleClient, WriteChannel};
+use crate::mem_manager::mem_pool::MemPool;
 
 const MAX_HEADERS: usize = 64;
 const READ_CHUNK: usize = 8 * 1024;
@@ -41,7 +42,7 @@ impl From<httparse::Error> for H1Error {
 // ───────────────────────── 请求 ─────────────────────────
 
 /// 向未完成的response缓冲区追加一行 `name: value\r\n`
-fn put_header(buf: &mut Vec<u8>, name: &HeaderName, value: &HeaderValue) {
+pub(crate) fn put_header(buf: &mut Vec<u8>, name: &HeaderName, value: &HeaderValue) {
     let n = name.as_str().as_bytes();
     let v = value.as_bytes();
 
@@ -53,7 +54,10 @@ fn put_header(buf: &mut Vec<u8>, name: &HeaderName, value: &HeaderValue) {
 }
 
 ///构造请求缓冲区
-fn build_request(url: &Uri, extra: &[(HeaderName, HeaderValue)]) -> Result<Vec<u8>, H1Error> {
+pub(crate) fn build_request(
+    url: &Uri,
+    extra: &[(HeaderName, HeaderValue)],
+) -> Result<Vec<u8>, H1Error> {
     let host = url.host().ok_or(H1Error::InvalidUrl)?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
 
@@ -72,7 +76,7 @@ fn build_request(url: &Uri, extra: &[(HeaderName, HeaderValue)]) -> Result<Vec<u
 }
 
 /// 向流发送 GET 请求
-pub async fn send_request<St>(
+pub(crate) async fn send_request<St>(
     stream: &mut St,
     url: &Uri,
     extra: &[(HeaderName, HeaderValue)],
@@ -90,7 +94,7 @@ where
 
 /// 读取直到响应头完整，返回头部长度（`\r\n\r\n` 之后的位置）。
 /// 多读到的 body 字节留在 `buf[head_len..]`。
-async fn read_head<St>(stream: &mut St, buf: &mut Vec<u8>) -> Result<usize, H1Error>
+pub(crate) async fn read_head<St>(stream: &mut St, buf: &mut Vec<u8>) -> Result<usize, H1Error>
 where
     St: AsyncRead + Unpin,
 {
@@ -118,7 +122,7 @@ where
 // ───────────────────────── 重定向 ─────────────────────────
 
 /// 处理 Location：绝对 URL 直接用，"/path?query" 沿用当前的 scheme+authority
-fn resolve_location(base: &Uri, value: &[u8]) -> Result<Uri, H1Error> {
+pub(crate) fn resolve_location(base: &Uri, value: &[u8]) -> Result<Uri, H1Error> {
     let loc = Uri::try_from(value).map_err(|_| H1Error::BadResponse)?;
     if loc.scheme().is_some() {
         return Ok(loc);
@@ -127,8 +131,6 @@ fn resolve_location(base: &Uri, value: &[u8]) -> Result<Uri, H1Error> {
     parts.path_and_query = loc.into_parts().path_and_query;
     Uri::from_parts(parts).map_err(|_| H1Error::BadResponse)
 }
-
-
 
 /// 直到获取非重定向响应。
 ///
@@ -213,13 +215,16 @@ pub fn delete_response_head(
     let body = mem_pool.new_buffer();
     body.extend_from_slice(&response[body_start..]);
     mem_pool.recycle_buffer(response);
-    return body
+    return body;
 }
 
-/// 只是将下载字节发送集中写入缓冲区（骨架，待补全）
 ///
-/// Safety: 调用者保证同一时刻没有其他对 `mem_pool` 的可变引用
-pub async fn read_stream<St>(
+/// Safety:
+///   调用者保证同一时刻没有其他对 `mem_pool`参数的可变引用
+///
+///
+///
+pub async fn read_stream_aligned<St>(
     mem_pool: &UnsafeCell<MemPool>,
     stream: &mut St,
     handle_index: usize,
@@ -231,19 +236,27 @@ where
 {
     loop {
         let buf = unsafe { &mut *mem_pool.get() }.new_buffer();
+
+        // 写入到取出的缓冲区中
         let BufResult(res, buf) = stream.read_exact(buf).await;
         res?;
 
         unsafe {
-
+            // WARNING: unsafe
+            // 通常只会在末尾写入垃圾数据，但是会截断
             buf.set_len((buf.len() + 4093) / 4096 * 4096);
 
+            // 从unsafe cell中取出
             let handle_client = handle_client.as_mut_unchecked();
             let write_channel = write_channel.as_mut_unchecked();
             let handle = &mut handle_client.handlers[handle_index];
 
+            debug_assert_eq!(handle.position % 4096, 0);
+
+            // 推送缓冲区到向量缓冲区中
             handle.push_buffer(buf);
 
+            // 需要刷新这唤醒
             if handle.total_len > write_channel.suggest_flush_size {
                 write_channel.flush_quene.push(handle_index);
                 write_channel.wake_write_executer();
@@ -252,24 +265,19 @@ where
     }
 }
 
-/// 
-pub async fn first_stream<St>(url: &Uri, socket: impl FnMut(Uri) -> St) -> (St, Vec<u8>, Uri, )
-where 
+/// 对首个块拷贝到4K对齐的地址
+pub async fn align_body_stream(
+    part_response: Vec<u8>,
+    body_start: usize,
+    mem_pool: &mut MemPool,
+) -> Vec<u8> {
+    let new_page = mem_pool.new_buffer();
+}
+
+///
+pub async fn first_stream<St>(url: &Uri, socket: impl FnMut(Uri) -> St) -> (St, Vec<u8>, Uri)
+where
     St: AsyncReadExt + AsyncWriteExt,
 {
     todo!()
 }
-
-/// 对首个块拷贝到4K对齐的地址
-/// 只会读取
-pub fn copy_to_4k_align_mem(response: Vec<u8>, body_start: usize, mem_poll: &mut MemPool) -> Vec<u8> {
-    let new_page = mem_poll.new_buffer();
-    unsafe {
-        s
-    }
-}
-
-
-
-
-

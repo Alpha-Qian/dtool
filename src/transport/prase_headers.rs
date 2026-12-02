@@ -3,7 +3,6 @@ use compio::{
     buf::BufResult, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, net::TcpStream,
 };
 use httparse::Response;
-use httparse::Header
 
 use httparse::Header;
 
@@ -92,7 +91,8 @@ fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
 
 
 
-
+// TODO:仅在明确拒绝时返回None
+fn check_if_not_allow_range(meta: ResponseMeta) -> bool {todo!()}
 
 
 

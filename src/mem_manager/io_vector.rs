@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::mem::swap;
 
-use compio::fs::File;
 use compio::buf::{IoBuf, IoVectoredBuf};
+use compio::fs::File;
 use compio::io::{AsyncWriteAt, AsyncWriteAtExt};
 use slab::Slab;
 
@@ -12,12 +12,10 @@ type FileSlab = Slab<File>;
 type FileIndex = usize;
 
 /// 实现了IoVectorBuf直接传给Compio VectorWrite的写入原语
-struct IoVector{
+struct IoVector {
     buffers: Vec<Vec<u8>>,
     len: usize,
 }
-
-
 
 impl IoVectoredBuf for IoVector {
     fn iter_slice(&self) -> impl Iterator<Item = &[u8]> {

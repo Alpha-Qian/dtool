@@ -20,8 +20,6 @@ pub struct WriteHandle{
     // TaskSlab中的索引
     pub(crate) task_index: usize,
 
-    //FileSlab中的索引
-    pub(crate) file_index: FileIndex,
 
     //在文件中的写入位置
     pub(crate) position: i64,
@@ -29,9 +27,12 @@ pub struct WriteHandle{
 
     //可直接用向量化写入的字段
     pub(crate) vector_iobuf: Vec<Vec<u8>>,
+
+    // WARNING: 弃用，改为写入者关闭时自行刷新
+    // true: 网络字节流写入者已被关闭，刷新完缓冲区即可关闭
+    // pub(crate) writer_closed: bool,
 }
 
-// type WriteAlready = Vec<BufferIndex>;
 
 
 /// 地址稳定的集中写入管理器，便于下载协程和写入协程同时访问
@@ -52,10 +53,10 @@ pub struct WriteChannel {
 
     /// Some代表写入器处于休眠状态
     pub(crate) writer_waker: Option<Waker>
-
     // pub(crate) command: ExecuteCommand,
 }
 
+/// 
 pub enum ExecuteCommand {
     FlushEnough,
     FlushAll,
@@ -108,7 +109,7 @@ impl WriteChannel {
     /// safety:
     ///   
     /// 由写入执行者调用，等待字段中的waker唤醒
-    pub unsafe async fn wait_on_channel(this: &UnsafeCell<Self>) {
+    pub async unsafe  fn wait_on_channel(this: &UnsafeCell<Self>) {
         let yielded = false;
 
         std::future::poll_fn(|cx| {
@@ -137,10 +138,12 @@ impl WriteChannel {
 }
 
 impl WriteHandle {
-    pub(crate) fn new(fileindex: FileIndex) -> Self {
+    pub(crate) fn new(position: i64, task_index: usize) -> Self {
         Self {
-            file_index,
+            task_index,
             vector_iobuf: Vec::new(),
+            position,
+            total_len: 0,
         }
     }
 
@@ -150,14 +153,13 @@ impl WriteHandle {
     }
 
     pub(crate) fn write_advance(&mut self) -> Vec<Vec<u8>> {
-        self.position += self.total_len;
+        self.position += self.total_len as i64;
         self.total_len = 0;
         let t = Vec::new();
         swap(&mut self.vector_iobuf, &mut t);
         return t
     }
 
-    // pub(crate) fn 
 }
 
 
