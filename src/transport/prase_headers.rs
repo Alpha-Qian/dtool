@@ -1,68 +1,142 @@
-use std::io::Write;
-use compio::{
-    buf::BufResult, io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, net::TcpStream,
-};
-use httparse::Response;
+//! HTTP/1.1 响应头元数据解析（`Content-Length`、`Accept-Ranges`、`Content-Range`、`ETag`、`Last-Modified`、`Content-Disposition`、`Transfer-Encoding`）。
 
+use http::Uri;
 use httparse::Header;
 
-/// Content-Range: bytes <start>-<end>/<total|*>
+/// `Content-Range: bytes <start>-<end>/<total|*>` 解析结果（闭区间 `[start, end]`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentRange {
     pub start: u64,
     pub end: u64,
-    /// `None` 表示服务器返回的是 `*`(总长度未知)
+    /// `None` 表示服务器返回的是 `*`（总长度未知）
     pub total: Option<u64>,
 }
 
+/// 从单次 HTTP/1.1 响应头集合中提取的结构化元数据。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ResponseMeta<'a> {
     pub content_length: Option<u64>,
-    /// Accept-Ranges 含有 `bytes`
+    /// 是否检测到非法或数值冲突的 `Content-Length` 头（防 HTTP 报文歧义）
+    pub invalid_content_length: bool,
+    /// `Accept-Ranges` 含有 `bytes`
     pub accept_ranges: bool,
+    /// `Accept-Ranges` 显式声明为 `none`
+    pub accept_ranges_none: bool,
     pub content_range: Option<ContentRange>,
+    /// `416` 等响应中 `Content-Range: bytes */<total>` 携带的完整资源总长度
+    pub unsatisfied_range_total: Option<u64>,
+    /// `Transfer-Encoding` 中包含 `chunked`
+    pub transfer_encoding_chunked: bool,
+    /// `Connection` 响应头中包含 `close`（表示对端不维持 Keep-Alive）
+    pub connection_close: bool,
     pub etag: Option<&'a [u8]>,
     pub last_modified: Option<&'a [u8]>,
+    pub location: Option<&'a [u8]>,
+    /// 从 `Content-Disposition` 提取并清洗后的安全建议文件名
+    pub file_name: Option<String>,
 }
 
 impl<'a> ResponseMeta<'a> {
+    /// 获取响应建议的安全文件名。
+    pub fn file_name(&self) -> Option<&str> {
+        self.file_name.as_deref()
+    }
+
+    /// 从 `Content-Range` 中获取完整文件总长度（若服务器返回具体数值）。
     pub fn range_total(&self) -> Option<u64> {
         self.content_range?.total
     }
 
+    /// 是否被服务器显式声明禁止分段请求（`Accept-Ranges: none`）。
+    pub fn explicitly_rejects_range(&self) -> bool {
+        self.accept_ranges_none && !self.accept_ranges
+    }
+
+    /// 一次遍历响应头切片并提取所有关键元数据。
     pub fn from_headers(headers: &[Header<'a>]) -> Self {
         let mut meta = Self::default();
 
         for h in headers {
             let name = h.name;
             let value = h.value;
-            let eq = str::eq_ignore_ascii_case;
 
-            if eq(name, "content-length") {
-                if meta.content_length.is_none() {
-                    meta.content_length = parse_u64(value);
+            if name.eq_ignore_ascii_case("content-length") {
+                for token in value.split(|&b| b == b',') {
+                    match parse_u64(token) {
+                        Some(v) => match meta.content_length {
+                            None => meta.content_length = Some(v),
+                            Some(prev) if prev == v => {}
+                            Some(_) => {
+                                meta.invalid_content_length = true;
+                                meta.content_length = None;
+                            }
+                        },
+                        None => {
+                            meta.invalid_content_length = true;
+                            meta.content_length = None;
+                        }
+                    }
                 }
-            } else if eq(name, "accept-ranges") {
+            } else if name.eq_ignore_ascii_case("accept-ranges") {
                 // 可能是 "bytes" / "none" / "bytes, foo"
+                for token in value.split(|&b| b == b',') {
+                    let t = token.trim_ascii();
+                    if t.eq_ignore_ascii_case(b"bytes") {
+                        meta.accept_ranges = true;
+                    } else if t.eq_ignore_ascii_case(b"none") {
+                        meta.accept_ranges_none = true;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("content-range") {
+                if meta.content_range.is_none() {
+                    if let Some(cr) = parse_content_range(value) {
+                        meta.content_range = Some(cr);
+                    } else if meta.unsatisfied_range_total.is_none() {
+                        meta.unsatisfied_range_total = parse_unsatisfied_content_range(value);
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 if value
                     .split(|&b| b == b',')
-                    .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"bytes"))
+                    .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"chunked"))
                 {
-                    meta.accept_ranges = true;
+                    meta.transfer_encoding_chunked = true;
                 }
-            } else if eq(name, "content-range") {
-                if meta.content_range.is_none() {
-                    meta.content_range = parse_content_range(value);
+            } else if name.eq_ignore_ascii_case("connection") {
+                if value
+                    .split(|&b| b == b',')
+                    .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"close"))
+                {
+                    meta.connection_close = true;
                 }
-            } else if eq(name, "etag") {
+            } else if name.eq_ignore_ascii_case("etag") {
                 meta.etag.get_or_insert(value.trim_ascii());
-            } else if eq(name, "last-modified") {
+            } else if name.eq_ignore_ascii_case("last-modified") {
                 meta.last_modified.get_or_insert(value.trim_ascii());
+            } else if name.eq_ignore_ascii_case("location") {
+                meta.location.get_or_insert(value.trim_ascii());
+            } else if name.eq_ignore_ascii_case("content-disposition")
+                && meta.file_name.is_none()
+            {
+                meta.file_name = parse_content_disposition_filename(value);
             }
+        }
+
+        // RFC 9112：若同时出现 Transfer-Encoding: chunked 与 Content-Length，忽略 Content-Length
+        if meta.transfer_encoding_chunked {
+            meta.content_length = None;
+        }
+        if meta.invalid_content_length {
+            meta.content_length = None;
         }
 
         meta
     }
+}
+
+/// 仅当服务器通过 `Accept-Ranges: none` 明确拒绝分段时返回 `true`。
+pub fn check_if_not_allow_range(meta: &ResponseMeta<'_>) -> bool {
+    meta.explicitly_rejects_range()
 }
 
 fn parse_u64(v: &[u8]) -> Option<u64> {
@@ -71,7 +145,11 @@ fn parse_u64(v: &[u8]) -> Option<u64> {
 
 fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
     let s = std::str::from_utf8(v).ok()?.trim();
-    let rest = s.strip_prefix("bytes")?.trim_start();
+    let rest = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("bytes") {
+        s[5..].trim_start()
+    } else {
+        return None;
+    };
     let (range, total) = rest.split_once('/')?;
 
     let total = match total.trim() {
@@ -79,61 +157,260 @@ fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
         t => Some(t.parse().ok()?),
     };
 
-    // "bytes */1234"(416 响应)里 range 是 "*",这里会返回 None
+    // "bytes */1234"（416 响应）里 range 是 "*"，这里返回 None
     let (start, end) = range.trim().split_once('-')?;
-    Some(ContentRange {
-        start: start.trim().parse().ok()?,
-        end: end.trim().parse().ok()?,
-        total,
-    })
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    Some(ContentRange { start, end, total })
 }
 
+/// 解析 `416` 响应中的 `Content-Range: bytes */<total>`，提取完整文件总长度。
+fn parse_unsatisfied_content_range(v: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(v).ok()?.trim();
+    let rest = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("bytes") {
+        s[5..].trim_start()
+    } else {
+        return None;
+    };
+    let (range, total) = rest.split_once('/')?;
+    if range.trim() != "*" {
+        return None;
+    }
+    total.trim().parse().ok()
+}
 
+/// 解析 `Content-Disposition` 中的 `filename*`（RFC 5987）或 `filename`，并做安全路径清洗。
+fn parse_content_disposition_filename(v: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(v).ok()?;
+    let mut fallback: Option<String> = None;
 
+    for part in s.split(';').skip(1) {
+        let part = part.trim();
+        let Some((k, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = raw_val.trim();
 
-// TODO:仅在明确拒绝时返回None
-fn check_if_not_allow_range(meta: ResponseMeta) -> bool {todo!()}
-
-
-
-// ============================
-#[compio::main]
-async fn main() -> std::io::Result<()> {
-    let mut stream = TcpStream::connect("example.com:80").await?;
-
-    // 1. 构造请求：Vec<u8> 实现了 io::Write
-    let mut req = Vec::with_capacity(512);
-    write!(req, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n")?;
-
-    // 2. 发送：所有权移交，完成后原样还回
-    let BufResult(res, mut req) = stream.write_all(req).await;
-    res?;
-    req.clear(); // 还回来的 buffer 可以清空后复用，下个请求不用重新分配
-
-    // 3. 读取响应并用 httparse 解析
-    let mut buf = Vec::with_capacity(8192);
-    loop {
-        if buf.capacity() - buf.len() < 1024 {
-            buf.reserve(4096); // read 写入的是 Vec 的剩余容量
-        }
-        let BufResult(res, b) = stream.read(buf).await;
-        buf = b;
-        if res? == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-
-        // headers 数组借用 buf，所以每轮重新创建
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut resp = httparse::Response::new(&mut headers);
-        match resp.parse(&buf) {
-            Ok(httparse::Status::Complete(head_len)) => {
-                println!("status = {:?}, 头部 {} 字节", resp.code, head_len);
-                // body 从 buf[head_len..] 开始，按 Content-Length 或 chunked 继续读
-                break;
+        if key.eq_ignore_ascii_case("filename*") {
+            // 格式示例：UTF-8''hello%20world.bin 或 "UTF-8''hello.bin"
+            let unquoted = val.trim_matches('"');
+            let (charset_ok, encoded) = match unquoted.split_once("''") {
+                Some((charset, rest)) => {
+                    let cs = charset.trim();
+                    let ok = cs.is_empty()
+                        || cs.eq_ignore_ascii_case("utf-8")
+                        || cs.eq_ignore_ascii_case("utf8")
+                        || cs.eq_ignore_ascii_case("us-ascii")
+                        || cs.eq_ignore_ascii_case("ascii");
+                    (ok, rest)
+                }
+                None => (true, unquoted),
+            };
+            if charset_ok
+                && let Some(decoded) = percent_decode_utf8(encoded)
+                && let Some(clean) = sanitize_filename(&decoded)
+            {
+                return Some(clean);
             }
-            Ok(httparse::Status::Partial) => continue,
-            Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        } else if key.eq_ignore_ascii_case("filename") && fallback.is_none() {
+            let unquoted = val.trim_matches('"');
+            if let Some(clean) = sanitize_filename(unquoted) {
+                fallback = Some(clean);
+            }
         }
     }
-    Ok(())
+
+    fallback
+}
+
+/// 从 URL 路径末尾推导安全文件名。
+pub fn infer_filename_from_uri(uri: &Uri) -> Option<String> {
+    let path = uri.path();
+    let segment = path.rsplit('/').find(|s| !s.is_empty())?;
+    let decoded = percent_decode_utf8(segment).unwrap_or_else(|| segment.to_string());
+    sanitize_filename(&decoded)
+}
+
+/// 过滤路径穿越、路径分隔符与 Windows 非法字符，返回安全单层文件名。
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    // 仅取路径分隔符之后的最末段，杜绝 "../../etc/passwd" 或 "C:\evil.exe"
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        return Some(format!("_{trimmed}"));
+    }
+    Some(trimmed.to_string())
+}
+
+/// 检查文件名主干是否命中 Windows 保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）。
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || matches!(
+            stem.len(),
+            4 if (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9')
+        )
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_response_meta_and_sanitizes_disposition() {
+        let headers = [
+            Header {
+                name: "Content-Length",
+                value: b"4096",
+            },
+            Header {
+                name: "Accept-Ranges",
+                value: b"bytes",
+            },
+            Header {
+                name: "Content-Range",
+                value: b"bytes 0-4095/8192",
+            },
+            Header {
+                name: "ETag",
+                value: b"\"abc-123\"",
+            },
+            Header {
+                name: "Content-Disposition",
+                value: b"attachment; filename=\"../../evil/report.tar.gz\"",
+            },
+        ];
+
+        let meta = ResponseMeta::from_headers(&headers);
+        assert_eq!(meta.content_length, Some(4096));
+        assert!(meta.accept_ranges);
+        assert!(!meta.explicitly_rejects_range());
+        assert_eq!(
+            meta.content_range,
+            Some(ContentRange {
+                start: 0,
+                end: 4095,
+                total: Some(8192),
+            })
+        );
+        assert_eq!(meta.etag, Some(b"\"abc-123\"".as_slice()));
+        assert_eq!(meta.file_name(), Some("report.tar.gz"));
+    }
+
+    #[test]
+    fn parses_rfc5987_filename_star_and_chunked() {
+        let headers = [
+            Header {
+                name: "Transfer-Encoding",
+                value: b"gzip, chunked",
+            },
+            Header {
+                name: "Accept-Ranges",
+                value: b"none",
+            },
+            Header {
+                name: "Content-Disposition",
+                value: b"attachment; filename=\"fallback.bin\"; filename*=UTF-8''hello%20world.zip",
+            },
+        ];
+        let meta = ResponseMeta::from_headers(&headers);
+        assert!(meta.transfer_encoding_chunked);
+        assert!(check_if_not_allow_range(&meta));
+        assert_eq!(meta.file_name(), Some("hello world.zip"));
+    }
+
+    #[test]
+    fn infer_filename_from_uri_works() {
+        let u: Uri = "http://example.com/dir/my%20file.iso?token=xyz"
+            .parse()
+            .unwrap();
+        assert_eq!(infer_filename_from_uri(&u).as_deref(), Some("my file.iso"));
+    }
+
+    #[test]
+    fn rejects_conflicting_content_length_parses_416_and_sanitizes_windows_devices() {
+        let conflict = [
+            Header {
+                name: "Content-Length",
+                value: b"1024",
+            },
+            Header {
+                name: "Content-Length",
+                value: b"2048",
+            },
+        ];
+        let meta = ResponseMeta::from_headers(&conflict);
+        assert!(meta.invalid_content_length);
+        assert_eq!(meta.content_length, None);
+
+        let r416 = [
+            Header {
+                name: "Content-Range",
+                value: b"bytes */65536",
+            },
+            Header {
+                name: "Connection",
+                value: b"close",
+            },
+        ];
+        let meta416 = ResponseMeta::from_headers(&r416);
+        assert_eq!(meta416.content_range, None);
+        assert_eq!(meta416.unsatisfied_range_total, Some(65536));
+        assert!(meta416.connection_close);
+
+        assert_eq!(sanitize_filename("nul.txt").as_deref(), Some("_nul.txt"));
+        assert_eq!(sanitize_filename("COM1").as_deref(), Some("_COM1"));
+        assert_eq!(sanitize_filename("normal.bin").as_deref(), Some("normal.bin"));
+    }
 }

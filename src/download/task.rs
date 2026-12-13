@@ -1,99 +1,115 @@
-//! 试试将Uri和File放在一起会怎么样，但好像不太好
+//! 单任务（`Task`）元数据与两阶段连接嗅探状态机（`Sniffing` -> `MutiConnect` / `SingleConnect`）。
 
-use std::{cell::UnsafeCell, error::Error, num::{NonZero, NonZeroU64}};
+use std::num::NonZero;
 
-use clap::builder::Str;
 use compio::fs::File;
 use http::Uri;
 use slab::Slab;
 
+/// 单个下载任务的元数据与当前连接模式状态。
+#[allow(dead_code)]
 pub struct Task {
-    // 原始url
-    raw_url: Uri,
-    // 最终url，TODO: 应该改为最后一个永久重定向的URL吗？
-    final_url: Uri,
-
-    etag: Option<String>,
-    // last_motifield: Option<String>,
-
-    file_size: Option<u64>,
-
-    // TODO: 弃用FileSlab，由F, etagileIndex索引改为TaskIndex索引
+    pub(crate) user_data: u64,
+    /// 原始请求 URL（遇到 301/308 永久重定向时更新）
+    pub(crate) raw_url: Uri,
+    /// 当前会话最终 URL（包含 302/307 临时重定向）
+    pub(crate) final_url: Uri,
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+    pub(crate) file_size: Option<u64>,
+    pub(crate) suggested_filename: Option<String>,
     pub(crate) file: File,
-    //从网络下载的总数据大小
-    download_len: u64,
-    //下载类型及连接数
-    connect_info: ConnectType,
+    /// 连接类型及分段状态机
+    pub(crate) connect_info: ConnectType,
 }
 
+/// 单连接模式下已下载进度字节数。
+pub type Process = u64;
+
+/// 任务连接状态机（保留历史拼写 `MutiConnect`）。
+pub enum ConnectType {
+    /// 已建立第一个连接并开始流式下载，同时正在嗅探服务器并发分段能力
+    Sniffing(Process),
+    /// 仅单连接下载（或嗅探被拒绝/失败后平滑回退）
+    SingleConnect(Process),
+    /// 嗅探成功，进入多连接并发 4KB 对齐分段下载
+    MutiConnect {
+        total_remain: Option<NonZero<u64>>,
+        segments: Slab<Segment>,
+    },
+}
+
+/// 多连接模式下的单个分段记录。
+#[derive(Debug, Clone, Copy)]
+pub struct Segment {
+    pub remain: NonZero<u64>,
+    pub end: u64,
+}
+
+#[allow(dead_code)]
 impl Task {
-    async fn new(file: File, url: Uri) -> Result<Self, impl Error> {
-        // TODO: 创建首个访问并获取文件类型, final_url, etag, 进入嗅探模式
-
-        let file_size: u64 = todo!();
-
-        let handle_state = HandleState::Downloading(NonZero::new(file_size).unwrap());
-
-        let connect_info = ConnectType::Sniffing { singe_clonnect_remain:handle_state};
-
+    /// 创建处于初始嗅探或单连接状态的任务实例。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        user_data: u64,
+        raw_url: Uri,
+        final_url: Uri,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        file_size: Option<u64>,
+        suggested_filename: Option<String>,
+        file: File,
+        connect_info: ConnectType,
+    ) -> Self {
         Self {
-            raw_url: url,
-            final_url: url,
-            etag: None,
+            user_data,
+            raw_url,
+            final_url,
+            etag,
+            last_modified,
             file_size,
+            suggested_filename,
             file,
-            download_len: 0,
-            connect_info: todo!(),
-        };
-    }
-
-    fn to_muti_connect(&mut self) -> (&mut ()){
-        let ConnectType::Sniffing { singe_clonnect_remain } =self.connect_info else { panic!()};
-
-        let connects = Slab::new();
-        connects.insert(val);
-
-        self.connect_info = ConnectType::MutiConnect{
-            connects, 
-            idle_slice: Vec::new(),
-        };
-        // TODO:返回MutiConnect后的两个字段
-        todo!()
-    }
-
-    pub fn to_singe_connect(&mut self) -> &mut HandleState<NonZero<u64>> {
-        let ConnectType::Sniffing { singe_clonnect_remain } =self.connect_info else { panic!()};
-        self.connect_info = ConnectType::SingeConnect { slice_info: singe_clonnect_remain }
-        // TODO: 返回singeconnect中的字段
-        todo!()
-    }
-
-
-
-
-    /// 对于sniffing和 singe_connect来说，task_index可以是任意值
-    /// 由WriterExecuter在关闭WriteHandle时调用
-    #[must_use("CLosed returned File!")]
-    fn on_hander_drop(&mut self, task_index: usize) {
-        match self.connect_info {
-            ConnectType::Sniffing{
-                singe_clonnect_remain 
-            } => 
+            connect_info,
         }
     }
 
-    fn task_state(&self) -> TaskState {
-        match self.connect_info {
-            ConnectType::Sniffing => TaskState::Sniffing,
-            ConnectType::MutiConnect => TaskState::MutiConnect,
-            ConnectType::SingeConnect => TaskState::SIngleConnect,
+    /// 切换状态机至多连接模式（`MutiConnect`）。
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_muti_connect(&mut self, segments: Slab<Segment>) {
+        let total: u64 = segments.iter().map(|(_, s)| s.remain.get()).sum();
+        self.connect_info = ConnectType::MutiConnect {
+            total_remain: NonZero::new(total),
+            segments,
+        };
+    }
+
+    /// 切换状态机至单连接模式（`SingleConnect`），保留当前已下载进度。
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_single_connect(&mut self) -> &mut Process {
+        let cur = match &self.connect_info {
+            ConnectType::Sniffing(p) | ConnectType::SingleConnect(p) => *p,
+            ConnectType::MutiConnect { .. } => 0,
+        };
+        self.connect_info = ConnectType::SingleConnect(cur);
+        match &mut self.connect_info {
+            ConnectType::SingleConnect(p) => p,
+            _ => unreachable!(),
         }
     }
 
-}
+    /// 查询任务原始/永久 URL。
+    pub fn raw_url(&self) -> &Uri {
+        &self.raw_url
+    }
 
-pub enum TaskState {
-    Sniffing,
-    MutiConnect,
-    SIngleConnect,
+    /// 查询任务会话最终 URL。
+    pub fn final_url(&self) -> &Uri {
+        &self.final_url
+    }
+
+    /// 查询已知文件大小。
+    pub fn file_size(&self) -> Option<u64> {
+        self.file_size
+    }
 }

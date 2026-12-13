@@ -3,18 +3,23 @@ name = "dtool"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[[bin]]
+name = "dtool"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [dependencies]
-#命令行解析
-clap = { version = "4.6.7", features = ["derive"] }
-#完成式异步运行时/
-compio = { version = "0.19.2", features = ["macros", "fs", "bytes", "net"] }
+# 命令行解析（通过默认开启的 cli feature 可选引入）
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+# 完成式异步运行时
+compio = { version = "0.19.2", features = ["macros", "fs", "bytes", "net", "time"] }
 futures = "0.3.34"
-#数据结构
+# 数据结构
 slab = "0.4.12"
-
-
-#wreq = { version = "0.16", features = ["compio-rt", "stream"] }
-
 
 httparse = "1.10.1"
 http = "1.5.0"

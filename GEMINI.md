@@ -1,0 +1,124 @@
+# GEMINI.md — `dtool` 开发与架构指南
+
+> 本文档为 Gemini / Antigravity 等 AI 编程助手提供 `dtool` crate 的架构全景、核心不变量与编码规范。当模块结构或核心约定发生变更时，请同步更新 `GEMINI.md` 与 `AGENTS.md`。
+
+## 1. 项目概览
+
+`dtool`（Rust Edition `2024`）是一个基于**完成式异步运行时（`compio`）**与底层 HTTP/1.1 协议解析（`httparse`）构建的高性能、单线程多连接（多流）分段下载器库及命令行工具（`dtool` CLI）。
+
+项目不依赖 `reqwest` 等高层 HTTP 客户端，而是直接面向字节流与操作系统异步原语（Windows IOCP / Linux `io_uring`），以实现**4KB 页对齐缓冲池复用**、**原地分块解码**与**集中式向量化磁盘写入（Vectored I/O）**。
+
+### 核心术语（参见 `Human.md`）
+- **单任务（`Task`）**：一次完整的文件下载作业（对应一个目标 URL 与本地 `compio::fs::File`），存储在 `Slab<Task>` 中，通过 `TaskIndex` 索引。
+- **多流（`Stream` / `Segment`）**：同一 `Task` 下并发建立的多个 HTTP `Range` 连接/下载协程，各自负责 4KB 对齐的半开文件区间 `[start, end)`，并汇总至集中写入端落盘。
+
+---
+
+## 2. 技术栈与工具链
+
+- **语言与工具链**：Stable Rust `edition = "2024"`（当前环境 `rustc 1.100.0`），全库完全基于稳定版标准库实现，不依赖任何 `#![feature(...)]`。
+- **核心依赖（`Cargo.toml`）**：
+  - `compio` (`0.19`, features: `macros`, `fs`, `bytes`, `net`, `time`)：完成式异步 I/O 运行时（含定时器超时与退避支持）。
+  - `httparse` (`1.10`) + `http` (`1.5`)：零拷贝 HTTP/1.1 响应头解析与 `Uri`/`HeaderName`/`HeaderValue` 类型。
+  - `slab` (`0.4`)：固定索引对象池（替代引用计数指针，在单线程协程间用 `usize` 索引共享状态）。
+  - `cookie` (`0.18`)、`smallvec` (`1.16`)、`futures` (`0.3`)、`thiserror` (`2.0`)，以及置于默认开启 `cli` feature 下的可选 `clap` (`4.6`, `derive`)——纯库调用方可使用 `default-features = false` 零 `clap` 依赖引入。
+- **版本控制**：仓库同时启用 **Jujutsu (`.jj`)** 与 **Git (`.git`)**（colocated 模式）。检查状态优先使用只读命令或 `jj status` / `jj diff`，避免执行破坏 `.jj` 快照的强制 `git reset`/`rebase`。
+
+### 当前工程状态
+项目已完成核心库与 CLI 二进制端到端打通，所有子系统均可正常编译并通过单元与本地 HTTP/1.1 集成测试：
+- **库入口**：`Client::with_defaults()` / `Client::with_config(...)` / `Client::new(dns, connector, cookie_jar)` 支持直接下载到路径或目录（自动安全文件名推导）、自定义请求头、多段断点续传（`PackedTaskMeta` 含 `unfinished_ranges` 与文本序列化）、`.dtool.part` 原子重命名、超时/指数退避、跨 Runtime 异步安全调用以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
+- **CLI 入口**：`src/main.rs` + `src/cil.rs`（受 `cli` feature 门控）提供 `dtool <URL> [-o PATH] [-n CONNS] [-H "K: V"] [--buffer-kb] [--flush-kb] [--min-segment-kb] [--max-redirects] [--retries] [-A UA] [-c/--continue] [--connect-timeout] [--read-timeout] [-q]`。
+- **TLS/代理扩展**：内置 `TcpConnector` 支持明文 `http://`；`https://` 或代理可通过实现 `transport::HttpStream` trait 注入外部 TLS/代理连接器。
+
+### 常用命令
+```powershell
+cargo check --all-targets        # 全目标编译检查（库 + 二进制 + 测试）
+cargo clippy --all-targets       # 静态检查（零警告要求）
+cargo test -- --nocapture        # 运行全部单元测试与本地 HTTP/1.1 集成测试
+cargo build                      # 构建 dtool 库与可执行文件
+jj status                        # 查看工作区变更（colocated jj + git）
+```
+
+---
+
+## 3. 目录与模块架构
+
+```text
+src/
+├── lib.rs                      # 库入口，串联并导出四大核心子系统公共 API
+├── main.rs                     # dtool 命令行可执行入口
+├── cil.rs                      # 基于 clap 的命令行参数解析与 run_cli 执行逻辑（保留文件名 cil.rs）
+├── error.rs                    # 顶层错误重导出
+├── type_alias.rs               # Slab 索引别名：TaskIndex, HandleIndex, ConnectIndex
+├── download/                   # [顶层下载层] 任务生命周期、状态机与区间调度
+│   ├── client.rs               # Client<C, D, H> 单例、DownloadConfig、DownloadRequest，管理后台写入协程生命周期
+│   ├── task.rs                 # Task 元数据与连接状态机（Sniffing -> MutiConnect / SingleConnect）
+│   ├── schedule.rs             # SegmentEnds 与 plan_aligned_segments：按 4KB (4096B) 向下对齐切分分段边界
+│   ├── manager.rs              # DownloadTasks & SliceRange：区间剩余量推进与 4KB 对齐动态二分窃取
+│   ├── download_stream.rs      # 多流下载核心引擎：握手 -> 两阶段嗅探 -> 双缓冲向量化接收 -> 重试与窃取 -> 落盘同步
+│   ├── result.rs               # 分层结果与错误建模（DownloadReport、ConnectionMode、TaskUninitedError / TaskInitedError）
+│   ├── interface.rs            # 外部观测钩子：ErrorHook<E>、NoopErrorHook、ErrorLog<E>
+│   └── error.rs                # 统一 DownloadError 与 TransportError 定义
+├── transport/                  # [传输与协议层] 可插拔网络抽象与 HTTP/1.1 解析引擎
+│   ├── note.md                 # 传输层设计备忘（外部注入 DNS/TLS/代理/Cookie 的原因）
+│   ├── interface.rs            # 外部注入 Trait：CookieJar, DNS, HttpStream 与默认 TcpConnector
+│   ├── cookie_interface.rs     # CookieJar Trait、NoopCookie 与基于 cookie crate 的 MemoryCookieJar
+│   ├── dns.rs                  # 基于 compio::net::ToSocketAddrsAsync 的默认 SystemDns 实现
+│   ├── http_methods.rs         # HTTP/1.1 GET 构造、read_head（append 语义）、redirect_loop_with_cookies 两阶段重定向
+│   ├── chunk_transport.rs      # ChunkedDecoder<R>：基于同步回调分配缓冲的原地 (in-place) chunked 状态机解码器
+│   ├── header_praser.rs        # HeaderStrategy Trait、DefaultHeaderStrategy、PackedTaskMeta、CheckExt/HeaderIter 与 headers! 宏
+│   ├── header_methods.rs       # 基于 HeaderIter 的头部能力提取（RangeAble）
+│   └── prase_headers.rs        # ResponseMeta、ContentRange、Content-Disposition 安全文件名解析与路径穿越清洗
+├── page_alloc/                 # [内存与页分配层] 4KB 对齐缓冲池
+│   ├── mem_pool.rs             # MemPool（Stable Rust 零重分配 Vec<u8> <-> Box<[MaybeUninit<u8>]> 复用）、Page4K、PagedBuffer
+│   ├── freeze_vec.rs           # PinMem / PinData / PinVec：基于 std::alloc 4096 字节地址对齐的固定容量页缓冲区
+│   └── io_vector.rs            # IoVector：实现 compio::buf::IoVectoredBuf 的 O(1) 长度聚合包装
+└── write_client/               # [集中写入层] 异步聚合落盘协程
+    ├── handle_client.rs        # WriteHandle（含在途写入计数与防槽位复用标志）、HandleClient、WriteChannel、flush_and_close_handle
+    └── write_executer.rs       # execute_forever / execute_until_shutdown：后台集中向量化落盘并批量归还 MemPool
+tests/
+└── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
+```
+
+> **命名提示**：现有源码中包含若干历史拼写（如 `cil.rs`、`header_praser.rs`、`prase_headers.rs`、`write_executer.rs`、`MutiConnect`、`flush_quene`）。在未获用户明确指示前，请保持现有模块路径与标识符一致，避免无故重命名破坏引用。
+
+---
+
+## 4. 核心设计约束与编码规范（必读）
+
+### 4.1 完成式异步 I/O（`compio`）所有权与缓冲契约
+1. **严禁混入 `tokio` I/O Trait**：统一使用 `compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AsyncWriteAt, AsyncWriteAtExt}` 与 `compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut, SetLen}`。
+2. **所有权移交与归还**：`compio` 的读写操作按值拿走缓冲区所有权，通过 `let BufResult(res, buf) = stream.append(buf).await;` 原样归还。**务必先接回 `buf`（放回结构体或归还 `MemPool`），再对 `res?` 做错误传播**，避免错误路径泄漏池化缓冲区。
+3. **`compio 0.19` 的 `read` vs `append` 语义红线**：
+   - `AsyncRead::read(buf)` 会从 `buf` **索引 `0` 开始覆盖写入**（`Vec<u8>::as_uninit()` 暴露完整 `0..capacity`）。
+   - 向已有前缀数据的 `Vec<u8>` 末尾（`len..capacity`）追加读取时，**必须使用 `AsyncReadExt::append(buf)`**（如 `read_head`、`ChunkedDecoder::fill_with`），或在向量化接收时使用 `buf.uninit()` 构造 cons-list 元组 `(work_buf.uninit(), (next_buf,))` 并在完成后用 `IntoInner::into_inner` 恢复 `Vec<u8>`。
+   - 调用读取前必须保证剩余容量大于 `0`（例如 `buf.capacity() > buf.len()`），否则将读入 `0` 字节。
+
+### 4.2 单线程并发模型：`Slab` + `UnsafeCell`（无锁设计）
+1. **不使用 `Arc<Mutex<T>>`**：`compio` 采用单线程局部协程模型（`!Send`），跨协程共享组件（`MemPool`、`HandleClient`、`WriteChannel`、`CookieJar`、`ErrorHook`）通过 `Rc<UnsafeCell<T>>` / `&UnsafeCell<T>` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）访问。
+2. **借用生命周期红线（Safety Invariant）**：
+   - **绝对禁止跨越 `.await` 挂起点持有从 `UnsafeCell` 取出的 `&mut T` 或 `&T` 引用！**
+   - 必须在同步代码块内完成缓冲区弹出、压入、`std::mem::take` 或状态更新，立即释放借用，随后再执行 `.await` I/O。
+   - 任何 `unsafe` 代码块或 `unsafe fn` 必须附带清晰的 `// SAFETY:` 简体中文注释说明单线程不重入与内存布局保证。
+3. **内存布局安全（Windows MSVC / 全局分配器）**：
+   - `MemPool` 的 `vec_to_mem` / `mem_to_vec` 仅在布局完全一致的 `Vec<u8>` 与 `Box<[MaybeUninit<u8>]>`（`size = 1, align = 1`）间零拷贝转换；**禁止**将 `align(4096)` 分配的块强转为 `Vec<u8>` 释放。需要真实 4096 地址对齐时使用 `freeze_vec::PinMem` / `PinData`（通过同 `Layout` 成对 `alloc`/`dealloc`）。
+
+### 4.3 4KB（4096 字节）对齐与集中落盘不变量
+1. **区间表示约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。
+2. **首包裁剪与双缓冲向量化接收**：HTTP 响应头长度不固定，首包残余响应体（`head_buf[head_len..]`）须搬移至池化 4KB 倍数缓冲区并回收 `head_buf`；后续通过 `stream.read_vectored((work_buf.uninit(), (next_buf,)))` 持续填满 4KB 倍数缓冲块后提交。
+3. **集中式边缘触发落盘、批次上限与取消安全**：下载流通过 `WriteHandleGuard` 托管写入句柄并经 `push_buffer_and_maybe_wake` 推入缓冲区，单句柄积压达 `suggest_flush_size` 或块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 且 `!queued` 时入队 `flush_quene` 并唤醒 `execute_forever` 分批执行 `write_vectored_all_at` 后归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `aborted_on_drop` 闭环安全回收槽位与缓冲。
+4. **安全与协议加固约定**：`MemPool::recycle_buffer` 仅接纳 4KB 对齐且在合理容量范围内的缓冲区，防止小 `Vec` 污染池；`redirect_loop_with_cookies` 自动跳过 `1xx` 临时响应并在跨域重定向时剥离 `Authorization`/`Proxy-Authorization`/`Cookie`/`Host`；`MemoryCookieJar` 拦截跨域 Cookie Tossing、禁用 IP 后缀匹配、支持 `Expires` 与长 Path 优先排序；`sanitize_filename` 额外规避 Windows 保留设备名。
+
+### 4.4 协议与状态机设计哲学
+1. **两阶段连接嗅探（`ConnectType`）**：
+   - 第一个连接握手后立即开始流式下载并进入 `Sniffing` 状态；
+   - 并发发起第二个 `Range` 连接嗅探服务器分段能力：成功则原地收缩流 1 末尾、切入 `MutiConnect` 并按 4KB 对齐并发拉取剩余区间（支持单段断流重试与动态二分工作窃取）；被拒绝或失败则记录 `ErrorHook` 并平滑回退至 `SingleConnect`，绝不浪费首连接。
+2. **“Let it crash” 状态持久化（`HeaderStrategy`）**：
+   - 严格区分**跨会话持久化数据**（`PackedTaskMeta`：`raw_url`、Cookie、`ETag`、`Last-Modified`、`file_size`、自定义请求头、`downloaded_offset`）与**单次运行态**（`final_url`、连接模式、临时分段状态）。
+   - `301`/`308` 永久重定向更新持久化 `raw_url`，`302`/`303`/`307` 临时重定向仅更新当次 `final_url`；续传时若服务端 `ETag`/`Last-Modified` 变更或返回 `200`，自动清空偏移并截断旧文件从 `0` 重下。
+3. **无全局状态的网络层依赖注入**：
+   - DNS 解析（`DNS`）、底层流/TLS/代理（`HttpStream`）与 Cookie 管理（`CookieJar`）均作为外部泛型注入 `Client<C, D, H>`，不在传输层内部引入全局静态状态。
+
+### 4.5 注释与代码风格
+- 代码注释、模块文档（`//!` / `///`）及设计说明统一使用**简体中文**。
+- 优先使用零拷贝或原地处理（如 `ChunkedDecoder::decode_in_place` 使用 `copy_within`，`redirect_loop_with_cookies` 分阶段探测规避跨循环借用冲突，`SmallVec` 栈上头数组）与迭代器组合子（`CheckExt` / `HeaderIter`），减少不必要的堆内存分配。
