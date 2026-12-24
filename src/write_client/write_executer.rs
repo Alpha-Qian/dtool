@@ -7,17 +7,18 @@ use std::cell::UnsafeCell;
 use std::rc::Rc;
 
 use crate::page_alloc::MemPool;
-use crate::write_client::handle_client::{HandleClient, WriteChannel, write_batches_and_recycle};
+use crate::write_client::handle_client::{
+    HandleClient, WriteChannel, WriterCore, write_batches_and_recycle,
+};
 
 /// 持续运行的后台写入协程，直至 [`WriteChannel::shutdown`] 被置位且队列清空后退出。
 pub(crate) async fn execute_forever(
-    handles: Rc<UnsafeCell<HandleClient>>,
-    channel: Rc<UnsafeCell<WriteChannel>>,
+    writer: Rc<WriterCore>,
     mem_pool: Rc<UnsafeCell<MemPool>>,
 ) {
     // SAFETY: 由单线程 `compio` 运行时调度，所有 `UnsafeCell` 借用均严格限制在同步代码块内。
     unsafe {
-        execute_until_shutdown(&handles, &channel, &mem_pool).await;
+        execute_until_shutdown(&writer.handles, &writer.channel, &mem_pool).await;
     }
 }
 
@@ -136,18 +137,16 @@ mod tests {
             file.set_len(16384).await.unwrap();
 
             let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
-            let handles = Rc::new(UnsafeCell::new(HandleClient::new()));
-            let channel = Rc::new(UnsafeCell::new(WriteChannel::with_flush_size(4096)));
+            let writer = Rc::new(WriterCore::new(4096));
 
             let writer_task = compio::runtime::spawn(execute_forever(
-                Rc::clone(&handles),
-                Rc::clone(&channel),
+                Rc::clone(&writer),
                 Rc::clone(&pool),
             ));
 
             // 注册两个指向不同 4KB 偏移的写入句柄
             let (h0, h1) = unsafe {
-                let hc = &mut *handles.get();
+                let hc = &mut *writer.handles.get();
                 (hc.new_handle(file.clone(), 0), hc.new_handle(file.clone(), 8192))
             };
 
@@ -161,22 +160,28 @@ mod tests {
             for chunk in payload0.chunks(4096) {
                 let mut b = unsafe { (&mut *pool.get()).new_buffer() };
                 b.extend_from_slice(chunk);
-                unsafe { push_buffer_and_maybe_wake(&handles, &channel, &pool, h0, b).unwrap() };
+                unsafe {
+                    push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, h0, b)
+                        .unwrap()
+                };
             }
             for chunk in payload1.chunks(4096) {
                 let mut b = unsafe { (&mut *pool.get()).new_buffer() };
                 b.extend_from_slice(chunk);
-                unsafe { push_buffer_and_maybe_wake(&handles, &channel, &pool, h1, b).unwrap() };
+                unsafe {
+                    push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, h1, b)
+                        .unwrap()
+                };
             }
 
             unsafe {
-                flush_and_close_handle(&handles, &channel, &pool, h0)
+                flush_and_close_handle(&writer.handles, &writer.channel, &pool, h0)
                     .await
                     .unwrap();
-                flush_and_close_handle(&handles, &channel, &pool, h1)
+                flush_and_close_handle(&writer.handles, &writer.channel, &pool, h1)
                     .await
                     .unwrap();
-                (&mut *channel.get()).request_shutdown();
+                (&mut *writer.channel.get()).request_shutdown();
             }
 
             writer_task.await.unwrap();
@@ -215,60 +220,58 @@ mod tests {
                 .unwrap();
 
             let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(16, 4096)));
-            let handles = Rc::new(UnsafeCell::new(HandleClient::new()));
             // 故意设置极大刷盘字节阈值，检验超过 MAX_IOV_BUFFERS_PER_BATCH 块时的分批提交与触发
-            let channel = Rc::new(UnsafeCell::new(WriteChannel::with_flush_size(
-                64 * 1024 * 1024,
-            )));
+            let writer = Rc::new(WriterCore::new(64 * 1024 * 1024));
 
             let writer_task = compio::runtime::spawn(execute_forever(
-                Rc::clone(&handles),
-                Rc::clone(&channel),
+                Rc::clone(&writer),
                 Rc::clone(&pool),
             ));
 
             // 1. 验证 WriteHandleGuard 异常 Drop 自动回收句柄与缓冲
             {
-                let guard = WriteHandleGuard::new(
-                    Rc::clone(&handles),
-                    Rc::clone(&channel),
-                    Rc::clone(&pool),
-                    file.clone(),
-                    0,
-                );
+                let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
                 let mut b = unsafe { (&mut *pool.get()).new_buffer() };
                 b.extend_from_slice(&[0x55u8; 4096]);
                 unsafe {
-                    push_buffer_and_maybe_wake(&handles, &channel, &pool, guard.index(), b).unwrap()
+                    push_buffer_and_maybe_wake(
+                        &writer.handles,
+                        &writer.channel,
+                        &pool,
+                        guard.index(),
+                        b,
+                    )
+                    .unwrap()
                 };
                 // 不调用 close，直接 Drop 模拟协程取消
             }
             let (remaining_handles, remaining_buffered) = unsafe {
-                let hc = &*handles.get();
+                let hc = &*writer.handles.get();
                 (hc.handlers.len(), hc.total_buffered_len())
             };
             assert_eq!(remaining_handles, 0, "取消 Drop 后句柄必须被立即清理");
             assert_eq!(remaining_buffered, 0, "取消 Drop 后全局缓冲统计必须归零");
 
             // 2. 验证超过 MAX_IOV_BUFFERS_PER_BATCH 个缓冲块的分批落盘正确性
-            let guard = WriteHandleGuard::new(
-                Rc::clone(&handles),
-                Rc::clone(&channel),
-                Rc::clone(&pool),
-                file.clone(),
-                0,
-            );
+            let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
             let total_blocks = MAX_IOV_BUFFERS_PER_BATCH + 10;
             for i in 0..total_blocks {
                 let mut b = unsafe { (&mut *pool.get()).new_buffer() };
                 b.extend_from_slice(&[(i & 0xFF) as u8; 4096]);
                 unsafe {
-                    push_buffer_and_maybe_wake(&handles, &channel, &pool, guard.index(), b).unwrap()
+                    push_buffer_and_maybe_wake(
+                        &writer.handles,
+                        &writer.channel,
+                        &pool,
+                        guard.index(),
+                        b,
+                    )
+                    .unwrap()
                 };
             }
             guard.flush_and_close().await.unwrap();
 
-            unsafe { (&mut *channel.get()).request_shutdown() };
+            unsafe { (&mut *writer.channel.get()).request_shutdown() };
             writer_task.await.unwrap();
             file.sync_all().await.unwrap();
             drop(file);

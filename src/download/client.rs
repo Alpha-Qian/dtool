@@ -4,19 +4,15 @@
 //! [`HandleClient`]/[`WriteChannel`] 以及外部注入的 `CookieJar`、`DNS` 与 `HttpStream`。
 
 use std::cell::UnsafeCell;
-use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::rc::Rc;
-use std::task::Waker;
 use std::time::Duration;
 
 use compio::driver::AsRawFd;
 use compio::runtime::{JoinHandle, Runtime};
 use http::{HeaderName, HeaderValue, Uri};
 use slab::Slab;
-use smallvec::SmallVec;
 
 use crate::download::download_stream::{OutputTarget, SharedRuntime, execute_download_task};
 use crate::download::error::DownloadError;
@@ -29,7 +25,7 @@ use crate::download::task::Task;
 use crate::page_alloc::{DEFAULT_BUFFER_SIZE, MemPool, PAGE_SIZE, align_up_4k};
 use crate::transport::header_praser::PackedTaskMeta;
 use crate::transport::interface::{CookieJar, DNS, HttpStream, MemoryCookieJar, SystemDns, TcpConnector};
-use crate::write_client::handle_client::{DEFAULT_SUGGEST_FLUSH_SIZE, HandleClient, WriteChannel};
+use crate::write_client::handle_client::{DEFAULT_SUGGEST_FLUSH_SIZE, WriteChannel, WriterCore};
 use crate::write_client::write_executer::execute_forever;
 
 /// 下载器运行参数配置。
@@ -188,71 +184,43 @@ impl DownloadRequest {
 
 /// 单线程完成式多流下载客户端单例。
 pub struct Client<C, D, H> {
-    cookie_jar: Rc<UnsafeCell<C>>,
-    dns: Rc<D>,
-    connector: Rc<H>,
+    cookie_jar: UnsafeCell<C>,
+    dns: D,
+    connector: H,
     runtime: Runtime,
-    task_client: Rc<UnsafeCell<Slab<Task>>>,
+    task_client: UnsafeCell<Slab<Task>>,
     mem_pool: Rc<UnsafeCell<MemPool>>,
-    handle_client: Rc<UnsafeCell<HandleClient>>,
-    write_channel: Rc<UnsafeCell<WriteChannel>>,
+    writer: Rc<WriterCore>,
     writer_handle: Option<JoinHandle<()>>,
     config: DownloadConfig,
 }
 
-/// 同步 `block_on` 顶层轮询与内部 `'static` 子协程之间的安全实时钩子桥接状态。
-struct HookBridgeState {
-    errors: VecDeque<DownloadError>,
-    latest_progress: Option<DownloadProgress>,
-    observer_waker: Option<Waker>,
-}
+/// 零分配栈借用错误钩子适配器（避免与闭包 blanket impl 冲突）。
+struct MutErrorHook<'a, E>(&'a mut E);
 
-impl HookBridgeState {
-    fn new() -> Self {
-        Self {
-            errors: VecDeque::new(),
-            latest_progress: None,
-            observer_waker: None,
-        }
-    }
-
-    fn wake(&mut self) {
-        if let Some(w) = self.observer_waker.take() {
-            w.wake();
-        }
-    }
-}
-
-struct BridgeErrorHook(Rc<UnsafeCell<HookBridgeState>>);
-
-impl ErrorHook<DownloadError> for BridgeErrorHook {
+impl<E: ErrorHook<DownloadError>> ErrorHook<DownloadError> for MutErrorHook<'_, E> {
     fn record_inner_error(&mut self, error: DownloadError) {
-        // SAFETY: 单线程运行时同步推入错误并唤醒顶层观察者，立即释放借用。
-        let state = unsafe { &mut *self.0.get() };
-        state.errors.push_back(error);
-        state.wake();
+        self.0.record_inner_error(error);
     }
 }
 
-struct BridgeProgressHook(Rc<UnsafeCell<HookBridgeState>>);
+/// 零分配栈借用进度钩子适配器（避免与 `impl<F: FnMut(DownloadProgress)> ProgressHook for F` 冲突）。
+struct MutProgressHook<'a, P>(&'a mut P);
 
-impl ProgressHook for BridgeProgressHook {
+impl<P: ProgressHook> ProgressHook for MutProgressHook<'_, P> {
     fn on_progress(&mut self, progress: DownloadProgress) {
-        // SAFETY: 单线程运行时同步记录最新进度并唤醒顶层观察者，立即释放借用。
-        let state = unsafe { &mut *self.0.get() };
-        state.latest_progress = Some(progress);
-        state.wake();
+        self.0.on_progress(progress);
     }
 }
 
 /// 跨 Runtime 调用 `download_request_async*` 时，确保异常取消（Drop）也能通知局部写入协程退出。
-struct LocalWriterShutdownGuard {
-    channel: Rc<UnsafeCell<WriteChannel>>,
+struct LocalWriterShutdownGuard<'a> {
+    channel: &'a UnsafeCell<WriteChannel>,
     done: bool,
 }
 
-impl LocalWriterShutdownGuard {
-    fn new(channel: Rc<UnsafeCell<WriteChannel>>) -> Self {
+impl<'a> LocalWriterShutdownGuard<'a> {
+    fn new(channel: &'a UnsafeCell<WriteChannel>) -> Self {
         Self {
             channel,
             done: false,
@@ -264,7 +232,7 @@ impl LocalWriterShutdownGuard {
     }
 }
 
-impl Drop for LocalWriterShutdownGuard {
+impl Drop for LocalWriterShutdownGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
             // SAFETY: 单线程下通知局部写入协程退出。
@@ -310,27 +278,22 @@ where
             config.pool_initial_buffers,
             config.buffer_size,
         )));
-        let handle_client = Rc::new(UnsafeCell::new(HandleClient::new()));
-        let write_channel = Rc::new(UnsafeCell::new(WriteChannel::with_flush_size(
-            config.suggest_flush_size,
-        )));
+        let writer = Rc::new(WriterCore::new(config.suggest_flush_size));
 
         // 在客户端专属 `compio` 运行时中拉起后台集中向量化写入协程
         let writer_handle = runtime.spawn(execute_forever(
-            Rc::clone(&handle_client),
-            Rc::clone(&write_channel),
+            Rc::clone(&writer),
             Rc::clone(&mem_pool),
         ));
 
         Ok(Self {
-            cookie_jar: Rc::new(UnsafeCell::new(cookie_jar)),
-            dns: Rc::new(dns),
-            connector: Rc::new(connector),
+            cookie_jar: UnsafeCell::new(cookie_jar),
+            dns,
+            connector,
             runtime,
-            task_client: Rc::new(UnsafeCell::new(Slab::new())),
+            task_client: UnsafeCell::new(Slab::new()),
             mem_pool,
-            handle_client,
-            write_channel,
+            writer,
             writer_handle: Some(writer_handle),
             config,
         })
@@ -400,49 +363,11 @@ where
         E: ErrorHook<DownloadError>,
         P: ProgressHook,
     {
-        let bridge = Rc::new(UnsafeCell::new(HookBridgeState::new()));
-        let err_hook = Rc::new(UnsafeCell::new(BridgeErrorHook(Rc::clone(&bridge))));
-        let prog_hook = Rc::new(UnsafeCell::new(BridgeProgressHook(Rc::clone(&bridge))));
-
-        self.runtime.block_on(async {
-            let mut task_fut = pin!(self.download_request_async_with_hooks(
-                req,
-                err_hook,
-                prog_hook
-            ));
-            std::future::poll_fn(|cx| {
-                {
-                    // SAFETY: 单线程同步注册顶层观察者 Waker，块结束立即释放借用。
-                    let st = unsafe { &mut *bridge.get() };
-                    st.observer_waker = Some(cx.waker().clone());
-                }
-
-                let poll_res = task_fut.as_mut().poll(cx);
-
-                // 先在同步代码块内抽干待转发错误与最新进度并立即释放 `UnsafeCell` 借用，
-                // 再调用外部回调，杜绝回调重入 `Client` 查询方法导致借用冲突。
-                let (pending_errors, latest_prog): (
-                    SmallVec<[DownloadError; 4]>,
-                    Option<DownloadProgress>,
-                ) = {
-                    // SAFETY: 单线程同步取出桥接状态，不跨越任何外部回调。
-                    let st = unsafe { &mut *bridge.get() };
-                    let errs = st.errors.drain(..).collect();
-                    let prog = st.latest_progress.take();
-                    (errs, prog)
-                };
-
-                for err in pending_errors {
-                    error_hook.record_inner_error(err);
-                }
-                if let Some(prog) = latest_prog {
-                    progress_hook.on_progress(prog);
-                }
-
-                poll_res
-            })
-            .await
-        })
+        let err_cell = UnsafeCell::new(MutErrorHook(error_hook));
+        let prog_cell = UnsafeCell::new(MutProgressHook(progress_hook));
+        self.runtime.block_on(
+            self.download_request_async_with_hooks(req, &err_cell, &prog_cell),
+        )
     }
 
     /// 异步执行 [`DownloadRequest`]（兼容客户端内置 Runtime 及同线程外部独立 `compio` Runtime）。
@@ -450,22 +375,23 @@ where
         &self,
         req: DownloadRequest,
     ) -> Result<DownloadReport, TaskFailure> {
-        let hook = Rc::new(UnsafeCell::new(NoopErrorHook));
-        let prog = Rc::new(UnsafeCell::new(NoopProgressHook));
-        self.download_request_async_with_hooks(req, hook, prog).await
+        let hook = UnsafeCell::new(NoopErrorHook);
+        let prog = UnsafeCell::new(NoopProgressHook);
+        self.download_request_async_with_hooks(req, &hook, &prog)
+            .await
     }
 
     /// 异步执行 [`DownloadRequest`] 并注入共享 `ErrorHook`。
     pub async fn download_request_async_with_hook<E>(
         &self,
         req: DownloadRequest,
-        error_hook: Rc<UnsafeCell<E>>,
+        error_hook: &UnsafeCell<E>,
     ) -> Result<DownloadReport, TaskFailure>
     where
-        E: ErrorHook<DownloadError> + 'static,
+        E: ErrorHook<DownloadError>,
     {
-        let prog = Rc::new(UnsafeCell::new(NoopProgressHook));
-        self.download_request_async_with_hooks(req, error_hook, prog)
+        let prog = UnsafeCell::new(NoopProgressHook);
+        self.download_request_async_with_hooks(req, error_hook, &prog)
             .await
     }
 
@@ -476,12 +402,12 @@ where
     pub async fn download_request_async_with_hooks<E, P>(
         &self,
         req: DownloadRequest,
-        error_hook: Rc<UnsafeCell<E>>,
-        progress_hook: Rc<UnsafeCell<P>>,
+        error_hook: &UnsafeCell<E>,
+        progress_hook: &UnsafeCell<P>,
     ) -> Result<DownloadReport, TaskFailure>
     where
-        E: ErrorHook<DownloadError> + 'static,
-        P: ProgressHook + 'static,
+        E: ErrorHook<DownloadError>,
+        P: ProgressHook,
     {
         if req.packed.raw_url.host().is_none() {
             return Err(TaskUninitedError::from(DownloadError::InvalidUrl(
@@ -508,46 +434,43 @@ where
         })
         .unwrap_or(false);
 
-        let (handle_client, write_channel, local_writer) = if same_runtime {
-            (
-                Rc::clone(&self.handle_client),
-                Rc::clone(&self.write_channel),
-                None,
-            )
-        } else {
-            let local_hc = Rc::new(UnsafeCell::new(HandleClient::new()));
-            let local_ch = Rc::new(UnsafeCell::new(WriteChannel::with_flush_size(
-                cfg.suggest_flush_size,
-            )));
+        let mut local_writer_core: Option<Rc<WriterCore>> = None;
+        let mut local_writer_jh: Option<JoinHandle<()>> = None;
+        if !same_runtime {
+            let lw = Rc::new(WriterCore::new(cfg.suggest_flush_size));
             let jh = compio::runtime::spawn(execute_forever(
-                Rc::clone(&local_hc),
-                Rc::clone(&local_ch),
+                Rc::clone(&lw),
                 Rc::clone(&self.mem_pool),
             ));
-            let guard = LocalWriterShutdownGuard::new(Rc::clone(&local_ch));
-            (local_hc, local_ch, Some((jh, guard)))
-        };
+            local_writer_core = Some(lw);
+            local_writer_jh = Some(jh);
+        }
+
+        let writer_ref: &WriterCore = local_writer_core.as_deref().unwrap_or(&self.writer);
+        let mut shutdown_guard =
+            (!same_runtime).then(|| LocalWriterShutdownGuard::new(&writer_ref.channel));
+        let dns_cache = UnsafeCell::new(Vec::new());
 
         let shared = SharedRuntime {
-            task_client: Rc::clone(&self.task_client),
-            mem_pool: Rc::clone(&self.mem_pool),
-            handle_client,
-            write_channel: Rc::clone(&write_channel),
-            cookie_jar: Rc::clone(&self.cookie_jar),
-            dns: Rc::clone(&self.dns),
-            connector: Rc::clone(&self.connector),
+            mem_pool: &self.mem_pool,
+            writer: writer_ref,
+            cookie_jar: &self.cookie_jar,
+            dns: &self.dns,
+            connector: &self.connector,
             error_hook,
             progress_hook,
-            dns_cache: Rc::new(UnsafeCell::new(Vec::new())),
-            config: cfg,
+            dns_cache: &dns_cache,
+            config: &cfg,
         };
 
-        let res = execute_download_task(shared, req.packed, req.output).await;
+        let res = execute_download_task(shared, &self.task_client, req.packed, req.output).await;
 
-        if let Some((jh, mut guard)) = local_writer {
+        if let Some(mut guard) = shutdown_guard.take() {
             guard.disarm();
+        }
+        if let Some(jh) = local_writer_jh.take() {
             // SAFETY: 单线程通知局部写入协程退出并等待其清理完毕。
-            unsafe { (&mut *write_channel.get()).request_shutdown() };
+            unsafe { (&mut *writer_ref.channel.get()).request_shutdown() };
             let _ = jh.await;
         }
 
@@ -558,7 +481,7 @@ where
     pub fn shutdown(&mut self) {
         if let Some(jh) = self.writer_handle.take() {
             // SAFETY: 单线程通知写入协程退出，随后 `block_on` 回收协程句柄。
-            unsafe { (&mut *self.write_channel.get()).request_shutdown() };
+            unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
             let _ = self.runtime.block_on(jh);
         }
     }
@@ -568,7 +491,7 @@ impl<C, D, H> Drop for Client<C, D, H> {
     fn drop(&mut self) {
         if let Some(jh) = self.writer_handle.take() {
             // SAFETY: 客户端销毁时通知后台写入协程退出并等待其清理完毕。
-            unsafe { (&mut *self.write_channel.get()).request_shutdown() };
+            unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
             let _ = self.runtime.block_on(jh);
         }
     }

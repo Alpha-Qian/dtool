@@ -9,6 +9,7 @@
 //! 6. 断点续传（`PackedTaskMeta`）在 `ETag` 一致与 `ETag` 变更（含 200 回退与 206 变更）下的正确性；
 //! 7. CLI 参数解析、`run_cli` 与编译产物 `dtool` 二进制端到端执行。
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -1094,6 +1095,40 @@ fn test_external_runtime_async_progress_hook_and_cli_continue() {
     assert!(!samples.is_empty(), "应至少收到一次实时进度回调");
     assert!(samples.windows(2).all(|w| w[0] <= w[1]), "进度必须单调非递减");
     assert_eq!(*samples.last().unwrap(), payload.len() as u64);
+
+    // 2b. 验证无 Rc 栈借用异步钩子接口：同 Runtime 下并发 join 两个任务共享栈上 ErrorLog 与各自进度回调
+    let out_a = TempFileGuard::new("async_concurrent_a.bin");
+    let out_b = TempFileGuard::new("async_concurrent_b.bin");
+    let req_a = DownloadRequest::to_file(&srv.url("/file.bin"), out_a.path()).unwrap();
+    let req_b = DownloadRequest::to_file(&srv.url("/file.bin"), out_b.path()).unwrap();
+    let shared_err_log = UnsafeCell::new(ErrorLog::<DownloadError>::new());
+    let prog_a_max = UnsafeCell::new(0u64);
+    let prog_b_max = UnsafeCell::new(0u64);
+    let hook_a = UnsafeCell::new(|p: dtool::DownloadProgress| {
+        // SAFETY: 单线程测试运行时内同步更新最大进度。
+        let cur = unsafe { &mut *prog_a_max.get() };
+        *cur = (*cur).max(p.downloaded_bytes);
+    });
+    let hook_b = UnsafeCell::new(|p: dtool::DownloadProgress| {
+        // SAFETY: 单线程测试运行时内同步更新最大进度。
+        let cur = unsafe { &mut *prog_b_max.get() };
+        *cur = (*cur).max(p.downloaded_bytes);
+    });
+    let (res_a, res_b) = client.runtime().block_on(futures::future::join(
+        client.download_request_async_with_hooks(req_a, &shared_err_log, &hook_a),
+        client.download_request_async_with_hooks(req_b, &shared_err_log, &hook_b),
+    ));
+    let rep_a = res_a.unwrap();
+    let rep_b = res_b.unwrap();
+    assert_eq!(rep_a.total_bytes, payload.len() as u64);
+    assert_eq!(rep_b.total_bytes, payload.len() as u64);
+    assert_eq!(std::fs::read(out_a.path()).unwrap(), *payload);
+    assert_eq!(std::fs::read(out_b.path()).unwrap(), *payload);
+    assert_eq!(prog_a_max.into_inner(), payload.len() as u64);
+    assert_eq!(prog_b_max.into_inner(), payload.len() as u64);
+    assert!(shared_err_log.into_inner().is_empty());
+    assert_eq!(client.active_task_count(), 0, "并发异步下载完成后活跃任务计数应归零");
+    assert!(client.pool_idle_buffers() >= 16, "并发异步下载完成后内存池缓冲区应全部归还");
 
     // 3. 验证 CLI `-c / --continue`：首次中断生成 `.dtool.part` 与 `.dtool.meta`，第二次自动恢复并原子重命名
     let out_cli = TempFileGuard::new("cli_continue.bin");

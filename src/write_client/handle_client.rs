@@ -6,7 +6,6 @@
 
 use std::cell::UnsafeCell;
 use std::io;
-use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 use compio::buf::BufResult;
@@ -67,6 +66,22 @@ pub struct WriteChannel {
     pub(crate) writer_waker: Option<Waker>,
     /// 置为 `true` 时通知后台写入执行器优雅退出
     pub(crate) shutdown: bool,
+}
+
+/// 聚合集中写入句柄池与边缘触发通道的共享核心（供下载协程与后台写入协程通过单个 `Rc` 共享）。
+pub(crate) struct WriterCore {
+    pub(crate) handles: UnsafeCell<HandleClient>,
+    pub(crate) channel: UnsafeCell<WriteChannel>,
+}
+
+impl WriterCore {
+    /// 创建一对绑定在一起的集中写入句柄管理器与边缘触发通道。
+    pub(crate) fn new(suggest_flush_size: usize) -> Self {
+        Self {
+            handles: UnsafeCell::new(HandleClient::new()),
+            channel: UnsafeCell::new(WriteChannel::with_flush_size(suggest_flush_size)),
+        }
+    }
 }
 
 /// 写入执行器控制命令。
@@ -311,30 +326,27 @@ pub(crate) async unsafe fn write_batches_and_recycle(
 /// - 正常收尾调用 [`Self::flush_and_close`] 或 [`Self::abort_and_close`]；
 /// - 若持有该守卫的协程在 `.await` 处被超时或外部 `select` 直接取消（Drop），
 ///   `Drop` 实现会在单线程下安全清理 `Slab<WriteHandle>` 槽位与残留缓冲区（或委派后台写入协程在途归零后清理）。
-pub(crate) struct WriteHandleGuard {
-    handles: Rc<UnsafeCell<HandleClient>>,
-    channel: Rc<UnsafeCell<WriteChannel>>,
-    mem_pool: Rc<UnsafeCell<MemPool>>,
+pub(crate) struct WriteHandleGuard<'a> {
+    writer: &'a WriterCore,
+    mem_pool: &'a UnsafeCell<MemPool>,
     handle_index: HandleIndex,
     closed: bool,
 }
 
-impl WriteHandleGuard {
+impl<'a> WriteHandleGuard<'a> {
     /// 注册一个新的集中写入句柄并绑定到 RAII 守卫。
     pub(crate) fn new(
-        handles: Rc<UnsafeCell<HandleClient>>,
-        channel: Rc<UnsafeCell<WriteChannel>>,
-        mem_pool: Rc<UnsafeCell<MemPool>>,
+        writer: &'a WriterCore,
+        mem_pool: &'a UnsafeCell<MemPool>,
         file: File,
         start_position: u64,
     ) -> Self {
         let handle_index = {
             // SAFETY: 单线程同步插入新 WriteHandle，块结束立即释放借用。
-            unsafe { (&mut *handles.get()).new_handle(file, start_position) }
+            unsafe { (&mut *writer.handles.get()).new_handle(file, start_position) }
         };
         Self {
-            handles,
-            channel,
+            writer,
             mem_pool,
             handle_index,
             closed: false,
@@ -352,8 +364,13 @@ impl WriteHandleGuard {
         self.closed = true;
         // SAFETY: 单线程协程收尾刷盘，不跨 `.await` 持有 `UnsafeCell` 借用。
         unsafe {
-            flush_and_close_handle(&self.handles, &self.channel, &self.mem_pool, self.handle_index)
-                .await
+            flush_and_close_handle(
+                &self.writer.handles,
+                &self.writer.channel,
+                self.mem_pool,
+                self.handle_index,
+            )
+            .await
         }
     }
 
@@ -362,19 +379,24 @@ impl WriteHandleGuard {
         self.closed = true;
         // SAFETY: 单线程协程安全中止句柄。
         unsafe {
-            abort_and_close_handle(&self.handles, &self.channel, &self.mem_pool, self.handle_index)
-                .await;
+            abort_and_close_handle(
+                &self.writer.handles,
+                &self.writer.channel,
+                self.mem_pool,
+                self.handle_index,
+            )
+            .await;
         }
     }
 }
 
-impl Drop for WriteHandleGuard {
+impl Drop for WriteHandleGuard<'_> {
     fn drop(&mut self) {
         if self.closed {
             return;
         }
         // SAFETY: 单线程运行时内同步检查并回收未显式关闭的句柄。
-        let hc = unsafe { &mut *self.handles.get() };
+        let hc = unsafe { &mut *self.writer.handles.get() };
         let Some(handle) = hc.handlers.get_mut(self.handle_index) else {
             return;
         };
@@ -389,7 +411,7 @@ impl Drop for WriteHandleGuard {
             // 后台协程正在对该句柄执行在途写入：标记交由后台协程在 `in_flight_writes` 归零后移除
             handle.aborted_on_drop = true;
             // SAFETY: 单线程同步唤醒后台写入协程。
-            unsafe { (&mut *self.channel.get()).wake_write_executer() };
+            unsafe { (&mut *self.writer.channel.get()).wake_write_executer() };
         }
     }
 }

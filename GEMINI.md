@@ -74,7 +74,7 @@ src/
 │   ├── freeze_vec.rs           # PinMem / PinData / PinVec：基于 std::alloc 4096 字节地址对齐的固定容量页缓冲区
 │   └── io_vector.rs            # IoVector：实现 compio::buf::IoVectoredBuf 的 O(1) 长度聚合包装
 └── write_client/               # [集中写入层] 异步聚合落盘协程
-    ├── handle_client.rs        # WriteHandle（含在途写入计数与防槽位复用标志）、HandleClient、WriteChannel、flush_and_close_handle
+    ├── handle_client.rs        # WriterCore、WriteHandle（含在途写入计数与防槽位复用标志）、HandleClient、WriteChannel、WriteHandleGuard、flush_and_close_handle
     └── write_executer.rs       # execute_forever / execute_until_shutdown：后台集中向量化落盘并批量归还 MemPool
 tests/
 └── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
@@ -95,7 +95,7 @@ tests/
    - 调用读取前必须保证剩余容量大于 `0`（例如 `buf.capacity() > buf.len()`），否则将读入 `0` 字节。
 
 ### 4.2 单线程并发模型：`Slab` + `UnsafeCell`（无锁设计）
-1. **不使用 `Arc<Mutex<T>>`**：`compio` 采用单线程局部协程模型（`!Send`），跨协程共享组件（`MemPool`、`HandleClient`、`WriteChannel`、`CookieJar`、`ErrorHook`）通过 `Rc<UnsafeCell<T>>` / `&UnsafeCell<T>` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）访问。
+1. **不使用 `Arc<Mutex<T>>`，并最小化 `Rc`**：`compio` 采用单线程局部协程模型（`!Send`），仅跨越 `'static` 常驻/局部后台写入协程（`execute_forever`）生命周期及承担取消安全延迟回收（`aborted_on_drop`）的 `MemPool` 与 `WriterCore`（聚合 `HandleClient` 与 `WriteChannel`）使用 `Rc` 共享；其余客户端组件（`CookieJar`、`DNS`、`HttpStream`、`Slab<Task>`）、外部钩子（`ErrorHook`、`ProgressHook`）以及单任务多流分段协程均通过结构化并发（`FuturesUnordered`）与栈生命周期借用 `&UnsafeCell<T>` / `&T` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）零 `Rc` 共享。
 2. **借用生命周期红线（Safety Invariant）**：
    - **绝对禁止跨越 `.await` 挂起点持有从 `UnsafeCell` 取出的 `&mut T` 或 `&T` 引用！**
    - 必须在同步代码块内完成缓冲区弹出、压入、`std::mem::take` 或状态更新，立即释放借用，随后再执行 `.await` I/O。
