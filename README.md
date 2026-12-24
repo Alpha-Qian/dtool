@@ -262,3 +262,9 @@ cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo test -- --nocapture
 ```
+
+---
+
+## 许可证
+
+本项目采用 [GNU General Public License v3.0 (GPLv3)](LICENSE) 开源协议。
