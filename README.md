@@ -1,6 +1,6 @@
 # dtool
 
-基于 **完成式异步运行时（[`compio`](https://github.com/compio-rs/compio)）** 与零拷贝 HTTP/1.1 解析器（`httparse`）构建的高性能、单线程多流（多连接）4KB 对齐分段下载器，同时提供 **Rust 库（Library）** 与 **命令行工具（CLI）**。
+基于 **完成式异步运行时（[`compio`](https://github.com/compio-rs/compio)）** 与底层多协议 HTTP 引擎（HTTP/1.1 + **自研 HTTP/2** + **`quiche` HTTP/3 / QUIC** + **`quiche` 内置 BoringSSL TLS**）构建的高性能、单线程多流（多连接）4KB 对齐分段下载器，同时提供 **Rust 库（Library）** 与 **命令行工具（CLI）**。
 
 `dtool` 不依赖 `reqwest` 等高层 HTTP 客户端，而是直接面向操作系统异步 I/O 原语（Windows IOCP / Linux `io_uring`），围绕**单线程无锁协程协作**、**4KB 页对齐缓冲池复用**、**双缓冲向量化接收**与**集中式向量化落盘**进行设计。
 
@@ -25,9 +25,13 @@
   - 严格区分跨会话持久化元数据（`PackedTaskMeta`：`raw_url`、`ETag`、`Last-Modified`、`file_size`、自定义头、`downloaded_offset`、`unfinished_ranges` 离散未完成区间及内置文本序列化）与单次运行态；
   - 区分永久重定向（`301`/`308`）与临时重定向（`302`/`303`/`307`），跨域重定向自动剥离 `Authorization`/`Cookie` 敏感头并防御 Cookie Tossing；
   - 支持 `416` 已完成续传识别、`.dtool.part` 临时文件原子重命名、以及单线程无锁实时进度回调 `ProgressHook`。
+- **全协议栈（HTTP/1.1 + 自研 HTTP/2 + `quiche` HTTP/3 + 内置 BoringSSL TLS）**：
+  - 默认内置 `quiche` 同源 BoringSSL TLS 与系统/自定义根证书验证，`https://` 通过 ALPN 自动优先协商 `h2` 并平滑回退 `http/1.1`；
+  - 自研 RFC 9113 + RFC 7541 HPACK HTTP/2 客户端与基于 `quiche` 的 HTTP/3 客户端均在同源单连接上以 0-RTT 多路复用并发拉取多段 `Range`，超过并发上限自动扩容连接，嗅探收缩首流时发送 `RST_STREAM(CANCEL)` / `STOP_SENDING` 而不断连；
+  - 支持 `HttpVersionPref::Http3` 建连失败自动回退至 TCP/TLS（H2 / HTTP/1.1），以及 `Http3Only` 严格模式和明文 `h2c` Prior Knowledge。
 - **可裁剪 Feature 与无全局状态依赖注入**：
   - `clap` 与 CLI 模块置于默认开启的 `cli` feature 下，纯库调用方可配置 `default-features = false` 零 CLI 依赖引入；
-  - DNS 解析（`DNS`）、底层字节流/TLS/代理（`HttpStream`）、Cookie 管理（`CookieJar`）与观测钩子（`ErrorHook` / `ProgressHook`）均通过泛型注入 `Client<C, D, H>`。
+  - DNS 解析（`DNS`）、底层传输/TLS/代理（`TransportProvider` 与兼容 `HttpStream`）、Cookie 管理（`CookieJar`）与观测钩子（`ErrorHook` / `ProgressHook`）均通过泛型注入 `Client<C, D, T>`。
 
 ---
 
@@ -78,9 +82,9 @@ dtool http://example.com/large.iso \
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `<URL>` | 必填 | 目标下载 URL（内置 `TcpConnector` 支持明文 `http://`） |
+| `<URL>` | 必填 | 目标下载 URL（支持 `http://` 与 `https://`，默认内置 BoringSSL TLS 与 ALPN 自动协商） |
 | `-o, --output <PATH>` | 自动推导 | 输出文件路径；缺省时优先取响应 `Content-Disposition` 清洗后的安全文件名，其次取 URL 路径末段，兜底 `download.bin` |
-| `-n, --connections <N>` | `8` | 单任务最大并发分段连接数 |
+| `-n, --connections <N>` | `8` | 单任务最大并发分段流/连接数 |
 | `-H, --header <NAME: VALUE>` | 无 | 自定义 HTTP 请求头，可重复传入多次 |
 | `--buffer-kb <KB>` | `64` | 池化单块缓冲区大小（KB，自动按 4KB 向上对齐） |
 | `--flush-kb <KB>` | `1024` | 单写入句柄触发后台向量化刷盘的积压阈值（KB） |
@@ -91,6 +95,12 @@ dtool http://example.com/large.iso \
 | `-c, --continue` | `false` | 启用断点续传（使用 `.dtool.part` + `.dtool.meta` 崩溃恢复并在完成后原子重命名） |
 | `--connect-timeout <SECS>` | `30` | 连接建立与响应头读取超时秒数（`0` 表示不限制） |
 | `--read-timeout <SECS>` | `30` | 响应体单次网络读取超时秒数（`0` 表示不限制） |
+| `--http1.1` | `false` | 强制仅使用 HTTP/1.1 |
+| `--http2` | `false` | 强制使用自研 HTTP/2（`https` 走 ALPN `h2`，`http` 走明文 `h2c`） |
+| `--http3` | `false` | 优先尝试 HTTP/3 (QUIC)，失败自动回退至 TCP/TLS（H2 / HTTP/1.1） |
+| `--http3-only` | `false` | 强制仅使用基于 `quiche` 的 HTTP/3 (QUIC)，禁止回退 |
+| `-k, --insecure` | `false` | 跳过服务端 TLS 证书有效性校验（仅限调试或自签名环境） |
+| `--cacert <PEM>` | 无 | 指定额外信任的自定义 CA 证书 PEM 文件路径 |
 | `-q, --quiet` | `false` | 静默模式（不输出实时进度与下载完成摘要） |
 
 ---
@@ -208,9 +218,9 @@ async fn resume_example() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 4. 注入自定义 TLS / 代理 / DNS / CookieJar
+### 4. 注入自定义传输 / 代理 / DNS / CookieJar
 
-默认 `Client::with_defaults()` 使用 `MemoryCookieJar` + `SystemDns` + `TcpConnector`（明文 TCP）。如需支持 `https://`、HTTP/SOCKS5 代理、读写超时或持久化 Cookie 存储，可实现对应 Trait 并通过 `Client::new` / `Client::new_with_config` 注入：
+默认 `Client::with_defaults()` 使用 `MemoryCookieJar` + `SystemDns` + `DefaultConnector`（内置 BoringSSL TLS + HTTP/1.1 + 自研 HTTP/2 + `quiche` HTTP/3）。如需接入 HTTP/SOCKS5 代理、自定义 TLS 栈或持久化 Cookie 存储，可实现 `TransportProvider`（通过 `Client::with_transport` 注入）或兼容单流 trait `HttpStream`（通过 `Client::new` / `Client::new_with_config` 注入）：
 
 ```rust
 use std::net::SocketAddr;
@@ -272,19 +282,20 @@ impl HttpStream for MyTlsConnector {
 | 模块 | 路径 | 职责 |
 | :--- | :--- | :--- |
 | 下载层 | `src/download/` | `Client` 单例、两阶段嗅探状态机、4KB 分段规划（`schedule.rs`）、动态区间二分（`manager.rs`）、多流引擎（`download_stream.rs`）与错误/钩子模型 |
-| 传输层 | `src/transport/` | `DNS`/`HttpStream`/`CookieJar` 抽象及默认实现、HTTP/1.1 报文收发与重定向、安全文件名解析、`HeaderStrategy` 与原地 `ChunkedDecoder` |
+| 传输层 | `src/transport/` | `DNS`/`HttpStream`/`TransportProvider`/`CookieJar` 抽象、BoringSSL TLS（`tls.rs`）、统一会话与重定向（`client_session.rs`）、HTTP/1.1、自研 HTTP/2（`h2/`）与 `quiche` HTTP/3（`h3/`） |
 | 页分配层 | `src/page_alloc/` | `MemPool` 零重分配缓冲复用池、`PagedBuffer`、`IoVector` 及 4096 字节地址对齐 `PinMem`/`PinData` |
 | 集中写入层 | `src/write_client/` | `WriteHandle`、`HandleClient`、`WriteChannel` 与后台异步定位向量化落盘协程 `execute_forever` |
 | 基础工具层 | `src/utils/` | `EitherFuture`/`EitherOutput`、`JoinWithCleanup`、`merge_either_futures` 等静态分发 `Future` 工具与 `Slab` 索引类型别名 |
 | 命令行层 | `src/cil.rs`, `src/main.rs` | 基于 `clap` 的参数解析与 `dtool` 可执行程序入口 |
-| 集成测试 | `tests/integration_test.rs` | 本地可控 HTTP/1.1 服务端端到端测试（多流 4KB 对齐、嗅探回退、Chunked、301/302 + Cookie、断流重试与动态窃取、断点续传、CLI 二进制） |
+| 集成测试 | `tests/` | `integration_test.rs`（HTTP/1.1 全场景）与 `h2_h3_integration_test.rs`（BoringSSL HTTPS H1、自研 H2/h2c、跨协议重定向、`quiche` H3、回退与 CLI 端到端） |
 
 ---
 
-## 协议支持与限制
+## 协议支持
 
-- **HTTP 版本**：当前面向 **HTTP/1.1** 协议设计。
-- **TLS / 代理**：为保持核心无全局状态且不绑定特定 TLS 栈，内置 `TcpConnector` 仅处理明文 `http://`；请求 `https://` 会返回明确提示错误，请通过实现 `transport::HttpStream` 注入 TLS 或代理实现。
+- **HTTP/1.1**：完整支持明文 `http://` 与 BoringSSL `https://`，保留双缓冲向量化接收、原地 `chunked` 解码与 Keep-Alive 空闲流复用。
+- **HTTP/2（自研）**：完整实现 RFC 9113 帧协议与 RFC 7541 HPACK（含静态 Huffman、敏感头 Never Indexed、`1xx` 跳过、`PING ACK`、`HEADERS`+`CONTINUATION`、流控窗口恢复与单连多流复用扩容），支持 TLS ALPN `h2` 与明文 `h2c` Prior Knowledge。
+- **HTTP/3（`quiche`）**：基于 `quiche` + `compio::net::UdpSocket` 的无 `spawn` QUIC/HTTP/3 客户端，共享同一份 BoringSSL 证书验证配置，支持单 QUIC 连接多路复用、`Http3` 自动回退 TCP/TLS 与 `Http3Only` 严格模式。
 
 ---
 

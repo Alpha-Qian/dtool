@@ -15,7 +15,8 @@ impl DNS for SystemDns {
     type Error = io::Error;
 
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Self::Error> {
-        let addrs = (host, port).to_socket_addrs_async().await?;
+        let clean_host = crate::transport::tls::strip_host_brackets(host);
+        let addrs = (clean_host, port).to_socket_addrs_async().await?;
         let list: Vec<SocketAddr> = addrs.collect();
         if list.is_empty() {
             return Err(io::Error::new(
@@ -24,5 +25,22 @@ impl DNS for SystemDns {
             ));
         }
         Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    #[compio::test]
+    async fn system_dns_resolves_bracketed_ipv6_literal() {
+        let addrs = SystemDns.resolve("[::1]", 8080).await.unwrap();
+        assert!(
+            addrs
+                .iter()
+                .any(|a| a.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST) && a.port() == 8080),
+            "期望成功解析带方括号的 IPv6 字面量 [::1]:8080，实际: {addrs:?}"
+        );
     }
 }

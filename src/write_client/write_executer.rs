@@ -139,7 +139,8 @@ pub(crate) async unsafe fn execute_until_shutdown(
                         }
                         other @ (HandleState::Idle
                         | HandleState::Queued
-                        | HandleState::Failed(_)) => {
+                        | HandleState::Failed(_)
+                        | HandleState::Poisoned) => {
                             debug_assert!(false, "在途写入结束时遇到非法状态");
                             handle.state = other;
                         }
@@ -491,7 +492,7 @@ mod tests {
             (&mut *client.mem_pool.get()).extend(dead.vector_iobuf);
         }
 
-        // 3. 验证 Failed 态推入新缓冲时返回错误、归还新缓冲并重置为 Idle
+        // 3. 验证 Failed 态推入新缓冲时返回错误、清空既有积压缓冲并切入终态 Poisoned（不再落盘）
         let guard2 = WriteHandleGuard::new(
             &client.writer,
             &client.task_client,
@@ -500,7 +501,17 @@ mod tests {
             0,
         );
         let idx2 = guard2.index();
+        let mut stale = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+        stale.extend_from_slice(&[0xEEu8; 4096]);
         unsafe {
+            push_buffer_and_maybe_wake(
+                &client.writer.handles,
+                &client.writer.channel,
+                &client.mem_pool,
+                idx2,
+                stale,
+            )
+            .unwrap();
             (&mut *client.writer.handles.get()).handlers[idx2].state =
                 HandleState::Failed(std::io::Error::other("mock disk error"));
         }
@@ -518,12 +529,27 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "mock disk error");
         unsafe {
-            assert!(matches!(
-                (&*client.writer.handles.get()).handlers[idx2].state,
-                HandleState::Idle
-            ));
+            let hc = &*client.writer.handles.get();
+            assert!(matches!(hc.handlers[idx2].state, HandleState::Poisoned));
+            assert_eq!(hc.handlers[idx2].total_len, 0);
+            assert!(hc.handlers[idx2].vector_iobuf.is_empty());
         }
-        drop(guard2);
+        // Poisoned 态下再次推入必须拒绝，flush_and_close 不得再写出任何字节
+        let mut b2 = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+        b2.extend_from_slice(&[0xEFu8; 4096]);
+        assert!(
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    idx2,
+                    b2,
+                )
+            }
+            .is_err()
+        );
+        guard2.flush_and_close().await.unwrap();
 
         let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
         assert!(idle >= 8, "期望所有池化缓冲均已归还，当前空闲数: {idle}");

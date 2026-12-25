@@ -1,12 +1,13 @@
 //! 下载任务分层结果、完成报告与残余断点错误模型。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use http::Uri;
 use thiserror::Error;
 
 use crate::download::error::DownloadError;
 use crate::transport::header_praser::PackedTaskMeta;
+use crate::transport::interface::HttpVersion;
 
 /// 任务尚未初始化握手前的结果类型。
 pub type TaskCreateResult<T> = Result<T, TaskUninitedError>;
@@ -30,6 +31,8 @@ pub struct TaskInitedError {
     pub source: DownloadError,
     /// 可用于后续断点续传的最小持久化状态
     pub checkpoint: PackedTaskMeta,
+    /// 已解析确定的最终目标落盘路径（便于目录输出模式下自动保存 `.dtool.meta` 侧车文件）
+    pub output_path: Option<PathBuf>,
 }
 
 /// 顶层统一任务失败类型，区分初始化前失败与初始化后可恢复失败。
@@ -71,14 +74,22 @@ impl TaskFailure {
             Self::Inited(e) => Some(&e.checkpoint),
         }
     }
+
+    /// 若任务已初始化并确定了目标输出路径，返回该路径（便于目录输出模式下落盘 `.dtool.meta`）。
+    pub fn output_path(&self) -> Option<&Path> {
+        match self {
+            Self::Uninited(_) => None,
+            Self::Inited(e) => e.output_path.as_deref(),
+        }
+    }
 }
 
 /// 实际执行的下载连接模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionMode {
-    /// 单连接下载（或从 Sniffing 平滑回退到单连接）
+    /// 单流下载（或从 Sniffing 平滑回退到单流）
     SingleConnect,
-    /// 多连接并发分段下载（记录本任务实际启动的分段流数量，保留历史拼写 `MutiConnect`）
+    /// 多流并发分段下载（记录本任务实际启动的分段流数量，保留历史拼写 `MutiConnect`）
     MutiConnect(usize),
 }
 
@@ -91,6 +102,8 @@ pub struct DownloadReport {
     pub final_url: Uri,
     /// 持久化 URL（包含 301/308 永久重定向更新）
     pub persistent_url: Uri,
+    /// 实际使用的 HTTP 协议版本（`HTTP/1.1` / `HTTP/2` / `HTTP/3`）
+    pub http_version: HttpVersion,
     /// 本次任务最终文件总字节数
     pub total_bytes: u64,
     /// 实际使用的连接模式

@@ -55,6 +55,8 @@ pub enum MemoryCookieError {
         request_host: String,
         cookie_domain: String,
     },
+    #[error("Set-Cookie 名称或值包含非法控制字符")]
+    InvalidControlChars,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +184,17 @@ impl CookieJar for MemoryCookieJar {
 
         let name = parsed.name().to_string();
         let value = parsed.value().to_string();
+        // RFC 6265 §4.1.1：拒绝包含 CTL（含 CR/LF/NUL）或分隔符 ';' 的 Cookie，阻断跨协议 CRLF 注入与走私
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b';' || b == b'=')
+            || value
+                .bytes()
+                .any(|b| b < 0x20 || b == 0x7f || b == b';')
+        {
+            return Err(MemoryCookieError::InvalidControlChars);
+        }
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -311,6 +324,14 @@ mod tests {
             .set_cookie(&evil, b"stolen=1; Domain=bank.test; Path=/")
             .unwrap_err();
         assert!(matches!(err, MemoryCookieError::DomainMismatch { .. }));
+
+        // 含 CR/LF/NUL 的 Cookie 必须被拒绝，阻断跨协议 HTTP/1.1 请求头注入
+        let crlf_err = jar
+            .set_cookie(&evil, b"sid=ok\r\nX-Injected: 1")
+            .unwrap_err();
+        assert!(matches!(crlf_err, MemoryCookieError::InvalidControlChars));
+        let nul_err = jar.set_cookie(&evil, b"sid=a\0b").unwrap_err();
+        assert!(matches!(nul_err, MemoryCookieError::InvalidControlChars));
 
         // IP 字面量不得进行后缀匹配
         let ip1: Uri = "http://127.0.0.1/a".parse().unwrap();

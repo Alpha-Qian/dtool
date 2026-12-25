@@ -1,11 +1,11 @@
-//! `dtool` — 基于 `compio` 完成式异步运行时与底层 HTTP/1.1 协议引擎构建的
-//! 高性能单线程多连接（多流）4KB 对齐分段下载器。
+//! `dtool` — 基于 `compio` 完成式异步运行时与底层多协议 HTTP 引擎（HTTP/1.1 + 自研 HTTP/2 + `quiche` HTTP/3 + 内置 BoringSSL TLS）
+//! 构建的高性能单线程多流 4KB 对齐分段下载器。
 //!
 //! 四大核心子系统：
 //! - [`download`]：顶层下载客户端、两阶段嗅探状态机、4KB 分段调度与区间动态二分；
 //! - [`page_alloc`]：4KB 对齐内存页与 `MemPool` 零重分配缓冲复用池；
 //! - [`write_client`]：边缘触发的集中式异步向量化磁盘写入协程；
-//! - [`transport`]：外部依赖注入网络接口（`DNS`/`HttpStream`/`CookieJar`）、HTTP/1.1 收发、两阶段重定向与原地 `chunked` 解码器。
+//! - [`transport`]：外部依赖注入网络接口（`DNS`/`HttpStream`/`TransportProvider`/`CookieJar`）、BoringSSL TLS、HTTP/1.1、自研 HTTP/2 与 `quiche` HTTP/3。
 
 #[cfg(feature = "cli")]
 pub mod cil;
@@ -24,9 +24,14 @@ pub use download::{
 };
 pub use page_alloc::{DEFAULT_BUFFER_SIZE, Mem, MemPool, PAGE_SIZE, Page4K, PagedBuffer};
 pub use transport::{
-    CheckExt, ChunkedDecoder, ContentRange, CookieJar, DNS, DefaultHeaderStrategy, H1Error,
-    HeaderError, HeaderIter, HeaderStrategy, HttpStream, MemoryCookieError, MemoryCookieJar,
-    NoopCookie, PackedTaskMeta, ResponseMeta, SystemDns, TcpConnectError, TcpConnector,
+    AlpnProtocol, BoringTlsConnector, CheckExt, ChunkedDecoder, ContentRange, CookieJar, DNS,
+    DefaultConnector, DefaultHeaderStrategy, H1Error, H2ClientHandle, H2Config, H2DriverInit,
+    H2Error, H2ResponseHead, H2ResponseStream, H3ClientHandle, H3Config, H3DriverInit, H3Error,
+    H3ResponseHead, H3ResponseStream, HeaderError, HeaderIter, HeaderStrategy, HttpStream,
+    HttpVersion, HttpVersionPref, MaybeTlsStream, MemoryCookieError, MemoryCookieJar,
+    NegotiatedTransport, NoopCookie, PackedTaskMeta, ResponseMeta, StreamTransport,
+    StreamTransportError, SystemDns, TcpConnectError, TcpConnector, TlsCodec, TlsConfig, TlsError,
+    TlsStream, TransportConnectError, TransportProvider,
 };
 pub use utils::{
     ConnectIndex, EitherFuture, EitherOutput, HandleIndex, JoinWithCleanup, TaskId, TaskIndex,

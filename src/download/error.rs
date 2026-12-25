@@ -4,8 +4,11 @@ use std::io;
 
 use thiserror::Error;
 
+use crate::transport::h2::H2Error;
+use crate::transport::h3::H3Error;
 use crate::transport::header_praser::HeaderError;
 use crate::transport::http_methods::H1Error;
+use crate::transport::tls::TlsError;
 
 /// 传输层错误聚合。
 #[derive(Debug, Error)]
@@ -13,6 +16,15 @@ pub enum TransportError {
     /// HTTP/1.1 协议收发与解析错误
     #[error("HTTP/1.1 错误: {0}")]
     H1(#[from] H1Error),
+    /// 自研 HTTP/2 协议错误
+    #[error("HTTP/2 错误: {0}")]
+    H2(#[from] H2Error),
+    /// 基于 quiche 的 HTTP/3 / QUIC 错误
+    #[error("HTTP/3 错误: {0}")]
+    H3(#[from] H3Error),
+    /// BoringSSL TLS 配置与握手错误
+    #[error("TLS 错误: {0}")]
+    Tls(#[from] TlsError),
     /// 头部策略校验错误
     #[error("响应头校验错误: {0}")]
     Header(#[from] HeaderError),
@@ -60,6 +72,24 @@ pub enum DownloadError {
 impl From<H1Error> for DownloadError {
     fn from(e: H1Error) -> Self {
         Self::Transport(TransportError::H1(e))
+    }
+}
+
+impl From<H2Error> for DownloadError {
+    fn from(e: H2Error) -> Self {
+        Self::Transport(TransportError::H2(e))
+    }
+}
+
+impl From<H3Error> for DownloadError {
+    fn from(e: H3Error) -> Self {
+        Self::Transport(TransportError::H3(e))
+    }
+}
+
+impl From<TlsError> for DownloadError {
+    fn from(e: TlsError) -> Self {
+        Self::Transport(TransportError::Tls(e))
     }
 }
 

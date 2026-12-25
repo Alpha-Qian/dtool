@@ -1,11 +1,11 @@
-//! 下载器顶层客户端单例 `Client<C, D, H>`。
+//! 下载器顶层客户端单例 `Client<C, D, T>`。
 //!
 //! 不持有任何 `compio::runtime::Runtime`，也不在内部调用 `spawn`：
 //! 构造客户端时直接返回 `(Client, impl Future<Output = ()> + 'static)`，
 //! 由调用方通过 `join`、`FuturesUnordered` 或自定义执行器驱动后台集中写入协程；
 //! 当需要将写入协程与下载任务放入同一迭代器或集合时，使用 [`EitherFuture`] 静态分发枚举替代 `dyn Future`。
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use http::{HeaderName, HeaderValue, Uri};
 use slab::Slab;
 
-use crate::download::download_stream::{OutputTarget, SharedRuntime, execute_download_task};
+use crate::download::download_stream::{OutputTarget, execute_download_task};
 use crate::download::error::DownloadError;
 use crate::download::interface::{
     ErrorHook, MutErrorHook, MutProgressHook, NoopErrorHook, NoopProgressHook, ProgressHook,
@@ -25,8 +25,10 @@ use crate::download::task::Task;
 use crate::page_alloc::{DEFAULT_BUFFER_SIZE, MemPool, PAGE_SIZE, align_up_4k};
 use crate::transport::header_praser::PackedTaskMeta;
 use crate::transport::interface::{
-    CookieJar, DNS, HttpStream, MemoryCookieJar, SystemDns, TcpConnector,
+    CookieJar, DNS, DefaultConnector, HttpStream, HttpVersionPref, MemoryCookieJar,
+    StreamTransport, SystemDns, TransportProvider,
 };
+use crate::transport::tls::TlsConfig;
 use crate::utils::future::{EitherFuture, JoinWithCleanup, merge_writer_and_futures};
 use crate::write_client::handle_client::{DEFAULT_SUGGEST_FLUSH_SIZE, WriterCore};
 use crate::write_client::write_executer::execute_forever;
@@ -34,7 +36,7 @@ use crate::write_client::write_executer::execute_forever;
 /// 下载器运行参数配置。
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
-    /// 单任务最大并发分段连接数（默认 `8`）
+    /// 单任务最大并发分段流数量（默认 `8`）
     pub max_connections: usize,
     /// 池化单块缓冲区大小（字节，自动向上对齐到 4KB 整数倍，默认 `64KB`）
     pub buffer_size: usize,
@@ -58,6 +60,10 @@ pub struct DownloadConfig {
     pub retry_initial_backoff: Duration,
     /// 是否先写入 `<output>.dtool.part` 临时文件并在完成后原子重命名为目标文件（默认 `false`）
     pub use_part_file: bool,
+    /// HTTP 协议版本协商偏好（默认 `Auto`：`https://` 优先 ALPN 协商 `h2`，不支持则回退 `http/1.1`）
+    pub http_version: HttpVersionPref,
+    /// TLS 安全验证与根证书配置（默认基于 `quiche` 内置 BoringSSL 与系统根证书库）
+    pub tls: TlsConfig,
 }
 
 impl Default for DownloadConfig {
@@ -75,6 +81,8 @@ impl Default for DownloadConfig {
             read_timeout: Some(Duration::from_secs(30)),
             retry_initial_backoff: Duration::from_millis(200),
             use_part_file: false,
+            http_version: HttpVersionPref::Auto,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -95,6 +103,8 @@ impl DownloadConfig {
             read_timeout: self.read_timeout.filter(|d| !d.is_zero()),
             retry_initial_backoff: self.retry_initial_backoff,
             use_part_file: self.use_part_file,
+            http_version: self.http_version,
+            tls: self.tls.clone(),
         }
     }
 }
@@ -106,12 +116,16 @@ pub struct DownloadRequest {
     pub packed: PackedTaskMeta,
     /// 输出目标（精确文件路径或输出目录）
     pub output: OutputTarget,
-    /// 可选覆盖客户端默认的最大并发连接数
+    /// 可选覆盖客户端默认的最大并发流数量
     pub max_connections_override: Option<usize>,
     /// 可选覆盖最小分段大小
     pub min_segment_size_override: Option<u64>,
     /// 可选覆盖是否启用 `.dtool.part` 临时文件原子落盘
     pub use_part_file_override: Option<bool>,
+    /// 可选覆盖 HTTP 协议版本偏好（`Auto` / `Http11` / `Http2` / `Http3` / `Http3Only`）
+    pub http_version_override: Option<HttpVersionPref>,
+    /// 可选覆盖本次请求的 TLS 配置
+    pub tls_override: Option<TlsConfig>,
 }
 
 impl DownloadRequest {
@@ -126,6 +140,8 @@ impl DownloadRequest {
             max_connections_override: None,
             min_segment_size_override: None,
             use_part_file_override: None,
+            http_version_override: None,
+            tls_override: None,
         })
     }
 
@@ -140,6 +156,8 @@ impl DownloadRequest {
             max_connections_override: None,
             min_segment_size_override: None,
             use_part_file_override: None,
+            http_version_override: None,
+            tls_override: None,
         })
     }
 
@@ -151,6 +169,8 @@ impl DownloadRequest {
             max_connections_override: None,
             min_segment_size_override: None,
             use_part_file_override: None,
+            http_version_override: None,
+            tls_override: None,
         }
     }
 
@@ -166,7 +186,7 @@ impl DownloadRequest {
         self
     }
 
-    /// 覆盖本次任务的最大并发连接数。
+    /// 覆盖本次任务的最大并发连接/流数量。
     pub fn with_max_connections(mut self, n: usize) -> Self {
         self.max_connections_override = Some(n.max(1));
         self
@@ -183,13 +203,25 @@ impl DownloadRequest {
         self.use_part_file_override = Some(enabled);
         self
     }
+
+    /// 覆盖本次任务偏好的 HTTP 协议版本（H1 / H2 / H3 / Auto）。
+    pub fn with_http_version(mut self, pref: HttpVersionPref) -> Self {
+        self.http_version_override = Some(pref);
+        self
+    }
+
+    /// 覆盖本次任务的 TLS 配置（自定义 CA / 证书校验开关）。
+    pub fn with_tls_config(mut self, tls: TlsConfig) -> Self {
+        self.tls_override = Some(tls);
+        self
+    }
 }
 
-/// 客户端内部共享核心状态（由 [`Client`] 与后台集中写入协程共同通过单个 `Rc<ClientInner<C, D, H>>` 持有）。
-pub(crate) struct ClientInner<C, D, H> {
+/// 客户端内部共享核心状态（由 [`Client`] 与后台集中写入协程共同通过单个 `Rc<ClientInner<C, D, T>>` 持有）。
+pub(crate) struct ClientInner<C, D, T> {
     pub(crate) cookie_jar: UnsafeCell<C>,
     pub(crate) dns: D,
-    pub(crate) connector: H,
+    pub(crate) connector: T,
     pub(crate) task_client: UnsafeCell<Slab<Task>>,
     pub(crate) mem_pool: UnsafeCell<MemPool>,
     pub(crate) writer: WriterCore,
@@ -198,45 +230,64 @@ pub(crate) struct ClientInner<C, D, H> {
 
 /// 单线程无锁多流下载客户端单例（无内置 Runtime，不调用 `spawn`）。
 ///
-/// 内部仅通过单个 `Rc<ClientInner<C, D, H>>` 与后台集中写入协程共享内存池、写入队列与任务注册表。
-/// 通过构造函数获取 `(Client, writer_future)` 后，调用方须与下载任务并发轮询 `writer_future`
-/// （例如使用 [`Client::run_with_writer`]、[`Client::download_futures_with_writer`] 或外部执行器），
-/// 并在全部任务完成后调用 [`Client::shutdown`]（或释放 `Client`）使 `writer_future` 优雅退出。
-pub struct Client<C, D, H> {
-    inner: Rc<ClientInner<C, D, H>>,
+/// 内部仅通过单个 `Rc<ClientInner<C, D, T>>` 与后台集中写入协程共享内存池、写入队列与任务注册表。
+/// 默认使用 [`DefaultConnector`]（内置 BoringSSL TLS + 自研 HTTP/2 + `quiche` HTTP/3 + HTTP/1.1）。
+pub struct Client<C, D, T> {
+    inner: Rc<ClientInner<C, D, T>>,
 }
 
-impl Client<MemoryCookieJar, SystemDns, TcpConnector> {
-    /// 使用默认组件（`MemoryCookieJar` + `SystemDns` + `TcpConnector`）与默认配置创建客户端，
+impl Client<MemoryCookieJar, SystemDns, DefaultConnector> {
+    /// 使用默认组件（`MemoryCookieJar` + `SystemDns` + `DefaultConnector`）与默认配置创建客户端，
     /// 并返回需并发驱动的集中式写入协程 `Future`。
     pub fn with_defaults() -> (Self, impl Future<Output = ()> + 'static) {
         Self::with_config(DownloadConfig::default())
     }
 
-    /// 使用默认网络组件与自定义 [`DownloadConfig`] 创建客户端，
+    /// 使用默认全协议网络组件与自定义 [`DownloadConfig`] 创建客户端，
     /// 并返回需并发驱动的集中式写入协程 `Future`。
     pub fn with_config(config: DownloadConfig) -> (Self, impl Future<Output = ()> + 'static) {
-        Self::new_with_config(SystemDns, TcpConnector, MemoryCookieJar::new(), config)
+        Self::with_transport(
+            SystemDns,
+            DefaultConnector::new(),
+            MemoryCookieJar::new(),
+            config,
+        )
     }
 }
 
-impl<C, D, H> Client<C, D, H>
+impl<C, D, H> Client<C, D, StreamTransport<H>>
 where
     C: CookieJar + 'static,
     D: DNS + 'static,
     H: HttpStream + 'static,
 {
-    /// 使用外部注入的 `DNS`、`HttpStream` 与 `CookieJar` 创建默认配置客户端，
-    /// 并返回需并发驱动的集中式写入协程 `Future`。
+    /// 兼容入口：使用外部注入的 `DNS`、自定义 [`HttpStream`] 与 `CookieJar` 创建默认配置客户端。
     pub fn new(dns: D, connector: H, cookie_jar: C) -> (Self, impl Future<Output = ()> + 'static) {
         Self::new_with_config(dns, connector, cookie_jar, DownloadConfig::default())
     }
 
-    /// 使用外部注入组件与完整 [`DownloadConfig`] 创建客户端，
-    /// 直接返回后台集中向量化写入协程 `Future` 替代 `spawn`。
+    /// 兼容入口：使用外部注入 [`HttpStream`] 与完整 [`DownloadConfig`] 创建客户端。
     pub fn new_with_config(
         dns: D,
         connector: H,
+        cookie_jar: C,
+        config: DownloadConfig,
+    ) -> (Self, impl Future<Output = ()> + 'static) {
+        Self::with_transport(dns, StreamTransport(connector), cookie_jar, config)
+    }
+}
+
+impl<C, D, T> Client<C, D, T>
+where
+    C: CookieJar + 'static,
+    D: DNS + 'static,
+    T: TransportProvider + 'static,
+{
+    /// 使用外部注入的多协议 [`TransportProvider`]、`DNS`、`CookieJar` 与 [`DownloadConfig`] 创建客户端，
+    /// 直接返回后台集中向量化写入协程 `Future` 替代 `spawn`。
+    pub fn with_transport(
+        dns: D,
+        connector: T,
         cookie_jar: C,
         config: DownloadConfig,
     ) -> (Self, impl Future<Output = ()> + 'static) {
@@ -255,9 +306,7 @@ where
             config,
         });
 
-        // 直接返回集中向量化写入协程 Future，交由调用方与下载任务并发驱动
         let writer_fut = execute_forever(Rc::clone(&inner));
-
         (Self { inner }, writer_fut)
     }
 
@@ -285,12 +334,10 @@ where
     }
 
     /// 将集中式写入协程与指定下载逻辑合并为单一 `Future`（无需 `spawn`）。
-    ///
-    /// 当 `task` 执行完毕（或提前取消 Drop）时自动调用 [`Self::shutdown`]，等待写入协程刷盘退出后返回结果。
-    pub fn run_with_writer<'a, W, F, T>(&'a self, writer_fut: W, task: F) -> impl Future<Output = T> + 'a
+    pub fn run_with_writer<'a, W, F, Out>(&'a self, writer_fut: W, task: F) -> impl Future<Output = Out> + 'a
     where
         W: Future<Output = ()> + 'a,
-        F: Future<Output = T> + 'a,
+        F: Future<Output = Out> + 'a,
     {
         let channel = &self.inner.writer.channel;
         JoinWithCleanup::new(writer_fut, task, move || {
@@ -316,13 +363,13 @@ where
         &self,
         req: DownloadRequest,
     ) -> Result<DownloadReport, TaskFailure> {
-        let hook = UnsafeCell::new(NoopErrorHook);
-        let prog = UnsafeCell::new(NoopProgressHook);
+        let hook = RefCell::new(NoopErrorHook);
+        let prog = RefCell::new(NoopProgressHook);
         self.download_request_with_shared_hooks(req, &hook, &prog)
             .await
     }
 
-    /// 异步执行 [`DownloadRequest`] 并通过自定义 `hook` 收集内部非致命事件（如嗅探回退、单段重试）。
+    /// 异步执行 [`DownloadRequest`] 并通过自定义 `hook` 收集内部非致命事件（如嗅探回退、H3 回退、单段重试）。
     pub async fn download_request_with_hook<E>(
         &self,
         req: DownloadRequest,
@@ -336,7 +383,7 @@ where
             .await
     }
 
-    /// 异步执行 [`DownloadRequest`] 并实时回调 `error_hook`（内部非致命错误）与 `progress_hook`（下载进度）。
+    /// 异步执行 [`DownloadRequest`] 并实时回调 `error_hook` 与 `progress_hook`。
     pub async fn download_request_with_hooks<E, P>(
         &self,
         req: DownloadRequest,
@@ -347,18 +394,18 @@ where
         E: ErrorHook<DownloadError>,
         P: ProgressHook,
     {
-        let err_cell = UnsafeCell::new(MutErrorHook(error_hook));
-        let prog_cell = UnsafeCell::new(MutProgressHook(progress_hook));
+        let err_cell = RefCell::new(MutErrorHook(error_hook));
+        let prog_cell = RefCell::new(MutProgressHook(progress_hook));
         self.download_request_with_shared_hooks(req, &err_cell, &prog_cell)
             .await
     }
 
-    /// 异步执行 [`DownloadRequest`] 并注入可在多任务间共享的栈借用 `ErrorHook` 与 `ProgressHook`。
+    /// 异步执行 [`DownloadRequest`] 并注入可在多任务间安全共享的栈借用 `ErrorHook` 与 `ProgressHook`。
     pub async fn download_request_with_shared_hooks<E, P>(
         &self,
         req: DownloadRequest,
-        error_hook: &UnsafeCell<E>,
-        progress_hook: &UnsafeCell<P>,
+        error_hook: &RefCell<E>,
+        progress_hook: &RefCell<P>,
     ) -> Result<DownloadReport, TaskFailure>
     where
         E: ErrorHook<DownloadError>,
@@ -382,19 +429,23 @@ where
         if let Some(use_part) = req.use_part_file_override {
             cfg.use_part_file = use_part;
         }
+        if let Some(pref) = req.http_version_override {
+            cfg.http_version = pref;
+        }
+        if let Some(tls) = req.tls_override {
+            cfg.tls = tls;
+        }
         let cfg = cfg.normalized();
 
-        let dns_cache = UnsafeCell::new(Vec::new());
-
-        let shared = SharedRuntime {
-            client: &self.inner,
+        execute_download_task(
+            &self.inner,
             error_hook,
             progress_hook,
-            dns_cache: &dns_cache,
-            config: &cfg,
-        };
-
-        execute_download_task(shared, req.packed, req.output).await
+            &cfg,
+            req.packed,
+            req.output,
+        )
+        .await
     }
 
     /// 将一组 [`DownloadRequest`] 惰性映射为同构下载任务 `Future` 迭代器（零 `spawn`）。
@@ -413,9 +464,6 @@ where
 
     /// 将后台写入协程与一组 [`DownloadRequest`] 组合为同构 `Future` 迭代器
     /// （元素为 [`EitherFuture`] 枚举，零 `dyn Future`、零 `spawn`）。
-    ///
-    /// 迭代器首项为 [`EitherFuture::First`]（集中式写入协程），后续各项为 [`EitherFuture::Second`]（下载任务）。
-    /// 调用方可将此迭代器收集到 `FuturesUnordered` 并发执行，并在全部下载任务完成后调用 [`Self::shutdown`]。
     pub fn download_futures_with_writer<'a, W, I>(
         &'a self,
         writer_fut: W,
@@ -432,10 +480,47 @@ where
     }
 }
 
-impl<C, D, H> Drop for Client<C, D, H> {
+impl<C, D, T> Drop for Client<C, D, T> {
     fn drop(&mut self) {
-        // SAFETY: 客户端句柄销毁时同步通知持有着 `Rc<ClientInner>` 的集中式写入协程退出，
-        // 避免外部驱动的写入 Future 永久挂起。
+        // SAFETY: 客户端句柄销毁时同步通知持有 `Rc<ClientInner>` 的集中式写入协程退出。
         unsafe { (&mut *self.inner.writer.channel.get()).request_shutdown() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_future_sizes_stay_bounded() {
+        let (client, writer_fut) = Client::with_defaults();
+        let req = DownloadRequest::to_file("https://127.0.0.1:443/a.bin", "a.bin").unwrap();
+        let dl_fut = client.download_request(req);
+        let writer_sz = std::mem::size_of_val(&writer_fut);
+        let dl_sz = std::mem::size_of_val(&dl_fut);
+        assert!(
+            writer_sz <= 2048,
+            "writer_fut 过大 ({writer_sz} B)，可能加剧 Windows debug 栈压力"
+        );
+        assert!(
+            dl_sz <= 4096,
+            "download_request future 过大 ({dl_sz} B)，请检查是否在热/顶层 Future 中内联了大型状态机"
+        );
+        #[cfg(feature = "cli")]
+        {
+            use clap::Parser;
+            let cli_args =
+                crate::cil::CliArgs::try_parse_from(["dtool", "https://127.0.0.1:443/a.bin"])
+                    .unwrap();
+            let cli_fut = crate::cil::run_cli(cli_args);
+            let cli_sz = std::mem::size_of_val(&cli_fut);
+            assert!(
+                cli_sz <= 8192,
+                "run_cli future 过大 ({cli_sz} B)，可能在 Windows 默认 1 MiB 主线程栈上溢出"
+            );
+            drop(cli_fut);
+        }
+        drop(dl_fut);
+        drop(writer_fut);
     }
 }

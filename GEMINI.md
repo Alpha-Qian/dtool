@@ -4,9 +4,9 @@
 
 ## 1. 项目概览
 
-`dtool`（Rust Edition `2024`）是一个基于**完成式异步运行时（`compio`）**与底层 HTTP/1.1 协议解析（`httparse`）构建的高性能、单线程多连接（多流）分段下载器库及命令行工具（`dtool` CLI）。
+`dtool`（Rust Edition `2024`）是一个基于**完成式异步运行时（`compio`）**与底层多协议 HTTP 引擎（HTTP/1.1 `httparse` + **自研 RFC 9113 / RFC 7541 HTTP/2** + **`quiche` HTTP/3 / QUIC** + **`quiche` 内置 BoringSSL TLS**）构建的高性能、单线程多连接/多流分段下载器库及命令行工具（`dtool` CLI）。
 
-项目不依赖 `reqwest` 等高层 HTTP 客户端，而是直接面向字节流与操作系统异步原语（Windows IOCP / Linux `io_uring`），以实现**4KB 页对齐缓冲池复用**、**原地分块解码**与**集中式向量化磁盘写入（Vectored I/O）**。
+项目不依赖 `reqwest` 等高层 HTTP 客户端，而是直接面向字节流与操作系统异步原语（Windows IOCP / Linux `io_uring`），以实现**4KB 页对齐缓冲池复用**、**原地分块解码**、**同源 H2/H3 0-RTT 多路复用**与**集中式向量化磁盘写入（Vectored I/O）**。
 
 ### 核心术语（参见 `Human.md`）
 - **单任务（`Task`）**：一次完整的文件下载作业（对应一个目标 URL 与本地 `compio::fs::File`），存储在 `Slab<Task>` 中，通过 `TaskIndex` 索引。
@@ -20,15 +20,16 @@
 - **核心依赖（`Cargo.toml`）**：
   - `compio` (`0.19`, features: `fs`, `bytes`, `net`, `time`；`macros` 仅在 `cli` feature 与 `dev-dependencies` 中启用)：完成式异步 I/O 与定时器原语（库本身不持有 `compio::runtime::Runtime`，也不调用 `spawn`）。
   - `httparse` (`1.10`) + `http` (`1.5`)：零拷贝 HTTP/1.1 响应头解析与 `Uri`/`HeaderName`/`HeaderValue` 类型。
+  - `quiche` (`0.30`) + `boring` (`5`) + Windows `schannel` (`0.1`)：HTTP/3 (QUIC) 协议引擎、与 `quiche` 共用的内置 BoringSSL TLS 层（支持 ALPN、SNI/IP SAN 校验、自定义 PEM CA、`SSL_CERT_FILE` 及系统根证书加载）。
   - `slab` (`0.4`)：固定索引对象池（替代引用计数指针，在单线程协程间用 `usize` 索引共享状态）。
   - `cookie` (`0.18`)、`smallvec` (`1.16`)、`futures` (`0.3`)、`thiserror` (`2.0`)，以及置于默认开启 `cli` feature 下的可选 `clap` (`4.6`, `derive`)——纯库调用方可使用 `default-features = false` 零 `clap` 依赖引入。
 - **版本控制**：仓库同时启用 **Jujutsu (`.jj`)** 与 **Git (`.git`)**（colocated 模式）。检查状态优先使用只读命令或 `jj status` / `jj diff`，避免执行破坏 `.jj` 快照的强制 `git reset`/`rebase`。
 
 ### 当前工程状态
-项目已完成核心库与 CLI 二进制端到端打通，所有子系统均可正常编译并通过单元与本地 HTTP/1.1 集成测试：
-- **库入口**：`Client::with_defaults()` / `Client::with_config(...)` / `Client::new(dns, connector, cookie_jar)` 直接返回 `(Client, impl Future<Output = ()> + 'static)`（零内置 `Runtime`、零 `spawn`），由调用方通过 `Client::run_with_writer`、`Client::download_futures_with_writer` / `merge_writer_and_futures`（返回元素为 `EitherFuture<F1, F2>` 静态分发枚举的 `Future` 迭代器，替代 `dyn Future`）或自定义执行器驱动；支持直接下载到路径或目录（自动安全文件名推导）、自定义请求头、多段断点续传（`PackedTaskMeta` 含 `unfinished_ranges` 与文本序列化）、`.dtool.part` 原子重命名、超时/指数退避以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
-- **CLI 入口**：`src/main.rs`（`#[compio::main]`）+ `src/cil.rs`（异步 `run_cli`，受 `cli` feature 门控）提供 `dtool <URL> [-o PATH] [-n CONNS] [-H "K: V"] [--buffer-kb] [--flush-kb] [--min-segment-kb] [--max-redirects] [--retries] [-A UA] [-c/--continue] [--connect-timeout] [--read-timeout] [-q]`。
-- **TLS/代理扩展**：内置 `TcpConnector` 支持明文 `http://`；`https://` 或代理可通过实现 `transport::HttpStream` trait 注入外部 TLS/代理连接器。
+项目已完成 HTTP/1.1 + 自研 HTTP/2 + `quiche` HTTP/3 + 内置 BoringSSL TLS 核心库与 CLI 二进制端到端打通，所有子系统均可正常编译并通过单元与本地全协议集成测试：
+- **库入口**：`Client::with_defaults()` / `Client::with_config(...)`（默认 `DefaultConnector` 全协议支持）/ `Client::with_transport(dns, provider, cookie_jar, config)` / 兼容入口 `Client::new(dns, http_stream, cookie_jar)` 直接返回 `(Client, impl Future<Output = ()> + 'static)`（零内置 `Runtime`、零 `spawn`），由调用方通过 `Client::run_with_writer`、`Client::download_futures_with_writer` / `merge_writer_and_futures`（返回元素为 `EitherFuture<F1, F2>` 静态分发枚举的 `Future` 迭代器，替代 `dyn Future`）或自定义执行器驱动；支持 `HttpVersionPref`（`Auto` / `Http11` / `Http2` / `Http3` / `Http3Only`）、`TlsConfig`、同源 H2/H3 多路复用及并发上限扩容、跨协议重定向、直接下载到路径或目录、自定义请求头、多段断点续传、`.dtool.part` 原子重命名、超时/指数退避以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
+- **CLI 入口**：`src/main.rs`（`#[compio::main]`）+ `src/cil.rs`（异步 `run_cli`，受 `cli` feature 门控）提供 `dtool <URL> [-o PATH] [-n CONNS] [-H "K: V"] [--buffer-kb] [--flush-kb] [--min-segment-kb] [--max-redirects] [--retries] [-A UA] [-c/--continue] [--connect-timeout] [--read-timeout] [--http1.1|--http2|--http3|--http3-only] [-k/--insecure] [--cacert PEM] [-q]`。
+- **TLS / 多协议扩展**：默认 `DefaultConnector` 内置 `quiche` 同源 BoringSSL TLS 与 ALPN 协商（`https://` 默认优先 `h2` 回退 `http/1.1`，`--http2` 下 `http://` 支持明文 h2c Prior Knowledge，`--http3` 失败自动回退 TCP/TLS）；外部仍可通过实现 `transport::TransportProvider` 或兼容 trait `transport::HttpStream` 注入自定义 TLS/代理连接器。
 
 ### 常用命令
 ```powershell
@@ -62,9 +63,21 @@ src/
 │   ├── result.rs               # 分层结果与错误建模（DownloadReport、ConnectionMode、TaskUninitedError / TaskInitedError）
 │   ├── interface.rs            # 外部观测钩子：ErrorHook<E>、NoopErrorHook、ErrorLog<E>
 │   └── error.rs                # 统一 DownloadError 与 TransportError 定义
-├── transport/                  # [传输与协议层] 可插拔网络抽象与 HTTP/1.1 解析引擎
+├── transport/                  # [传输与协议层] 可插拔网络抽象、BoringSSL TLS、HTTP/1.1、自研 HTTP/2 与 quiche HTTP/3
 │   ├── note.md                 # 传输层设计备忘（外部注入 DNS/TLS/代理/Cookie 的原因）
-│   ├── interface.rs            # 外部注入 Trait：CookieJar, DNS, HttpStream 与默认 TcpConnector
+│   ├── interface.rs            # 外部注入 Trait：CookieJar, DNS, HttpStream, TransportProvider 与 DefaultConnector / BoringTlsConnector / TcpConnector / StreamTransport
+│   ├── tls.rs                  # 基于 quiche 内置 BoringSSL 的 TlsConfig、根证书加载、Sans-I/O BioBuf/TlsCodec 与 compio TlsStream/MaybeTlsStream
+│   ├── client_session.rs       # 统一多协议会话池（H2/H3 复用与扩容 + H1 Keep-Alive）、静态分发 run_protocol_drivers 与跨协议重定向协调层
+│   ├── h2.rs                   # 自研 HTTP/2 子系统入口、H2Config 与 H2Error
+│   ├── h2/                     # [自研 HTTP/2 协议栈] RFC 9113 + RFC 7541
+│   │   ├── huffman.rs          # RFC 7541 附录 B 静态 Huffman 编解码
+│   │   ├── hpack.rs            # RFC 7541 静态表 + 动态表 HPACK 编解码（敏感头 Never Indexed）
+│   │   ├── frame.rs            # RFC 9113 全帧类型解析与编码（含 Padding / CONTINUATION / 校验）
+│   │   ├── proto.rs            # 纯 Sans-I/O 客户端连接/流状态机（SETTINGS/PING/GOAWAY/1xx/流控窗口恢复）
+│   │   └── driver.rs           # 无 spawn 全双工 compio 驱动（Pin::set 持久化不取消读）与 H2ClientHandle/H2ResponseStream
+│   ├── h3.rs                   # 基于 quiche 的 HTTP/3 子系统入口、H3Config 与 H3Error
+│   ├── h3/                     # [HTTP/3 协议栈] RFC 9000 QUIC + RFC 9114 HTTP/3
+│   │   └── driver.rs           # 基于 quiche + compio UdpSocket 的无 spawn QUIC/H3 驱动（Pin::set 持久化不取消 recv_from）与背压流控
 │   ├── cookie_interface.rs     # CookieJar Trait、NoopCookie 与基于 cookie crate 的 MemoryCookieJar
 │   ├── dns.rs                  # 基于 compio::net::ToSocketAddrsAsync 的默认 SystemDns 实现
 │   ├── http_methods.rs         # HTTP/1.1 GET 构造、read_head（append 语义）、redirect_loop_with_cookies 两阶段重定向
@@ -80,7 +93,8 @@ src/
     ├── handle_client.rs        # WriterCore、WriteHandle（持有 TaskId 与 HandleState 状态机）、HandleClient、WriteChannel、WriteHandleGuard、flush_and_close_handle
     └── write_executer.rs       # execute_forever(Rc<ClientInner>) / execute_until_shutdown：经 TaskId 访问 Task.file 集中向量化落盘并批量归还 MemPool
 tests/
-└── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
+├── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
+└── h2_h3_integration_test.rs   # 本地自签名 CA 端到端集成测试（BoringSSL HTTPS H1、H2 单连多流/RST/WINDOW_UPDATE/扩容、h2c、跨协议重定向、H3 QUIC、H3 回退与 CLI）
 ```
 
 > **命名提示**：现有源码中包含若干历史拼写（如 `cil.rs`、`header_praser.rs`、`prase_headers.rs`、`write_executer.rs`、`MutiConnect`、`flush_quene`）。在未获用户明确指示前，请保持现有模块路径与标识符一致，避免无故重命名破坏引用。
@@ -105,9 +119,12 @@ tests/
    - 任何 `unsafe` 代码块或 `unsafe fn` 必须附带清晰的 `// SAFETY:` 简体中文注释说明单线程不重入与内存布局保证。
 3. **内存布局安全（Windows MSVC / 全局分配器）**：
    - `MemPool` 的 `vec_to_mem` / `mem_to_vec` 仅在布局完全一致的 `Vec<u8>` 与 `Box<[MaybeUninit<u8>]>`（`size = 1, align = 1`）间零拷贝转换；**禁止**将 `align(4096)` 分配的块强转为 `Vec<u8>` 释放。需要真实 4096 地址对齐时使用 `freeze_vec::PinMem` / `PinData`（通过同 `Layout` 成对 `alloc`/`dealloc`）。
-4. **异步 RAII Guard 取消安全红线**：
+4. **异步 RAII Guard 取消安全与持久化在途读红线**：
    - 托管 `Slab` 槽位、写入句柄或后台资源的 RAII Guard（如 `WriteHandleGuard`）在提供显式异步收尾方法（`async fn flush_and_close` / `abort_and_close`）时，**禁止在 `.await` 挂起点之前提前撤防（如提前设置 `closed = true`）**。
    - 必须先完成异步等待并同步从共享容器移除条目后，再撤防；确保在收尾等待期间被外部取消（Drop）时，`Drop` 仍能接管清理或切入延迟回收态（如 `HandleState::Aborted`）。
+   - 多路复用驱动（`drive_h2_connection`、`drive_h3_connection`）在 `select` 循环中必须通过 `pin!` + `Pin::set` 持久化在途读（`read_net_chunk` / `recv_dgram`），**绝不在另一侧写/命令/定时器唤醒时取消底层 `compio` 读操作**，避免丢失字节或破坏 TLS/QUIC 状态流。
+5. **Debug 栈帧与顶层 Future 体积红线（Windows 1 MiB 主线程栈）**：
+   - 顶层协调协程与冷建连路径（如 `execute_download_task_inner`、`exchange_with_redirects`、`send_over_h3`、`connect_tcp_or_tls`）通过静态分发的 `Box::pin(...)`（具体 `Pin<Box<F>>`，零 `dyn Future`）控制单 Future 体积与递归展开栈深，`download_request` / `run_cli` Future 体积受单元测试 `debug_future_sizes_stay_bounded` 门禁保护，避免在 Windows 默认 1 MiB 主线程栈的 debug 构建下发生栈溢出。
 
 ### 4.3 4KB（4096 字节）对齐与集中落盘不变量
 1. **区间表示约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。
@@ -123,7 +140,7 @@ tests/
    - 严格区分**跨会话持久化数据**（`PackedTaskMeta`：`raw_url`、Cookie、`ETag`、`Last-Modified`、`file_size`、自定义请求头、`downloaded_offset`）与**单次运行态**（`final_url`、连接模式、临时分段状态）。
    - `301`/`308` 永久重定向更新持久化 `raw_url`，`302`/`303`/`307` 临时重定向仅更新当次 `final_url`；续传时若服务端 `ETag`/`Last-Modified` 变更或返回 `200`，自动清空偏移并截断旧文件从 `0` 重下。
 3. **无全局状态的网络层依赖注入**：
-   - DNS 解析（`DNS`）、底层流/TLS/代理（`HttpStream`）与 Cookie 管理（`CookieJar`）均作为外部泛型注入 `Client<C, D, H>`，不在传输层内部引入全局静态状态。
+   - DNS 解析（`DNS`）、底层流/多协议传输（`TransportProvider` 与兼容 `HttpStream`）与 Cookie 管理（`CookieJar`）均作为外部泛型注入 `Client<C, D, T>`，不在传输层内部引入全局静态状态（Windows 系统根证书 DER 读取结果除外，仅做只读 `OnceLock` 缓存以避免重复打开系统证书库）。
 4. **互斥状态收敛为 `enum` 状态机（禁止平铺耦合标志）**：
    - 当结构体出现多个相互耦合或互斥的生命周期/并发控制字段（如多个 `bool` 标志、`Option<Waker>`、`Option<Error>`、在途状态等）时，**必须优先收敛为互斥的 `enum` 状态机**（如 `ConnectType`、`HandleState`），避免继续叠加散落标志位；所有状态转换使用穷尽 `match`（避免无条件通配分支掩盖新状态）。
 

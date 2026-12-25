@@ -145,7 +145,9 @@ fn parse_u64(v: &[u8]) -> Option<u64> {
 
 fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
     let s = std::str::from_utf8(v).ok()?.trim();
-    let rest = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("bytes") {
+    let bytes = s.as_bytes();
+    let rest = if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"bytes") {
+        // 前 5 字节已确认是纯 ASCII "bytes"，字节偏移 5 必为合法 UTF-8 字符边界
         s[5..].trim_start()
     } else {
         return None;
@@ -170,7 +172,8 @@ fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
 /// 解析 `416` 响应中的 `Content-Range: bytes */<total>`，提取完整文件总长度。
 fn parse_unsatisfied_content_range(v: &[u8]) -> Option<u64> {
     let s = std::str::from_utf8(v).ok()?.trim();
-    let rest = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("bytes") {
+    let bytes = s.as_bytes();
+    let rest = if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"bytes") {
         s[5..].trim_start()
     } else {
         return None;
@@ -264,16 +267,15 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
 
 /// 检查文件名主干是否命中 Windows 保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）。
 fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let b = stem.as_bytes();
     stem.eq_ignore_ascii_case("CON")
         || stem.eq_ignore_ascii_case("PRN")
         || stem.eq_ignore_ascii_case("AUX")
         || stem.eq_ignore_ascii_case("NUL")
-        || matches!(
-            stem.len(),
-            4 if (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
-                && matches!(stem.as_bytes()[3], b'1'..=b'9')
-        )
+        || (b.len() == 4
+            && (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+            && matches!(b[3], b'1'..=b'9'))
 }
 
 fn percent_decode_utf8(input: &str) -> Option<String> {
@@ -412,5 +414,13 @@ mod tests {
         assert_eq!(sanitize_filename("nul.txt").as_deref(), Some("_nul.txt"));
         assert_eq!(sanitize_filename("COM1").as_deref(), Some("_COM1"));
         assert_eq!(sanitize_filename("normal.bin").as_deref(), Some("normal.bin"));
+
+        // 4 字节 UTF-8 主干与多字节 Content-Range 绝不得触发 UTF-8 字符边界 Panic
+        assert_eq!(sanitize_filename("🚀.bin").as_deref(), Some("🚀.bin"));
+        assert_eq!(sanitize_filename("αβ.txt").as_deref(), Some("αβ.txt"));
+        assert_eq!(sanitize_filename("1中.zip").as_deref(), Some("1中.zip"));
+        assert_eq!(sanitize_filename("fié.pdf").as_deref(), Some("fié.pdf"));
+        assert_eq!(parse_content_range("字节0-10/20".as_bytes()), None);
+        assert_eq!(parse_unsatisfied_content_range("字节*/20".as_bytes()), None);
     }
 }

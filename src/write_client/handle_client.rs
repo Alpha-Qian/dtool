@@ -46,6 +46,8 @@ pub(crate) enum HandleState {
     Aborted,
     /// 错误态：后台落盘遇到首个 I/O 错误，等待下载流提取并上报
     Failed(io::Error),
+    /// 终态毒化：错误已被提取且残留未刷盘缓冲已清空归还，禁止后续继续写盘以防错位空洞
+    Poisoned,
 }
 
 /// 单个下载流对应的待写入句柄。
@@ -128,7 +130,17 @@ impl HandleClient {
     /// 向指定写入句柄追加一个缓冲区，并更新全局积压统计。
     pub fn push_buffer(&mut self, handle_index: HandleIndex, buffer: Vec<u8>) -> io::Result<usize> {
         let handle = &mut self.handlers[handle_index];
-        if let Some(err) = handle.take_error() {
+        if matches!(handle.state, HandleState::Poisoned) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "写入句柄已处于不可恢复的错误状态",
+            ));
+        }
+        if let Some(err) = handle.take_error_and_discard() {
+            let discarded = handle.total_len;
+            self.total_len = self.total_len.saturating_sub(discarded);
+            handle.total_len = 0;
+            handle.vector_iobuf.clear();
             return Err(err);
         }
         let len = buffer.len();
@@ -239,10 +251,12 @@ impl WriteHandle {
         std::mem::take(&mut self.vector_iobuf)
     }
 
-    /// 若句柄处于 [`HandleState::Failed`]，取出其中的 I/O 错误并将状态重置为 [`HandleState::Idle`]。
-    pub(crate) fn take_error(&mut self) -> Option<io::Error> {
+    /// 若句柄处于 [`HandleState::Failed`]，取出其中的 I/O 错误并将状态置为终态 [`HandleState::Poisoned`]，
+    /// 防止后续 `flush_and_close` 在跳过失败批次的偏移处继续落盘。
+    pub(crate) fn take_error_and_discard(&mut self) -> Option<io::Error> {
         if matches!(self.state, HandleState::Failed(_))
-            && let HandleState::Failed(err) = std::mem::replace(&mut self.state, HandleState::Idle)
+            && let HandleState::Failed(err) =
+                std::mem::replace(&mut self.state, HandleState::Poisoned)
         {
             return Some(err);
         }
@@ -274,10 +288,25 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     let ch = unsafe { &mut *channel.get() };
 
     let handle = &mut hc.handlers[handle_index];
-    if let Some(err) = handle.take_error() {
-        // 即使发生错误也先归还当前缓冲区，避免池泄漏
+    if matches!(handle.state, HandleState::Poisoned) {
         // SAFETY: `mem_pool` 与 `handles`/`channel` 指向不同对象。
         unsafe { (&mut *mem_pool.get()).recycle_buffer(buf) };
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "写入句柄已处于不可恢复的错误状态",
+        ));
+    }
+    if let Some(err) = handle.take_error_and_discard() {
+        // 发生后台落盘错误时，清空该句柄积压的后续批次缓冲并归还内存池，
+        // 避免后续 `flush_and_close` 在跳过失败批次的高偏移处写出空洞损坏文件
+        let stale_len = handle.total_len;
+        handle.total_len = 0;
+        let stale_bufs = std::mem::take(&mut handle.vector_iobuf);
+        hc.total_len = hc.total_len.saturating_sub(stale_len);
+        // SAFETY: `mem_pool` 与 `handles`/`channel` 指向不同对象。
+        let pool = unsafe { &mut *mem_pool.get() };
+        pool.extend(stale_bufs);
+        pool.recycle_buffer(buf);
         return Err(err);
     }
 
@@ -305,7 +334,8 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
             | HandleState::Writing { requeued: true }
             | HandleState::Closing(_)
             | HandleState::Aborted
-            | HandleState::Failed(_) => {}
+            | HandleState::Failed(_)
+            | HandleState::Poisoned => {}
         }
     }
     Ok(())
@@ -438,7 +468,10 @@ impl Drop for WriteHandleGuard<'_> {
             return;
         };
         match handle.state {
-            HandleState::Idle | HandleState::Queued | HandleState::Failed(_) => {
+            HandleState::Idle
+            | HandleState::Queued
+            | HandleState::Failed(_)
+            | HandleState::Poisoned => {
                 let dead = hc.handlers.remove(self.handle_index);
                 hc.total_len = hc.total_len.saturating_sub(dead.total_len);
                 // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还缓冲区。
@@ -470,7 +503,10 @@ async unsafe fn wait_and_remove_handle(
             return Poll::Ready(());
         };
         match &mut handle.state {
-            HandleState::Idle | HandleState::Failed(_) | HandleState::Aborted => Poll::Ready(()),
+            HandleState::Idle
+            | HandleState::Failed(_)
+            | HandleState::Poisoned
+            | HandleState::Aborted => Poll::Ready(()),
             HandleState::Queued => {
                 handle.state = HandleState::Idle;
                 Poll::Ready(())
@@ -513,11 +549,19 @@ async unsafe fn finish_flush_removed_handle(
     tasks: &UnsafeCell<Slab<Task>>,
     mem_pool: &UnsafeCell<MemPool>,
 ) -> io::Result<()> {
-    // 若后台协程曾报告写入错误，归还残留缓冲并传播该错误
-    if let HandleState::Failed(err) = handle.state {
-        // SAFETY: 单线程同步归还残留缓冲区。
-        unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
-        return Err(err);
+    // 若后台协程曾报告写入错误或已进入毒化终态，仅归还残留缓冲而绝不再写盘
+    match handle.state {
+        HandleState::Failed(err) => {
+            // SAFETY: 单线程同步归还残留缓冲区。
+            unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+            return Err(err);
+        }
+        HandleState::Poisoned => {
+            // SAFETY: 单线程同步归还残留缓冲区。
+            unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+            return Ok(());
+        }
+        _ => {}
     }
 
     if handle.total_len == 0 || handle.vector_iobuf.is_empty() {

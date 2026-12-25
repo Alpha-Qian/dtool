@@ -1,28 +1,31 @@
-//! 单连接与多连接分段下载核心执行引擎。
+//! 单流与多流（H1 / H2 / H3）4KB 对齐分段下载核心执行引擎。
 //!
 //! 实现流程：
-//! 1. 首连接握手（零拷贝响应头校验、两阶段重定向与 Cookie 传播、连接超时保护、断点续传与 `416` 已完成识别）；
-//! 2. 支持单偏移续传与多段离散空洞（`unfinished_ranges`）恢复，以及可选 `.dtool.part` 临时文件原子重命名；
-//! 3. 根据文件大小与服务器能力决定进入 `SingleConnect`（定长 / `chunked` 4KB 聚合 / EOF）或两阶段 `Sniffing`；
-//! 4. 嗅探成功切入 `MutiConnect`，按 4KB 对齐并发拉取剩余区间，支持单段指数退避重试、任务内 DNS 缓存、
-//!    Keep-Alive 窃取流复用与 `FuturesUnordered` 并发快速失败；
-//! 5. 所有写入句柄由 RAII [`WriteHandleGuard`] 托管，确保超时或外部取消时零句柄与零缓冲泄漏。
+//! 1. 在任务顶层通过 [`JoinWithCleanup`] 并发驱动无 `spawn` 的协议驱动协程 [`run_protocol_drivers`]
+//!    与下载逻辑主体，实现同源 H2 / H3 单连接多路复用与 H1 Keep-Alive 复用；
+//! 2. 首请求握手（跨协议多跳重定向、Cookie 传播、连接超时保护、断点续传与 `416` 已完成识别）；
+//! 3. 支持单偏移续传与多段离散空洞（`unfinished_ranges`）恢复，以及可选 `.dtool.part` 临时文件原子重命名；
+//! 4. 根据文件大小与服务器能力决定进入 `SingleConnect`（定长 / H1 `chunked` / EOF-FIN 流）或两阶段 `Sniffing`；
+//! 5. 嗅探成功切入 `MutiConnect`，按 4KB 对齐并发拉取剩余区间：
+//!    - H1 保留双缓冲向量化接收 `read_vectored((work_buf.uninit(), (next_buf,)))` 与 Keep-Alive 复用；
+//!    - H2 / H3 在同源多路复用连接上以 0 RTT 并发开启多条 `Range` 流（超对端并发上限时自动扩容连接），
+//!      嗅探收缩首流时由 `Drop` 自动发 `RST_STREAM(CANCEL)` / `STOP_SENDING` 而不中断底层多路复用连接；
+//! 6. 所有写入句柄由 RAII [`WriteHandleGuard`] 托管，确保超时或外部取消时零句柄与零缓冲泄漏。
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::Duration;
 
 use compio::buf::{BufResult, IntoInner, IoBufMut};
 use compio::fs::{File, OpenOptions};
-use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::{HeaderName, HeaderValue, Uri};
-use httparse::{EMPTY_HEADER, Response as RawResponse, Status};
 use slab::Slab;
 
 use crate::download::client::{ClientInner, DownloadConfig};
@@ -34,23 +37,25 @@ use crate::download::result::{
 };
 use crate::download::schedule::{ALIGN, plan_aligned_segments};
 use crate::download::task::{ConnectType, Segment, Task};
-use crate::page_alloc::{MemPool, align_up_4k};
+use crate::page_alloc::align_up_4k;
 use crate::transport::chunk_transport::ChunkedDecoder;
+use crate::transport::client_session::{
+    DnsCache, DriverChannel, ExchangeBody, ExchangeResult, SessionContext, TaskSessions,
+    exchange_with_redirects, recycle_exchange_body_on_discard, run_protocol_drivers,
+};
 use crate::transport::cookie_interface::CookieJar;
+use crate::transport::h2::{H2Config, H2Error, H2ResponseStream};
+use crate::transport::h3::{H3Config, H3Error, H3ResponseStream};
 use crate::transport::header_praser::{
     DefaultHeaderStrategy, HeaderError, HeaderStrategy, PackedTaskMeta,
 };
-use crate::transport::http_methods::{
-    H1Error, MAX_HEADERS, build_request_with_cookies, is_same_origin, read_head,
-    redirect_loop_with_cookies, uri_host_and_port,
-};
-use crate::transport::interface::{DNS, HttpStream};
-use crate::transport::prase_headers::{ResponseMeta, infer_filename_from_uri};
+use crate::transport::http_methods::H1Error;
+use crate::transport::interface::{DNS, HttpVersion, TransportProvider};
+use crate::transport::prase_headers::infer_filename_from_uri;
+use crate::transport::tls::TlsError;
+use crate::utils::future::JoinWithCleanup;
 use crate::utils::type_alias::TaskId;
 use crate::write_client::handle_client::{WriteHandleGuard, push_buffer_and_maybe_wake};
-
-/// 单任务 DNS 缓存上限（防止极端重定向链导致无限增长）
-const MAX_DNS_CACHE_ENTRIES: usize = 32;
 
 /// 重试指数退避最大等待时长
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
@@ -64,31 +69,64 @@ pub enum OutputTarget {
     Dir(PathBuf),
 }
 
-/// 单任务 DNS 缓存条目列表 `(host_lower, port, addrs)`。
-pub(crate) type DnsCache = Vec<(String, u16, Vec<SocketAddr>)>;
-
 /// 在单线程 `compio` 结构化并发协程间零拷贝共享的任务上下文（全部基于栈生命周期借用与 `UnsafeCell`）。
-pub(crate) struct SharedRuntime<'a, C, D, H, E, P> {
-    pub(crate) client: &'a ClientInner<C, D, H>,
-    pub(crate) error_hook: &'a UnsafeCell<E>,
-    pub(crate) progress_hook: &'a UnsafeCell<P>,
-    pub(crate) dns_cache: &'a UnsafeCell<DnsCache>,
-    pub(crate) config: &'a DownloadConfig,
+struct SharedRuntime<'a, C, D, T: TransportProvider, E, P> {
+    client: &'a ClientInner<C, D, T>,
+    error_hook: &'a RefCell<E>,
+    progress_hook: &'a RefCell<P>,
+    dns_cache: &'a UnsafeCell<DnsCache>,
+    sessions: &'a UnsafeCell<TaskSessions<T::H1Stream>>,
+    drivers: &'a UnsafeCell<DriverChannel<T::H2Read, T::H2Write>>,
+    config: &'a DownloadConfig,
 }
 
-impl<C, D, H, E, P> Clone for SharedRuntime<'_, C, D, H, E, P> {
+impl<C, D, T: TransportProvider, E, P> Clone for SharedRuntime<'_, C, D, T, E, P> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<C, D, H, E, P> Copy for SharedRuntime<'_, C, D, H, E, P> {}
+impl<C, D, T: TransportProvider, E, P> Copy for SharedRuntime<'_, C, D, T, E, P> {}
+
+impl<'a, C, D, T: TransportProvider, E, P> SharedRuntime<'a, C, D, T, E, P> {
+    fn session_ctx(&self) -> SessionContext<'a, C, D, T, E> {
+        let idle_ms = self
+            .config
+            .read_timeout
+            .or(self.config.connect_timeout)
+            .map_or(30_000, |d| (d.as_millis() as u64).max(5_000));
+        SessionContext {
+            dns: &self.client.dns,
+            transport: &self.client.connector,
+            cookie_jar: &self.client.cookie_jar,
+            mem_pool: &self.client.mem_pool,
+            dns_cache: self.dns_cache,
+            sessions: self.sessions,
+            drivers: self.drivers,
+            error_hook: self.error_hook,
+            http_version: self.config.http_version,
+            tls_config: &self.config.tls,
+            h2_config: H2Config::default(),
+            h3_config: H3Config {
+                max_idle_timeout_ms: idle_ms,
+                ..H3Config::default()
+            },
+            user_agent: self.config.user_agent.as_deref(),
+            max_redirects: self.config.max_redirects,
+        }
+    }
+}
 
 /// 单任务执行期间的区间与进度状态容器（供同一任务的多个分段协程同步协作）。
 struct SharedTaskRanges {
     ranges: DownloadTasks,
+    /// 超出 `max_connections` 上限暂存的待领取空洞分段队列（由完成当前分段的工作协程优先认领）
+    pending_ranges: VecDeque<RangeKey>,
+    /// 记录发生磁盘写入或刷盘失败的区间 `[start, end)`，在汇总失败断点时并入未完成区间，
+    /// 彻底杜绝写盘失败却因已 `advance_range` 导致断点虚报 100% 完成的数据损坏
+    dirty_ranges: Vec<(u64, u64)>,
     mode: ConnectionMode,
-    /// 记录是否已成功切入多连接（用于允许完成分段的协程参与动态二分窃取）
+    /// 记录是否已成功切入多流分段（用于允许完成分段的协程参与动态二分窃取）
     multi_enabled: bool,
     /// 若任一协程发生不可恢复错误，置位以尽快停止其余协程继续工作
     aborted: bool,
@@ -104,12 +142,20 @@ impl SharedTaskRanges {
     fn new(initial_downloaded: u64, total_bytes: Option<u64>) -> Self {
         Self {
             ranges: DownloadTasks::new(0),
+            pending_ranges: VecDeque::new(),
+            dirty_ranges: Vec::new(),
             mode: ConnectionMode::SingleConnect,
             multi_enabled: false,
             aborted: false,
             downloaded_bytes: initial_downloaded,
             total_bytes,
             active_connections: 0,
+        }
+    }
+
+    fn record_dirty_range(&mut self, start: u64, end: u64) {
+        if start < end {
+            self.dirty_ranges.push((start, end));
         }
     }
 }
@@ -191,7 +237,7 @@ impl Drop for TaskSlotGuard<'_> {
     }
 }
 
-/// 维护活跃连接计数器的 RAII 守卫，确保协程正常结束、报错或取消时计数准确归零。
+/// 维护活跃流计数器的 RAII 守卫，确保协程正常结束、报错或取消时计数准确归零。
 struct ActiveConnGuard<'a> {
     state: &'a UnsafeCell<SharedTaskRanges>,
 }
@@ -199,7 +245,7 @@ struct ActiveConnGuard<'a> {
 impl<'a> ActiveConnGuard<'a> {
     fn enter(state: &'a UnsafeCell<SharedTaskRanges>) -> Self {
         {
-            // SAFETY: 单线程同步递增活跃连接数。
+            // SAFETY: 单线程同步递增活跃流计数。
             let st = unsafe { &mut *state.get() };
             st.active_connections += 1;
         }
@@ -209,7 +255,7 @@ impl<'a> ActiveConnGuard<'a> {
 
 impl Drop for ActiveConnGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: 单线程同步递减活跃连接数。
+        // SAFETY: 单线程同步递减活跃流计数。
         let st = unsafe { &mut *self.state.get() };
         st.active_connections = st.active_connections.saturating_sub(1);
     }
@@ -252,11 +298,12 @@ async fn with_opt_timeout<F: Future>(
 }
 
 /// 同步更新已下载字节统计并上报外部 `ProgressHook`（确保调用外部回调前已释放 `task_state` 借用）。
-fn report_progress<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
+fn report_progress<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
     task_state: &UnsafeCell<SharedTaskRanges>,
     delta: u64,
 ) where
+    T: TransportProvider,
     P: ProgressHook,
 {
     let snapshot = {
@@ -269,17 +316,17 @@ fn report_progress<C, D, H, E, P>(
             active_connections: st.active_connections,
         }
     };
-    // SAFETY: 单线程同步触发进度钩子，此时无其他 `task_state` 借用活跃。
-    unsafe { (&mut *rt.progress_hook.get()).on_progress(snapshot) };
+    rt.progress_hook.borrow_mut().on_progress(snapshot);
 }
 
-/// 单流（Chunked / EOF）路径使用的进度上报辅助函数。
-fn report_direct_progress<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
+/// 单流（Chunked / EOF-FIN）路径使用的进度上报辅助函数。
+fn report_direct_progress<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
     active_connections: usize,
 ) where
+    T: TransportProvider,
     P: ProgressHook,
 {
     let snapshot = DownloadProgress {
@@ -287,121 +334,64 @@ fn report_direct_progress<C, D, H, E, P>(
         total_bytes,
         active_connections,
     };
-    // SAFETY: 单线程同步触发进度钩子。
-    unsafe { (&mut *rt.progress_hook.get()).on_progress(snapshot) };
+    rt.progress_hook.borrow_mut().on_progress(snapshot);
 }
 
-/// 解析 DNS（带单任务内地址缓存）并通过注入的 [`HttpStream`] 建立底层传输流。
-async fn dial_uri<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
-    uri: Uri,
-) -> Result<H::Stream, DownloadError>
-where
-    D: DNS,
-    H: HttpStream,
-{
-    let (host, port) = uri_host_and_port(&uri)?;
-    let cached_addrs = {
-        // SAFETY: 单线程同步查询单任务 DNS 缓存。
-        let cache = unsafe { &*rt.dns_cache.get() };
-        cache
-            .iter()
-            .find(|(h, p, _)| *p == port && h.eq_ignore_ascii_case(host))
-            .map(|(_, _, addrs)| addrs.clone())
-    };
-
-    let (addrs, from_cache) = match cached_addrs {
-        Some(addrs) => (addrs, true),
-        None => {
-            let resolved = rt
-                .client
-                .dns
-                .resolve(host, port)
-                .await
-                .map_err(|e| DownloadError::Transport(TransportError::Dns(e.to_string())))?;
-            {
-                // SAFETY: 单线程同步写入单任务 DNS 缓存。
-                let cache = unsafe { &mut *rt.dns_cache.get() };
-                if let Some(entry) = cache
-                    .iter_mut()
-                    .find(|(h, p, _)| *p == port && h.eq_ignore_ascii_case(host))
-                {
-                    entry.2 = resolved.clone();
-                } else {
-                    if cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                        cache.remove(0);
-                    }
-                    cache.push((host.to_ascii_lowercase(), port, resolved.clone()));
-                }
-            }
-            (resolved, false)
-        }
-    };
-
-    match rt.client.connector.connect(&uri, &addrs).await {
-        Ok(stream) => Ok(stream),
-        Err(e) => {
-            if from_cache {
-                // 缓存地址连接失败时清除该条目，确保重试时重新触发 DNS 解析
-                // SAFETY: 单线程同步清理失效缓存条目。
-                let cache = unsafe { &mut *rt.dns_cache.get() };
-                cache.retain(|(h, p, _)| !(*p == port && h.eq_ignore_ascii_case(host)));
-            }
-            Err(DownloadError::Transport(TransportError::Connect(
-                e.to_string(),
-            )))
-        }
-    }
-}
-
-/// 发起一次带超时、重定向与 Cookie 支持的 HTTP/1.1 请求，并在零拷贝借用作用域内就地校验响应头。
-async fn request_with_redirects<C, D, H, E, P, R>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
+/// 发起一次带超时、跨协议重定向与 Cookie 支持的请求，并在校验失败时自动回收池化缓冲。
+async fn request_with_redirects<C, D, T, E, P, R>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
     url: Uri,
     send_headers: &[(HeaderName, HeaderValue)],
-    head_buf: &mut Vec<u8>,
-    on_response: impl FnOnce(Uri, Uri, u16, &[httparse::Header<'_>]) -> Result<R, DownloadError>,
-) -> Result<(H::Stream, usize, R), DownloadError>
+    allow_idle_h1_reuse: bool,
+    on_response: impl FnOnce(
+        Uri,
+        Uri,
+        HttpVersion,
+        u16,
+        &[httparse::Header<'_>],
+    ) -> Result<R, DownloadError>,
+) -> Result<(ExchangeBody<T::H1Stream>, R), DownloadError>
 where
     C: CookieJar,
     D: DNS,
-    H: HttpStream,
+    T: TransportProvider,
+    E: ErrorHook<DownloadError>,
 {
-    let mut raw_headers = [EMPTY_HEADER; MAX_HEADERS];
-    let res = with_opt_timeout(
+    let session_ctx = rt.session_ctx();
+    let ex: ExchangeResult<T::H1Stream> = with_opt_timeout(
         rt.config.connect_timeout,
         "连接与响应头读取",
-        redirect_loop_with_cookies(
+        Box::pin(exchange_with_redirects(
+            &session_ctx,
             url,
-            |target_uri| async move { dial_uri(rt, target_uri).await },
             send_headers,
-            &rt.client.cookie_jar,
-            rt.config.user_agent.as_deref(),
-            &mut raw_headers,
-            head_buf,
-            rt.config.max_redirects,
-        ),
+            allow_idle_h1_reuse,
+        )),
     )
-    .await?;
+    .await??;
 
-    match res {
-        Ok((final_url, persistent_url, stream, resp, head_len)) => {
-            let status = resp
-                .code
-                .ok_or(DownloadError::from(H1Error::BadResponse("响应缺少状态码")))?;
-            let parsed = on_response(final_url, persistent_url, status, resp.headers)?;
-            Ok((stream, head_len, parsed))
+    let raw_hdrs = ex.head.as_raw_headers();
+    match on_response(
+        ex.final_url,
+        ex.persistent_url,
+        ex.head.version,
+        ex.head.status,
+        &raw_hdrs,
+    ) {
+        Ok(parsed) => Ok((ex.body, parsed)),
+        Err(e) => {
+            recycle_exchange_body_on_discard(ex.body, &rt.client.mem_pool);
+            Err(e)
         }
-        Err(Ok(h1)) => Err(DownloadError::from(h1)),
-        Err(Err(de)) => Err(de),
     }
 }
 
-/// 从 `DownloadTasks` 收集所有未完成半开区间，按起点升序排列并合并相邻区间。
-fn collect_unfinished_ranges(tasks: &DownloadTasks) -> Vec<(u64, u64)> {
+/// 从 `DownloadTasks` 与写入失败脏区间集合收集所有未完成半开区间，按起点升序排列并合并相邻/重叠区间。
+fn collect_unfinished_ranges(tasks: &DownloadTasks, dirty: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut raw: Vec<(u64, u64)> = tasks
         .iter_ranges()
         .map(|r| (r.process(), r.end))
+        .chain(dirty.iter().copied())
         .filter(|&(s, e)| s < e)
         .collect();
     if raw.is_empty() {
@@ -423,65 +413,151 @@ fn collect_unfinished_ranges(tasks: &DownloadTasks) -> Vec<(u64, u64)> {
     merged
 }
 
+/// 计算断点续传所需的本地文件最小已落盘字节长度，防止文件缺失或被截断时被 `set_len` 静默填零。
+fn required_resume_file_len(
+    downloaded_offset: u64,
+    unfinished_ranges: &[(u64, u64)],
+    file_size: Option<u64>,
+) -> u64 {
+    if unfinished_ranges.is_empty() {
+        return downloaded_offset;
+    }
+    let has_data_after_first_hole = unfinished_ranges.len() > 1
+        || unfinished_ranges
+            .last()
+            .is_some_and(|&(_, end)| file_size.is_some_and(|fs| end < fs));
+    if has_data_after_first_hole {
+        file_size
+            .unwrap_or(downloaded_offset)
+            .max(downloaded_offset)
+    } else {
+        unfinished_ranges[0].0.max(downloaded_offset)
+    }
+}
+
+/// 顶层单任务下载入口：在单任务作用域内使用 [`JoinWithCleanup`] 并发驱动协议驱动协程与任务主体（零 `spawn`）。
+pub(crate) async fn execute_download_task<C, D, T, E, P>(
+    client: &ClientInner<C, D, T>,
+    error_hook: &RefCell<E>,
+    progress_hook: &RefCell<P>,
+    config: &DownloadConfig,
+    packed: PackedTaskMeta,
+    output_target: OutputTarget,
+) -> Result<DownloadReport, TaskFailure>
+where
+    C: CookieJar,
+    D: DNS,
+    T: TransportProvider,
+    E: ErrorHook<DownloadError>,
+    P: ProgressHook,
+{
+    let dns_cache = UnsafeCell::new(Vec::new());
+    let sessions = UnsafeCell::new(TaskSessions::new());
+    let drivers = UnsafeCell::new(DriverChannel::new());
+
+    let rt = SharedRuntime {
+        client,
+        error_hook,
+        progress_hook,
+        dns_cache: &dns_cache,
+        sessions: &sessions,
+        drivers: &drivers,
+        config,
+    };
+
+    JoinWithCleanup::new(
+        run_protocol_drivers(&drivers),
+        Box::pin(execute_download_task_inner(rt, packed, output_target)),
+        || {
+            // SAFETY: 任务完成、报错或被外部取消时，单线程同步通知所有 H2/H3 会话与驱动协程退出。
+            unsafe {
+                (&mut *sessions.get()).shutdown_all();
+                (&mut *drivers.get()).request_shutdown();
+            }
+        },
+    )
+    .await
+}
+
 /// 执行完整的单任务下载流程（握手 -> 准备文件 -> 单流或两阶段嗅探多流 / 空洞续传 -> 落盘同步与原子重命名）。
-pub(crate) async fn execute_download_task<C, D, H, E, P>(
-    rt: SharedRuntime<'_, C, D, H, E, P>,
+async fn execute_download_task_inner<C, D, T, E, P>(
+    rt: SharedRuntime<'_, C, D, T, E, P>,
     mut packed: PackedTaskMeta,
     output_target: OutputTarget,
 ) -> Result<DownloadReport, TaskFailure>
 where
     C: CookieJar,
     D: DNS,
-    H: HttpStream,
+    T: TransportProvider,
     E: ErrorHook<DownloadError>,
     P: ProgressHook,
 {
-    let mut head_buf = {
-        // SAFETY: 单线程同步从内存池取缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).new_buffer() }
-    };
-
-    // 1. 首连接握手（若断点续传遭遇 ETag/Last-Modified 不匹配，则自动清空偏移与空洞列表从 0 重新握手）
+    // 0. 握手前先校验断点续传所需的本地文件是否存在且长度足够；
+    //    若本地文件已被删除或截断，立即重置为从 0 开始下载，绝不静默填零或按 416 误判完成
     let mut force_restart_from_zero = false;
-    let (strategy, stream0, head_len) = loop {
-        let (req_url, req_headers) = DefaultHeaderStrategy::resume_download(&packed);
-        head_buf.clear();
+    if (packed.downloaded_offset > 0 || !packed.unfinished_ranges.is_empty())
+        && let OutputTarget::File(ref target_path) = output_target
+    {
+        let required_len = required_resume_file_len(
+            packed.downloaded_offset,
+            &packed.unfinished_ranges,
+            packed.file_size,
+        );
+        let candidate_path = if rt.config.use_part_file {
+            let part = part_file_path(target_path);
+            if part.exists() {
+                part
+            } else {
+                target_path.clone()
+            }
+        } else {
+            target_path.clone()
+        };
+        let actual_len = std::fs::metadata(&candidate_path).ok().map(|m| m.len());
+        if actual_len.is_none_or(|len| len < required_len) {
+            packed.downloaded_offset = 0;
+            packed.unfinished_ranges.clear();
+            force_restart_from_zero = true;
+        }
+    }
 
+    // 1. 首请求握手（若断点续传遭遇 ETag/Last-Modified 不匹配，则自动清空偏移与空洞列表从 0 重新握手）
+    let (strategy, http_version, body0) = loop {
+        let (req_url, req_headers) = DefaultHeaderStrategy::resume_download(&packed);
         let packed_attempt = packed.clone();
+
         let req_res = request_with_redirects(
             &rt,
             req_url,
             &req_headers,
-            &mut head_buf,
-            |final_url, persistent_url, status, hdrs| {
-                DefaultHeaderStrategy::from_full_response_header(
+            false,
+            |final_url, persistent_url, version, status, hdrs| {
+                let strat = DefaultHeaderStrategy::from_full_response_header(
                     packed_attempt,
                     final_url,
                     persistent_url,
                     status,
                     hdrs,
                 )
-                .map_err(DownloadError::from)
+                .map_err(DownloadError::from)?;
+                Ok((strat, version))
             },
         )
         .await;
 
         match req_res {
-            Ok((stream, head_len, mut strat)) => {
+            Ok((body, (mut strat, version))) => {
                 if force_restart_from_zero {
                     strat.restarted_from_zero = true;
                 }
-                break (strat, stream, head_len);
+                break (strat, version, body);
             }
             Err(DownloadError::Transport(TransportError::Header(
                 HeaderError::ValidatorMismatch,
             ))) if packed.downloaded_offset > 0 || !packed.unfinished_ranges.is_empty() => {
-                // 续传时服务端资源校验不一致或文件已缩小：记录内部事件并从 0 安全重下
-                {
-                    // SAFETY: 单线程同步记录内部错误钩子。
-                    let hook = unsafe { &mut *rt.error_hook.get() };
-                    hook.record_inner_error(DownloadError::ValidatorMismatch);
-                }
+                rt.error_hook
+                    .borrow_mut()
+                    .record_inner_error(DownloadError::ValidatorMismatch);
                 packed.downloaded_offset = 0;
                 packed.unfinished_ranges.clear();
                 packed.etag = None;
@@ -491,8 +567,6 @@ where
                 continue;
             }
             Err(e) => {
-                // SAFETY: 失败前先归还池化缓冲区。
-                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
                 return Err(TaskUninitedError::from(e).into());
             }
         }
@@ -516,8 +590,7 @@ where
         && !parent.as_os_str().is_empty()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        // SAFETY: 失败前归还缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
+        recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
         return Err(TaskUninitedError::from(DownloadError::Io(e)).into());
     }
 
@@ -527,7 +600,6 @@ where
 
     let (working_path, need_rename_part) = if rt.config.use_part_file {
         let part = part_file_path(&output_path);
-        // 若正在续传且 `.dtool.part` 不存在但目标文件本身已存在，则直接续传目标文件
         if is_resuming && !part.exists() && output_path.exists() {
             (output_path.clone(), false)
         } else {
@@ -536,6 +608,39 @@ where
     } else {
         (output_path.clone(), false)
     };
+
+    let start_offset = strategy.effective_start_offset();
+
+    // 续传路径二次防线：确认打开前磁盘上的工作文件确实存在且长度不小于已假定落盘偏移，
+    // 防止目录模式续传或握手期间外部截断文件导致 `set_len` 静默填零甚至 `416` 误判完成
+    if is_resuming {
+        let min_existing = required_resume_file_len(
+            start_offset,
+            &strategy.packed.unfinished_ranges,
+            strategy.file_size(),
+        );
+        let actual_len = std::fs::metadata(&working_path).ok().map(|m| m.len());
+        if actual_len.is_none_or(|len| len < min_existing) {
+            recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
+            let mut reset_cp = strategy.into_data();
+            reset_cp.downloaded_offset = 0;
+            reset_cp.unfinished_ranges.clear();
+            return Err(TaskInitedError {
+                source: DownloadError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "本地续传文件 {} 缺失或长度不足（期望至少 {} 字节，实际 {:?} 字节）",
+                        working_path.display(),
+                        min_existing,
+                        actual_len
+                    ),
+                )),
+                checkpoint: reset_cp,
+                output_path: Some(output_path),
+            }
+            .into());
+        }
+    }
 
     let file_open_res = if is_resuming {
         OpenOptions::new()
@@ -556,8 +661,7 @@ where
     let file = match file_open_res {
         Ok(f) => f,
         Err(e) => {
-            // SAFETY: 失败前归还缓冲。
-            unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
+            recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
             return Err(TaskUninitedError::from(DownloadError::Io(e)).into());
         }
     };
@@ -566,18 +670,15 @@ where
     if let Some(total_size) = strategy.file_size()
         && let Err(e) = file.set_len(total_size).await
     {
-        // SAFETY: 失败前归还缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
+        recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
         return Err(TaskInitedError {
             source: DownloadError::Io(e),
             checkpoint: strategy.into_data(),
+            output_path: Some(output_path),
         }
         .into());
     }
 
-    let start_offset = strategy.effective_start_offset();
-
-    // 在客户端 `Slab<Task>` 中注册本活跃任务（RAII 自动清理，文件句柄唯一归属于 `Task`）
     let mut task_slot = TaskSlotGuard::insert(
         &rt.client.task_client,
         Task::new(
@@ -599,12 +700,10 @@ where
         && !has_holes
         && strategy.file_size() == Some(start_offset)
     {
-        // SAFETY: 归还不再使用的头缓冲区。
-        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
+        recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
         if let Some(f) = task_slot.clone_file() {
             let _ = f.sync_data().await;
         }
-        // 重命名前必须先释放所有指向 `working_path` 的文件句柄（Windows 强约束）
         task_slot.release();
         if need_rename_part
             && let Err(e) = rename_part_to_target(&working_path, &output_path)
@@ -612,6 +711,7 @@ where
             return Err(TaskInitedError {
                 source: DownloadError::Io(e),
                 checkpoint: strategy.into_data(),
+                output_path: Some(output_path),
             }
             .into());
         }
@@ -627,6 +727,7 @@ where
             output_path,
             final_url,
             persistent_url,
+            http_version,
             total_bytes: start_offset,
             mode: ConnectionMode::SingleConnect,
             suggested_filename,
@@ -635,8 +736,20 @@ where
         });
     }
 
-    // 4. 分支 A：Transfer-Encoding: chunked（未知总长度，单流原地解码 + 4KB 聚合落盘）
-    if strategy.is_chunked() {
+    // 4. 分支 A：HTTP/1.1 Transfer-Encoding: chunked（原地解码 + 4KB 聚合落盘，多空洞续传禁止进入）
+    if !has_holes
+        && strategy.is_chunked()
+        && matches!(body0, ExchangeBody::H1 { .. })
+    {
+        let ExchangeBody::H1 {
+            stream: stream0,
+            head_buf,
+            head_len,
+            ..
+        } = body0
+        else {
+            unreachable!()
+        };
         task_slot.mark_single_connect(start_offset);
         let written_res = run_chunked_single_stream(
             &rt,
@@ -648,123 +761,35 @@ where
         )
         .await;
 
-        return match written_res {
-            Ok(written) => {
-                if let Some(f) = task_slot.clone_file() {
-                    let sync_res = f.sync_data().await;
-                    drop(f);
-                    if let Err(e) = sync_res {
-                        let mut cp = strategy.into_data();
-                        cp.downloaded_offset = start_offset + written;
-                        return Err(TaskInitedError {
-                            source: DownloadError::Io(e),
-                            checkpoint: cp,
-                        }
-                        .into());
-                    }
-                }
-                task_slot.release();
-                if need_rename_part
-                    && let Err(e) = rename_part_to_target(&working_path, &output_path)
-                {
-                    let mut cp = strategy.into_data();
-                    cp.downloaded_offset = start_offset + written;
-                    return Err(TaskInitedError {
-                        source: DownloadError::Io(e),
-                        checkpoint: cp,
-                    }
-                    .into());
-                }
-                let total_bytes = start_offset + written;
-                let final_url = strategy.final_url().clone();
-                let persistent_url = strategy.persistent_url().clone();
-                let suggested_filename = strategy.suggested_filename().map(ToString::to_string);
-                let restarted_from_zero = strategy.restarted_from_zero();
-                let mut checkpoint = strategy.into_data();
-                checkpoint.file_size = Some(total_bytes);
-                checkpoint.downloaded_offset = total_bytes;
-                checkpoint.unfinished_ranges.clear();
-                Ok(DownloadReport {
-                    output_path,
-                    final_url,
-                    persistent_url,
-                    total_bytes,
-                    mode: ConnectionMode::SingleConnect,
-                    suggested_filename,
-                    checkpoint,
-                    restarted_from_zero,
-                })
-            }
-            Err(err) => Err(TaskInitedError {
-                source: err,
-                checkpoint: strategy.into_data(),
-            }
-            .into()),
-        };
-    }
-
-    // 5. 分支 B：既非 chunked 也无 Content-Length（读至对端关闭 EOF）
-    let Some(file_size) = strategy.file_size() else {
-        task_slot.mark_single_connect(start_offset);
-        let written_res = run_eof_single_stream(
-            &rt,
-            stream0,
-            head_buf,
-            head_len,
-            task_id,
+        return finalize_unknown_length_download(
+            written_res,
+            &mut task_slot,
+            need_rename_part,
+            &working_path,
+            output_path,
             start_offset,
+            http_version,
+            strategy,
         )
         .await;
+    }
 
-        return match written_res {
-            Ok(written) => {
-                if let Some(f) = task_slot.clone_file() {
-                    let sync_res = f.sync_data().await;
-                    drop(f);
-                    if let Err(e) = sync_res {
-                        return Err(TaskInitedError {
-                            source: DownloadError::Io(e),
-                            checkpoint: strategy.into_data(),
-                        }
-                        .into());
-                    }
-                }
-                task_slot.release();
-                if need_rename_part
-                    && let Err(e) = rename_part_to_target(&working_path, &output_path)
-                {
-                    return Err(TaskInitedError {
-                        source: DownloadError::Io(e),
-                        checkpoint: strategy.into_data(),
-                    }
-                    .into());
-                }
-                let total_bytes = start_offset + written;
-                let final_url = strategy.final_url().clone();
-                let persistent_url = strategy.persistent_url().clone();
-                let suggested_filename = strategy.suggested_filename().map(ToString::to_string);
-                let restarted_from_zero = strategy.restarted_from_zero();
-                let mut checkpoint = strategy.into_data();
-                checkpoint.file_size = Some(total_bytes);
-                checkpoint.downloaded_offset = total_bytes;
-                checkpoint.unfinished_ranges.clear();
-                Ok(DownloadReport {
-                    output_path,
-                    final_url,
-                    persistent_url,
-                    total_bytes,
-                    mode: ConnectionMode::SingleConnect,
-                    suggested_filename,
-                    checkpoint,
-                    restarted_from_zero,
-                })
-            }
-            Err(err) => Err(TaskInitedError {
-                source: err,
-                checkpoint: strategy.into_data(),
-            }
-            .into()),
-        };
+    // 5. 分支 B：未知总长度（H1 读至 EOF，或 H2/H3 读至 END_STREAM / FIN）
+    let Some(file_size) = strategy.file_size() else {
+        task_slot.mark_single_connect(start_offset);
+        let written_res = run_eof_single_stream(&rt, body0, task_id, start_offset).await;
+
+        return finalize_unknown_length_download(
+            written_res,
+            &mut task_slot,
+            need_rename_part,
+            &working_path,
+            output_path,
+            start_offset,
+            http_version,
+            strategy,
+        )
+        .await;
     };
 
     // 6. 分支 C：已知总长度（支持离散空洞续传、单流或两阶段并发嗅探多流）
@@ -788,18 +813,23 @@ where
         let holes = &strategy.packed.unfinished_ranges;
         let (s0, e0) = holes[0];
 
-        let (range_idx_0, extra_jobs) = {
-            // SAFETY: 单线程同步注册全部未完成区间。
+        let (range_idx_0, direct_jobs) = {
+            // SAFETY: 单线程同步注册全部未完成区间，并严格按 `max_connections` 上限分配初始并发工作协程，
+            // 超出并发上限的空洞子分段存入 `pending_ranges`，由完成当前分段的工作协程接力认领。
             let st = unsafe { &mut *task_state.get() };
             let idx0 = st
                 .ranges
                 .insert_range(s0, e0)
                 .expect("空洞首区间必然非空");
-            let mut extras = Vec::new();
-            let remain_conns = rt.config.max_connections.saturating_sub(1);
+            let max_extra_workers = rt.config.max_connections.saturating_sub(1);
+            let mut direct = Vec::with_capacity(max_extra_workers);
             let other_holes = &holes[1..];
             if !other_holes.is_empty() {
-                let per_hole_max = (remain_conns / other_holes.len()).max(1);
+                let per_hole_max = if max_extra_workers == 0 {
+                    1
+                } else {
+                    (max_extra_workers / other_holes.len()).max(1)
+                };
                 for &(hs, he) in other_holes {
                     let sub_segs = plan_aligned_segments(
                         hs,
@@ -809,13 +839,17 @@ where
                     );
                     for (ss, se) in sub_segs {
                         if let Some(idx) = st.ranges.insert_range(ss, se) {
-                            extras.push((idx, ss));
+                            if direct.len() < max_extra_workers {
+                                direct.push(idx);
+                            } else {
+                                st.pending_ranges.push_back(idx);
+                            }
                         }
                     }
                 }
             }
-            let total_workers = 1 + extras.len();
-            if total_workers > 1 || rt.config.max_connections > 1 {
+            let total_workers = 1 + direct.len();
+            if total_workers > 1 || rt.config.max_connections > 1 || !st.pending_ranges.is_empty() {
                 st.multi_enabled = true;
                 st.mode = if total_workers > 1 {
                     ConnectionMode::MutiConnect(total_workers)
@@ -823,7 +857,7 @@ where
                     ConnectionMode::SingleConnect
                 };
             }
-            (idx0, extras)
+            (idx0, direct)
         };
 
         {
@@ -834,7 +868,6 @@ where
 
         let workers = FuturesUnordered::new();
 
-        // 首流直接用已建好的 `stream0` 下载首个空洞 `[s0, e0)`，支持断流重试与后续窃取
         push_worker(&workers, || {
             run_segment_worker(
                 rt,
@@ -845,15 +878,12 @@ where
                     range_index: range_idx_0,
                     initial_start: s0,
                     requested_len: e0 - s0,
-                    connection_close: strategy.connection_close,
-                    stream: stream0,
-                    head_buf,
-                    head_len,
+                    body: body0,
                 },
             )
         });
 
-        for (idx, _seg_start) in extra_jobs {
+        for idx in direct_jobs {
             push_worker(&workers, || {
                 run_segment_worker(
                     rt,
@@ -865,11 +895,7 @@ where
             });
         }
 
-        // 若单空洞很大且仍有空闲并发槽位，直接触发额外窃取协程协助二分拉取
-        let extra_stealers = rt
-            .config
-            .max_connections
-            .saturating_sub(workers.len());
+        let extra_stealers = rt.config.max_connections.saturating_sub(workers.len());
         if extra_stealers > 0 && !strategy.explicitly_rejects_range() {
             for _ in 0..extra_stealers {
                 push_worker(&workers, || {
@@ -898,34 +924,17 @@ where
             && planned.len() >= 2;
 
         let range_idx_0 = {
-            // SAFETY: 单线程同步插入首连接覆盖的全区间 `[start_offset, file_size)`。
+            // SAFETY: 单线程同步插入首流覆盖的全区间 `[start_offset, file_size)`。
             let st = unsafe { &mut *task_state.get() };
             st.ranges
                 .insert_range(start_offset, file_size)
                 .expect("start_offset < file_size 已在上方检查")
         };
 
-        let conn0_close = strategy.connection_close;
         let requested_len_0 = file_size - start_offset;
 
         if !can_sniff {
             task_slot.mark_single_connect(start_offset);
-            let res = stream_range_on_existing(
-                &rt,
-                &task_state,
-                range_idx_0,
-                start_offset,
-                requested_len_0,
-                conn0_close,
-                stream0,
-                head_buf,
-                head_len,
-                task_id,
-            )
-            .await;
-            res.map(|_| ConnectionMode::SingleConnect)
-        } else {
-            // 两阶段并发嗅探：连接 1 立即在结构化并发集合中开跑，同时连接 2 发起 Range 探测
             let mut workers = FuturesUnordered::new();
             push_worker(&workers, || {
                 run_segment_worker(
@@ -937,10 +946,29 @@ where
                         range_index: range_idx_0,
                         start_pos: start_offset,
                         requested_len: requested_len_0,
-                        connection_close: conn0_close,
-                        stream: stream0,
-                        head_buf,
-                        head_len,
+                        body: body0,
+                    },
+                )
+            });
+            workers
+                .next()
+                .await
+                .expect("单流 workers 包含首流")
+                .map(|()| ConnectionMode::SingleConnect)
+        } else {
+            // 两阶段并发嗅探：流 1 立即在结构化并发集合中开跑，同时流 2 发起 Range 探测
+            let mut workers = FuturesUnordered::new();
+            push_worker(&workers, || {
+                run_segment_worker(
+                    rt,
+                    &task_state,
+                    &strategy,
+                    task_id,
+                    WorkerInit::ExistingDirect {
+                        range_index: range_idx_0,
+                        start_pos: start_offset,
+                        requested_len: requested_len_0,
+                        body: body0,
                     },
                 )
             });
@@ -950,32 +978,24 @@ where
 
             match select(workers.next(), sniffer_fut).await {
                 Either::Left((first_res, _dropped_sniffer)) => {
-                    // 首连接在探测完成前就已将整个文件下载完毕
                     task_slot.mark_single_connect(file_size);
                     first_res
-                        .expect("workers 包含首连接")
-                        .map(|_| ConnectionMode::SingleConnect)
+                        .expect("workers 包含首流")
+                        .map(|()| ConnectionMode::SingleConnect)
                 }
                 Either::Right((sniff_res, pending_next)) => {
-                    // 立即释放 `workers.next()` 对 `workers` 的可变借用，首连接状态机仍完好保存在集合内
                     drop(pending_next);
                     match sniff_res {
                         Err(sniff_err) => {
-                            // 嗅探失败（如返回 200 / 403 / 超时断连）：记录内部错误，平滑回退单连接由流 1 完成
                             task_slot.mark_single_connect(start_offset);
-                            {
-                                // SAFETY: 单线程同步记录回退原因到 ErrorHook。
-                                let hook = unsafe { &mut *rt.error_hook.get() };
-                                hook.record_inner_error(sniff_err);
-                            }
+                            rt.error_hook.borrow_mut().record_inner_error(sniff_err);
                             workers
                                 .next()
                                 .await
-                                .expect("首连接仍在 workers 中")
-                                .map(|_| ConnectionMode::SingleConnect)
+                                .expect("首流仍在 workers 中")
+                                .map(|()| ConnectionMode::SingleConnect)
                         }
-                        Ok((stream2, head_buf2, head_len2, conn2_close)) => {
-                            // 嗅探返回合法 206！同步检查流 1 当前最新提交偏移，无重叠切分剩余区间
+                        Ok(body2) => {
                             let p1_opt = {
                                 // SAFETY: 单线程同步读取流 1 进度。
                                 let st = unsafe { &*task_state.get() };
@@ -984,7 +1004,6 @@ where
 
                             if let Some(p1) = p1_opt {
                                 if p1 <= probe_start {
-                                    // 常规路径：流 1 尚未抵达 probe_start，原地收缩流 1 末尾并复用已建好的连接 2
                                     let (range_idx_1, extra_jobs) = {
                                         // SAFETY: 单线程同步更新区间集合。
                                         let st = unsafe { &mut *task_state.get() };
@@ -1006,7 +1025,6 @@ where
                                         (idx1, extras)
                                     };
 
-                                    // 立即用连接 2 下载 `[probe_start, probe_end)`，出错可重试，完成后参与窃取
                                     push_worker(&workers, || {
                                         run_segment_worker(
                                             rt,
@@ -1017,15 +1035,11 @@ where
                                                 range_index: range_idx_1,
                                                 initial_start: probe_start,
                                                 requested_len: probe_end - probe_start,
-                                                connection_close: conn2_close,
-                                                stream: stream2,
-                                                head_buf: head_buf2,
-                                                head_len: head_len2,
+                                                body: body2,
                                             },
                                         )
                                     });
 
-                                    // 并发启动剩余分段的拉取协程
                                     for (idx, _seg_start, _seg_end) in extra_jobs {
                                         push_worker(&workers, || {
                                             run_segment_worker(
@@ -1038,14 +1052,7 @@ where
                                         });
                                     }
                                 } else {
-                                    // 极速本地回环竞态：流 1 已越过 probe_start，丢弃过期的探测连接并按新 4KB 边界重切
-                                    {
-                                        // SAFETY: 单线程同步归还探测头缓冲。
-                                        unsafe {
-                                            (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf2)
-                                        };
-                                    }
-                                    drop(stream2);
+                                    recycle_exchange_body_on_discard(body2, &rt.client.mem_pool);
 
                                     let cutoff = p1.div_ceil(ALIGN) * ALIGN;
                                     let rem_segs = if cutoff < file_size {
@@ -1090,10 +1097,7 @@ where
                                     }
                                 }
                             } else {
-                                // 流 1 恰好已完成
-                                // SAFETY: 单线程同步归还缓冲。
-                                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf2) };
-                                drop(stream2);
+                                recycle_exchange_body_on_discard(body2, &rt.client.mem_pool);
                             }
 
                             await_all_workers(workers, &task_state).await
@@ -1115,11 +1119,11 @@ where
                     return Err(TaskInitedError {
                         source: DownloadError::Io(e),
                         checkpoint: cp,
+                        output_path: Some(output_path),
                     }
                     .into());
                 }
             }
-            // 先彻底释放 `Slab<Task>` 中的文件句柄，再在 Windows 上安全原子重命名 `.dtool.part`
             task_slot.release();
             if need_rename_part
                 && let Err(e) = rename_part_to_target(&working_path, &output_path)
@@ -1130,6 +1134,7 @@ where
                 return Err(TaskInitedError {
                     source: DownloadError::Io(e),
                     checkpoint: cp,
+                    output_path: Some(output_path),
                 }
                 .into());
             }
@@ -1144,6 +1149,7 @@ where
                 output_path,
                 final_url,
                 persistent_url,
+                http_version,
                 total_bytes: file_size,
                 mode,
                 suggested_filename,
@@ -1152,14 +1158,18 @@ where
             })
         }
         Err(err) => {
-            // 同步刷出所有已安全落盘的元数据，保住连续前缀水位线以及多连接离散已完成分段
             if let Some(f) = task_slot.clone_file() {
                 let _ = f.sync_data().await;
             }
             let mut checkpoint = strategy.into_data();
             let st = task_state.into_inner();
-            let unfinished = collect_unfinished_ranges(&st.ranges);
-            let safe_prefix = unfinished.first().map_or(file_size, |&(s, _)| s);
+            let unfinished = collect_unfinished_ranges(&st.ranges, &st.dirty_ranges);
+            let safe_prefix = if unfinished.is_empty() && matches!(err, DownloadError::Io(_)) {
+                // 兜底防御：若发生磁盘 I/O 错误但未收集到脏区间，保守回退至本次任务起点，绝不虚报 100% 完成
+                start_offset.min(file_size)
+            } else {
+                unfinished.first().map_or(file_size, |&(s, _)| s)
+            };
             checkpoint.downloaded_offset = safe_prefix;
             if unfinished.len() > 1
                 || unfinished
@@ -1173,67 +1183,105 @@ where
             Err(TaskInitedError {
                 source: err,
                 checkpoint,
+                output_path: Some(output_path),
             }
             .into())
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn finalize_unknown_length_download(
+    written_res: Result<u64, DownloadError>,
+    task_slot: &mut TaskSlotGuard<'_>,
+    need_rename_part: bool,
+    working_path: &Path,
+    output_path: PathBuf,
+    start_offset: u64,
+    http_version: HttpVersion,
+    strategy: DefaultHeaderStrategy,
+) -> Result<DownloadReport, TaskFailure> {
+    match written_res {
+        Ok(written) => {
+            if let Some(f) = task_slot.clone_file() {
+                let sync_res = f.sync_data().await;
+                drop(f);
+                if let Err(e) = sync_res {
+                    let mut cp = strategy.into_data();
+                    cp.downloaded_offset = start_offset + written;
+                    return Err(TaskInitedError {
+                        source: DownloadError::Io(e),
+                        checkpoint: cp,
+                        output_path: Some(output_path),
+                    }
+                    .into());
+                }
+            }
+            task_slot.release();
+            if need_rename_part
+                && let Err(e) = rename_part_to_target(working_path, &output_path)
+            {
+                let mut cp = strategy.into_data();
+                cp.downloaded_offset = start_offset + written;
+                return Err(TaskInitedError {
+                    source: DownloadError::Io(e),
+                    checkpoint: cp,
+                    output_path: Some(output_path),
+                }
+                .into());
+            }
+            let total_bytes = start_offset + written;
+            let final_url = strategy.final_url().clone();
+            let persistent_url = strategy.persistent_url().clone();
+            let suggested_filename = strategy.suggested_filename().map(ToString::to_string);
+            let restarted_from_zero = strategy.restarted_from_zero();
+            let mut checkpoint = strategy.into_data();
+            checkpoint.file_size = Some(total_bytes);
+            checkpoint.downloaded_offset = total_bytes;
+            checkpoint.unfinished_ranges.clear();
+            Ok(DownloadReport {
+                output_path,
+                final_url,
+                persistent_url,
+                http_version,
+                total_bytes,
+                mode: ConnectionMode::SingleConnect,
+                suggested_filename,
+                checkpoint,
+                restarted_from_zero,
+            })
+        }
+        Err(err) => Err(TaskInitedError {
+            source: err,
+            checkpoint: strategy.into_data(),
+            output_path: Some(output_path),
+        }
+        .into()),
+    }
+}
+
 /// 同构分段工作协程的启动模式，用于将各类分段流统一放入零 `Rc` 栈借用 [`FuturesUnordered`]。
-enum WorkerInit<St> {
-    /// 首连接直接消费已握手的流（首段不重连，完成后若已开启多连接则参与窃取）
+enum WorkerInit<H1St> {
+    /// 首流直接消费已握手的响应体（首段不重连，完成后若已开启多流则参与窃取）
     ExistingDirect {
         range_index: RangeKey,
         start_pos: u64,
         requested_len: u64,
-        connection_close: bool,
-        stream: St,
-        head_buf: Vec<u8>,
-        head_len: usize,
+        body: ExchangeBody<H1St>,
     },
     /// 在已握手的分段流上运行（支持断流退避重试，完成后参与窃取）
     ExistingWithRetry {
         range_index: RangeKey,
         initial_start: u64,
         requested_len: u64,
-        connection_close: bool,
-        stream: St,
-        head_buf: Vec<u8>,
-        head_len: usize,
+        body: ExchangeBody<H1St>,
     },
-    /// 新建 Range 连接拉取指定区间（支持断流退避重试，完成后参与窃取）
+    /// 新建/多路复用 Range 请求拉取指定区间（支持断流退避重试，完成后参与窃取）
     DialRange {
         range_index: RangeKey,
     },
     /// 无初始区间，直接进入动态二分窃取循环
     StealOnly,
-}
-
-/// 归还池化缓冲区的取消安全 RAII 守卫：当所在异步协程在 `.await` 处被 `select`/超时取消 Drop 时，
-/// 自动将未交接的池化缓冲归还 [`MemPool`]，避免缓冲池空闲计数流失。
-struct PooledBufGuard<'a> {
-    pool: &'a UnsafeCell<MemPool>,
-    buf: Vec<u8>,
-}
-
-impl<'a> PooledBufGuard<'a> {
-    fn new(pool: &'a UnsafeCell<MemPool>, buf: Vec<u8>) -> Self {
-        Self { pool, buf }
-    }
-
-    fn take(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buf)
-    }
-}
-
-impl Drop for PooledBufGuard<'_> {
-    fn drop(&mut self) {
-        if self.buf.capacity() > 0 {
-            let buf = std::mem::take(&mut self.buf);
-            // SAFETY: 单线程运行时内同步归还缓冲到内存池。
-            unsafe { (&mut *self.pool.get()).recycle_buffer(buf) };
-        }
-    }
 }
 
 /// 将分段工作协程压入 `FuturesUnordered`（禁止内联，避免父协程帧为多次 push 预留多份临时栈空间）。
@@ -1246,53 +1294,39 @@ where
 }
 
 /// 统一同构的分段下载工作协程入口（纯栈生命周期借用，无需 `spawn` 与 `Rc`）。
-///
-/// 采用单副本扁平状态机循环，确保全协程仅包含 1 份 `stream_range_on_existing` 与 1 份 `dial_range_stream`
-/// 子状态，防止 Debug 构建下协程帧体积膨胀。
-async fn run_segment_worker<'a, C, D, H, E, P>(
-    rt: SharedRuntime<'a, C, D, H, E, P>,
+async fn run_segment_worker<'a, C, D, T, E, P>(
+    rt: SharedRuntime<'a, C, D, T, E, P>,
     task_state: &'a UnsafeCell<SharedTaskRanges>,
     strategy: &'a DefaultHeaderStrategy,
     task_id: TaskId,
-    init: WorkerInit<H::Stream>,
+    init: WorkerInit<T::H1Stream>,
 ) -> Result<(), DownloadError>
 where
     C: CookieJar,
     D: DNS,
-    H: HttpStream,
+    T: TransportProvider,
     E: ErrorHook<DownloadError>,
     P: ProgressHook,
 {
     enum RetryPolicy {
-        /// 首连接直连模式：出错直接返回，不重试
         None,
-        /// 已建立连接出错后从 `attempt = 0` 开始退避重试
         ResetFromZero,
-        /// 处于第 `attempt` 次退避重试中（若本轮失败且达到上限则上报 `RetriesExhausted`）
-        InAttempt {
-            attempt: usize,
-            dial_end: u64,
-        },
+        InAttempt { attempt: usize, dial_end: u64 },
     }
 
-    enum WorkerStep<St> {
+    enum WorkerStep<H1St> {
         StreamExisting {
             range_index: RangeKey,
             start: u64,
             requested_len: u64,
-            connection_close: bool,
-            stream: St,
-            head_buf: Vec<u8>,
-            head_len: usize,
+            body: ExchangeBody<H1St>,
             retry_policy: RetryPolicy,
         },
         DialWithRetries {
             range_index: RangeKey,
             attempt: usize,
         },
-        Steal {
-            idle_stream: Option<St>,
-        },
+        Steal,
     }
 
     let max_attempts = rt.config.max_retries.saturating_add(1);
@@ -1301,43 +1335,31 @@ where
             range_index,
             start_pos,
             requested_len,
-            connection_close,
-            stream,
-            head_buf,
-            head_len,
+            body,
         } => WorkerStep::StreamExisting {
             range_index,
             start: start_pos,
             requested_len,
-            connection_close,
-            stream,
-            head_buf,
-            head_len,
+            body,
             retry_policy: RetryPolicy::None,
         },
         WorkerInit::ExistingWithRetry {
             range_index,
             initial_start,
             requested_len,
-            connection_close,
-            stream,
-            head_buf,
-            head_len,
+            body,
         } => WorkerStep::StreamExisting {
             range_index,
             start: initial_start,
             requested_len,
-            connection_close,
-            stream,
-            head_buf,
-            head_len,
+            body,
             retry_policy: RetryPolicy::ResetFromZero,
         },
         WorkerInit::DialRange { range_index } => WorkerStep::DialWithRetries {
             range_index,
             attempt: 0,
         },
-        WorkerInit::StealOnly => WorkerStep::Steal { idle_stream: None },
+        WorkerInit::StealOnly => WorkerStep::Steal,
     };
 
     loop {
@@ -1346,10 +1368,7 @@ where
                 range_index,
                 start,
                 requested_len,
-                connection_close,
-                stream,
-                head_buf,
-                head_len,
+                body,
                 retry_policy,
             } => {
                 match stream_range_on_existing(
@@ -1358,30 +1377,42 @@ where
                     range_index,
                     start,
                     requested_len,
-                    connection_close,
-                    stream,
-                    head_buf,
-                    head_len,
+                    body,
                     task_id,
                 )
                 .await
                 {
-                    Ok(idle) => {
-                        step = WorkerStep::Steal { idle_stream: idle };
+                    Ok(()) => {
+                        step = WorkerStep::Steal;
                     }
                     Err(err) => match retry_policy {
-                        RetryPolicy::None => return Err(err),
+                        RetryPolicy::None => {
+                            // 若首流已成功切入多流分段（证明服务端支持 Range）且遇可重试瞬断错误，
+                            // 允许流 1 按多流策略重连续下剩余区间，避免单次瞬断打断整个多流任务
+                            let can_retry_as_multi = !is_fatal_non_retryable(&err) && {
+                                // SAFETY: 单线程同步查询任务多流状态与剩余字节。
+                                let st = unsafe { &*task_state.get() };
+                                st.multi_enabled
+                                    && !st.aborted
+                                    && st.ranges.remaining(range_index) > 0
+                            };
+                            if can_retry_as_multi {
+                                rt.error_hook.borrow_mut().record_inner_error(err);
+                                step = WorkerStep::DialWithRetries {
+                                    range_index,
+                                    attempt: 0,
+                                };
+                            } else {
+                                return Err(err);
+                            }
+                        }
                         RetryPolicy::ResetFromZero => {
                             if is_fatal_non_retryable(&err) {
                                 // SAFETY: 遇到致命不可重试错误立即置位中止标志。
                                 unsafe { (&mut *task_state.get()).aborted = true };
                                 return Err(err);
                             }
-                            {
-                                // SAFETY: 单线程同步记录单段瞬断错误。
-                                let hook = unsafe { &mut *rt.error_hook.get() };
-                                hook.record_inner_error(err);
-                            }
+                            rt.error_hook.borrow_mut().record_inner_error(err);
                             let has_more = {
                                 // SAFETY: 单线程同步查询该段是否仍有剩余字节。
                                 let st = unsafe { &*task_state.get() };
@@ -1393,7 +1424,7 @@ where
                                     attempt: 0,
                                 };
                             } else {
-                                step = WorkerStep::Steal { idle_stream: None };
+                                step = WorkerStep::Steal;
                             }
                         }
                         RetryPolicy::InAttempt { attempt, dial_end } => {
@@ -1403,18 +1434,14 @@ where
                                 return Err(err);
                             }
                             let last_err_msg = err.to_string();
-                            {
-                                // SAFETY: 单线程同步记录内部重试错误。
-                                let hook = unsafe { &mut *rt.error_hook.get() };
-                                hook.record_inner_error(err);
-                            }
+                            rt.error_hook.borrow_mut().record_inner_error(err);
                             let still_remaining = {
                                 // SAFETY: 单线程同步检查剩余字节。
                                 let st = unsafe { &*task_state.get() };
                                 st.ranges.remaining(range_index)
                             };
                             if still_remaining == 0 {
-                                step = WorkerStep::Steal { idle_stream: None };
+                                step = WorkerStep::Steal;
                                 continue;
                             }
                             if attempt + 1 >= max_attempts {
@@ -1446,7 +1473,7 @@ where
                 attempt,
             } => {
                 if attempt >= max_attempts {
-                    step = WorkerStep::Steal { idle_stream: None };
+                    step = WorkerStep::Steal;
                     continue;
                 }
                 if attempt > 0 {
@@ -1467,18 +1494,17 @@ where
                         return Ok(());
                     }
                     let Some(r) = st.ranges.get(range_index) else {
-                        step = WorkerStep::Steal { idle_stream: None };
+                        step = WorkerStep::Steal;
                         continue;
                     };
                     (r.process(), r.end, st.aborted)
                 };
                 if aborted || start >= end {
-                    step = WorkerStep::Steal { idle_stream: None };
+                    step = WorkerStep::Steal;
                     continue;
                 }
 
-                let dial_res = dial_range_stream(&rt, strategy, start, end).await;
-                let (stream, head_buf, head_len, conn_close) = match dial_res {
+                let body = match dial_range_stream(&rt, strategy, start, end).await {
                     Ok(v) => v,
                     Err(e) => {
                         if is_fatal_non_retryable(&e) {
@@ -1487,13 +1513,9 @@ where
                             return Err(e);
                         }
                         let last_err_msg = e.to_string();
-                        {
-                            // SAFETY: 单线程同步记录内部重试错误。
-                            let hook = unsafe { &mut *rt.error_hook.get() };
-                            hook.record_inner_error(e);
-                        }
+                        rt.error_hook.borrow_mut().record_inner_error(e);
                         if attempt + 1 >= max_attempts {
-                            // SAFETY: 重试耗尽立即置位中止标志，通知其余协程尽快收尾。
+                            // SAFETY: 重试耗尽立即置位中止标志。
                             unsafe { (&mut *task_state.get()).aborted = true };
                             return Err(DownloadError::RetriesExhausted {
                                 start,
@@ -1513,56 +1535,52 @@ where
                     range_index,
                     start,
                     requested_len: end - start,
-                    connection_close: conn_close,
-                    stream,
-                    head_buf,
-                    head_len,
+                    body,
                     retry_policy: RetryPolicy::InAttempt {
                         attempt,
                         dial_end: end,
                     },
                 };
             }
-            WorkerStep::Steal { mut idle_stream } => {
-                let stolen = {
-                    // SAFETY: 单线程同步尝试二分窃取最大剩余分段。
+            WorkerStep::Steal => {
+                let next_key = {
+                    // SAFETY: 单线程同步优先认领待处理空洞队列，其次尝试二分窃取最大剩余分段。
                     let st = unsafe { &mut *task_state.get() };
                     if st.aborted || !st.multi_enabled {
                         return Ok(());
                     }
-                    let res = st
-                        .ranges
-                        .try_split_largest_aligned(rt.config.min_segment_size);
-                    if res.is_some()
-                        && let ConnectionMode::MutiConnect(ref mut count) = st.mode
-                    {
-                        *count += 1;
+                    let mut picked: Option<RangeKey> = None;
+                    while let Some(k) = st.pending_ranges.pop_front() {
+                        if st.ranges.remaining(k) > 0 {
+                            picked = Some(k);
+                            break;
+                        }
                     }
-                    res
+                    if picked.is_none()
+                        && let Some((split_key, _, _)) = st
+                            .ranges
+                            .try_split_largest_aligned(rt.config.min_segment_size)
+                    {
+                        picked = Some(split_key);
+                    }
+                    if picked.is_some() {
+                        match st.mode {
+                            ConnectionMode::SingleConnect => {
+                                st.mode = ConnectionMode::MutiConnect(2);
+                            }
+                            ConnectionMode::MutiConnect(ref mut count) => {
+                                *count += 1;
+                            }
+                        }
+                    }
+                    picked
                 };
 
-                let Some((new_idx, new_start, new_end)) = stolen else {
+                let Some(new_idx) = next_key else {
                     return Ok(());
                 };
 
-                // 优先尝试零握手复用刚刚读完精确字节数的 Keep-Alive 空闲流
-                if let Some(stream) = idle_stream.take()
-                    && let Some((reused_stream, head_buf, head_len, conn_close)) =
-                        try_reuse_range_stream(&rt, strategy, stream, new_start, new_end).await
-                {
-                    step = WorkerStep::StreamExisting {
-                        range_index: new_idx,
-                        start: new_start,
-                        requested_len: new_end - new_start,
-                        connection_close: conn_close,
-                        stream: reused_stream,
-                        head_buf,
-                        head_len,
-                        retry_policy: RetryPolicy::ResetFromZero,
-                    };
-                    continue;
-                }
-
+                // `dial_range_stream` 内部自动优先复用 H2 多路复用会话、H3 多路复用会话或 H1 Keep-Alive 空闲流
                 step = WorkerStep::DialWithRetries {
                     range_index: new_idx,
                     attempt: 0,
@@ -1600,126 +1618,35 @@ where
     }
 }
 
-/// 发起一次分段 `Range` 请求并零拷贝校验 `206 Partial Content`、`Content-Range` 及 `ETag`/`Last-Modified`。
-async fn dial_range_stream<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
+/// 发起一次分段 `Range` 请求并校验 `206 Partial Content`、`Content-Range` 及 `ETag`/`Last-Modified`。
+///
+/// 底层自动走同源 H2/H3 0-RTT 多路复用或 H1 Keep-Alive 复用，容量满或断连时自动扩容新连接。
+async fn dial_range_stream<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
     strategy: &DefaultHeaderStrategy,
     start: u64,
     end: u64,
-) -> Result<(H::Stream, Vec<u8>, usize, bool), DownloadError>
+) -> Result<ExchangeBody<T::H1Stream>, DownloadError>
 where
     C: CookieJar,
     D: DNS,
-    H: HttpStream,
+    T: TransportProvider,
+    E: ErrorHook<DownloadError>,
 {
     let (url, headers) = strategy.build_part_header(start, end);
-    let mut head_guard = PooledBufGuard::new(&rt.client.mem_pool, {
-        // SAFETY: 单线程同步从池取缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).new_buffer() }
-    });
-
-    let req_res = request_with_redirects(
+    let (body, ()) = request_with_redirects(
         rt,
         url,
         &headers,
-        &mut head_guard.buf,
-        |_final_url, _persistent_url, status, hdrs| {
+        true,
+        |_final_url, _persistent_url, _version, status, hdrs| {
             strategy
                 .check_part_header(start, end, status, hdrs)
-                .map_err(DownloadError::from)?;
-            let meta = ResponseMeta::from_headers(hdrs);
-            Ok(meta.connection_close)
+                .map_err(DownloadError::from)
         },
     )
-    .await;
-
-    match req_res {
-        Ok((stream, head_len, conn_close)) => {
-            Ok((stream, head_guard.take(), head_len, conn_close))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// 尝试在完好的空闲 HTTP/1.1 Keep-Alive 流上零握手发起新的 `Range` 分段请求。
-///
-/// 若对端已关闭空闲连接或返回重定向/非 206，则静默归还缓冲区并返回 `None`，由调用方回退新建连接。
-async fn try_reuse_range_stream<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
-    strategy: &DefaultHeaderStrategy,
-    mut stream: H::Stream,
-    start: u64,
-    end: u64,
-) -> Option<(H::Stream, Vec<u8>, usize, bool)>
-where
-    C: CookieJar,
-    D: DNS,
-    H: HttpStream,
-{
-    let (url, headers) = strategy.build_part_header(start, end);
-    if !is_same_origin(strategy.final_url(), &url) {
-        return None;
-    }
-
-    let req = {
-        // SAFETY: 单线程同步借用 CookieJar 构造请求字节，绝不跨越 `.await`。
-        let jar = unsafe { &*rt.client.cookie_jar.get() };
-        build_request_with_cookies(
-            &url,
-            &headers,
-            Some(jar),
-            rt.config.user_agent.as_deref(),
-        )
-        .ok()?
-    };
-
-    let mut head_guard = PooledBufGuard::new(&rt.client.mem_pool, {
-        // SAFETY: 单线程同步取缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).new_buffer() }
-    });
-
-    let exchange = with_opt_timeout(rt.config.connect_timeout, "复用连接响应头读取", async {
-        let BufResult(write_res, _req) = stream.write_all(req).await;
-        write_res.map_err(H1Error::Io)?;
-
-        head_guard.buf.clear();
-        loop {
-            let head_len = read_head(&mut stream, &mut head_guard.buf).await?;
-            let mut probe = [EMPTY_HEADER; MAX_HEADERS];
-            let mut resp = RawResponse::new(&mut probe);
-            match resp
-                .parse(&head_guard.buf[..head_len])
-                .map_err(H1Error::Parse)?
-            {
-                Status::Complete(_) => {
-                    let code = resp
-                        .code
-                        .ok_or(H1Error::BadResponse("复用连接响应缺少状态码"))?;
-                    if (100..200).contains(&code) && code != 101 {
-                        head_guard.buf.drain(..head_len);
-                        continue;
-                    }
-                    // 校验是否合法 206（若收到重定向等则放弃复用，交由完整建连流程处理）
-                    strategy
-                        .check_part_header(start, end, code, resp.headers)
-                        .map_err(DownloadError::from)?;
-                    let meta = ResponseMeta::from_headers(resp.headers);
-                    return Ok::<(usize, bool), DownloadError>((head_len, meta.connection_close));
-                }
-                Status::Partial => {
-                    return Err(DownloadError::from(H1Error::BadResponse(
-                        "复用连接完整响应头再次解析为 Partial",
-                    )));
-                }
-            }
-        }
-    })
-    .await;
-
-    match exchange {
-        Ok(Ok((head_len, conn_close))) => Some((stream, head_guard.take(), head_len, conn_close)),
-        _ => None,
-    }
+    .await?;
+    Ok(body)
 }
 
 /// 计算单段重试的指数退避时长（带确定性微抖动，上限 [`MAX_RETRY_BACKOFF`]）。
@@ -1747,25 +1674,293 @@ fn is_fatal_non_retryable(err: &DownloadError) -> bool {
             | HeaderError::NoExist(_)
             | HeaderError::Duplicate(_) => true,
             HeaderError::RangeRejected(code) | HeaderError::UnexpectedStatus(code) => {
-                // 400..500 确定性客户端错误（除 408 Request Timeout 与 429 Too Many Requests 外）不重试
                 (400..500).contains(code) && !matches!(code, 408 | 429)
             }
         },
         DownloadError::Transport(TransportError::H1(
             H1Error::MaxRedirect(_) | H1Error::HeadTooLarge | H1Error::InvalidUrl,
         )) => true,
+        DownloadError::Transport(TransportError::Tls(
+            TlsError::AlpnMismatch { .. } | TlsError::CertLoad(_) | TlsError::InvalidHost,
+        )) => true,
+        DownloadError::Transport(TransportError::H2(
+            H2Error::InvalidUrl | H2Error::InvalidHeader(_),
+        )) => true,
+        DownloadError::Transport(TransportError::H3(
+            H3Error::UnsupportedScheme(_)
+            | H3Error::InvalidUrl
+            | H3Error::InvalidHeader(_)
+            | H3Error::Tls(_),
+        )) => true,
         _ => false,
     }
 }
 
-/// 核心单流向量化接收循环：
-/// 1. 裁剪响应头，将残余首包响应体拷贝至池化对齐缓冲区并回收 `head_buf`；
-/// 2. 若续传起始偏移未对齐 4KB，首块先补齐至下一个 4KB 边界以恢复全程 4KB 页对齐落盘；
-/// 3. 使用 `(work_buf.uninit(), (next_buf,))` 执行带读超时的 `read_vectored`，满页立即提交至 [`WriteHandleGuard`]；
-/// 4. 若流完整消费了精确的 `requested_len` 字节且对端未声明 `Connection: close`，归还完好流供 Keep-Alive 复用。
+/// 统一分发定长分段的响应体接收（H1 走双缓冲向量化接收 + Keep-Alive 归还；H2 / H3 走 4KB 对齐多路复用流接收）。
 #[allow(clippy::too_many_arguments)]
-async fn stream_range_on_existing<C, D, H, E, P, St>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
+async fn stream_range_on_existing<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
+    task_state: &UnsafeCell<SharedTaskRanges>,
+    range_index: RangeKey,
+    start_pos: u64,
+    requested_len: u64,
+    body: ExchangeBody<T::H1Stream>,
+    task_id: TaskId,
+) -> Result<(), DownloadError>
+where
+    T: TransportProvider,
+    P: ProgressHook,
+{
+    match body {
+        ExchangeBody::H1 {
+            stream,
+            head_buf,
+            head_len,
+            connection_close,
+            origin,
+        } => {
+            let idle = stream_range_h1(
+                rt,
+                task_state,
+                range_index,
+                start_pos,
+                requested_len,
+                connection_close,
+                stream,
+                head_buf,
+                head_len,
+                task_id,
+            )
+            .await?;
+            if let Some(reusable) = idle {
+                // SAFETY: 单线程同步将完好空闲的 HTTP/1.1 Keep-Alive 流放回连接池供后续窃取复用。
+                unsafe { (&mut *rt.sessions.get()).put_idle_h1(origin, reusable) };
+            }
+            Ok(())
+        }
+        ExchangeBody::H2(h2_stream) => {
+            stream_range_multiplexed(
+                rt,
+                task_state,
+                range_index,
+                start_pos,
+                MultiplexedReader::H2(h2_stream),
+                task_id,
+            )
+            .await
+        }
+        ExchangeBody::H3(h3_stream) => {
+            stream_range_multiplexed(
+                rt,
+                task_state,
+                range_index,
+                start_pos,
+                MultiplexedReader::H3(h3_stream),
+                task_id,
+            )
+            .await
+        }
+    }
+}
+
+/// 静态分发的多路复用流读取器（零 `dyn` 装箱）。
+enum MultiplexedReader {
+    H2(H2ResponseStream),
+    H3(H3ResponseStream),
+}
+
+impl MultiplexedReader {
+    async fn read_into_buf(&mut self, dst: &mut Vec<u8>, max_bytes: usize) -> Result<usize, DownloadError> {
+        match self {
+            Self::H2(s) => s.read_into_buf(dst, max_bytes).await.map_err(DownloadError::from),
+            Self::H3(s) => s.read_into_buf(dst, max_bytes).await.map_err(DownloadError::from),
+        }
+    }
+}
+
+/// H2 / H3 多路复用定长分段 4KB 对齐接收循环。
+///
+/// 当区间因两阶段嗅探被收缩完成或提前退出时，释放 `reader` 会自动发送 `RST_STREAM(CANCEL)`（H2）
+/// 或 `STOP_SENDING(H3_REQUEST_CANCELLED)`（H3）而绝不断开底层共享连接。
+async fn stream_range_multiplexed<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
+    task_state: &UnsafeCell<SharedTaskRanges>,
+    range_index: RangeKey,
+    start_pos: u64,
+    mut reader: MultiplexedReader,
+    task_id: TaskId,
+) -> Result<(), DownloadError>
+where
+    T: TransportProvider,
+    P: ProgressHook,
+{
+    let _conn_guard = ActiveConnGuard::enter(task_state);
+    let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
+
+    let mut first_align_target: Option<usize> = if !start_pos.is_multiple_of(ALIGN) {
+        Some(((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size))
+    } else {
+        None
+    };
+
+    let handle_guard = WriteHandleGuard::new(
+        &rt.client.writer,
+        &rt.client.task_client,
+        &rt.client.mem_pool,
+        task_id,
+        start_pos,
+    );
+    let handle_index = handle_guard.index();
+
+    let mut work_buf = {
+        // SAFETY: 单线程同步从内存池取精确 4KB 倍数缓冲区。
+        unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
+    };
+    let mut advanced_bytes: u64 = 0;
+
+    let loop_res: Result<(), DownloadError> = loop {
+        let (remain, aborted) = {
+            // SAFETY: 单线程同步查询区间剩余量与中止标志。
+            let st = unsafe { &*task_state.get() };
+            (st.ranges.remaining(range_index), st.aborted)
+        };
+        if aborted || remain == 0 {
+            break Ok(());
+        }
+
+        let target_cap = first_align_target.unwrap_or(buf_size);
+
+        // 若 `work_buf` 已经攒满剩余需求或对齐目标页，直接提交落盘
+        if work_buf.len() as u64 >= remain {
+            work_buf.truncate(remain as usize);
+            let mut push_buf = std::mem::take(&mut work_buf);
+            let (accepted, _) = {
+                // SAFETY: 单线程同步推进进度。
+                unsafe {
+                    (&mut *task_state.get())
+                        .ranges
+                        .advance_range(range_index, push_buf.len())
+                }
+            };
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
+            push_buf.truncate(accepted as usize);
+            if let Err(e) = unsafe {
+                push_buffer_and_maybe_wake(
+                    &rt.client.writer.handles,
+                    &rt.client.writer.channel,
+                    &rt.client.mem_pool,
+                    handle_index,
+                    push_buf,
+                )
+            } {
+                break Err(DownloadError::Io(e));
+            }
+            if accepted > 0 {
+                report_progress(rt, task_state, accepted);
+            }
+            break Ok(());
+        }
+
+        if work_buf.len() >= target_cap {
+            let mut push_buf = std::mem::take(&mut work_buf);
+            let (accepted, finished) = {
+                // SAFETY: 单线程同步推进进度。
+                unsafe {
+                    (&mut *task_state.get())
+                        .ranges
+                        .advance_range(range_index, push_buf.len())
+                }
+            };
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
+            push_buf.truncate(accepted as usize);
+            if let Err(e) = unsafe {
+                push_buffer_and_maybe_wake(
+                    &rt.client.writer.handles,
+                    &rt.client.writer.channel,
+                    &rt.client.mem_pool,
+                    handle_index,
+                    push_buf,
+                )
+            } {
+                break Err(DownloadError::Io(e));
+            }
+            if accepted > 0 {
+                first_align_target = None;
+                report_progress(rt, task_state, accepted);
+            }
+            if finished {
+                break Ok(());
+            }
+            // SAFETY: 单线程同步申请下一块池化对齐缓冲区。
+            work_buf =
+                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
+            continue;
+        }
+
+        let space = target_cap.saturating_sub(work_buf.len());
+        let max_need = remain
+            .saturating_sub(work_buf.len() as u64)
+            .min(usize::MAX as u64) as usize;
+        let want = space.min(max_need);
+
+        let read_res = with_opt_timeout(
+            rt.config.read_timeout,
+            "响应体读取",
+            reader.read_into_buf(&mut work_buf, want),
+        )
+        .await;
+
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => break Err(e),
+            Err(timeout_err) => break Err(timeout_err),
+        };
+
+        if n == 0 {
+            let cur_rem = {
+                // SAFETY: 单线程同步查询剩余量。
+                unsafe { (&*task_state.get()).ranges.remaining(range_index) }
+            };
+            if cur_rem == 0 {
+                break Ok(());
+            }
+            if work_buf.len() as u64 >= cur_rem {
+                continue;
+            }
+            break Err(DownloadError::UnexpectedEof {
+                expected: cur_rem,
+                actual: work_buf.len() as u64,
+            });
+        }
+    };
+
+    // 释放 H2 / H3 响应流（若提前结束或收缩则自动发送 RST_STREAM / STOP_SENDING）
+    drop(reader);
+
+    // 归还残余未提交缓冲区
+    // SAFETY: 单线程同步归还。
+    unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+
+    let flush_res = handle_guard.flush_and_close().await;
+    let write_failed = flush_res.is_err() || matches!(loop_res, Err(DownloadError::Io(_)));
+    if write_failed && advanced_bytes > 0 {
+        // SAFETY: 磁盘写盘或刷盘失败，将本句柄已推进区间记为脏区间以便断点重下，绝不误判已落盘。
+        unsafe {
+            (&mut *task_state.get())
+                .record_dirty_range(start_pos, start_pos.saturating_add(advanced_bytes));
+        }
+    }
+    match (loop_res, flush_res) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(io_err)) => Err(DownloadError::Io(io_err)),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// HTTP/1.1 核心单流双缓冲向量化接收循环（保留既有零拷贝与 Keep-Alive 复用路径）。
+#[allow(clippy::too_many_arguments)]
+async fn stream_range_h1<C, D, T, E, P, St>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
     task_state: &UnsafeCell<SharedTaskRanges>,
     range_index: RangeKey,
     start_pos: u64,
@@ -1777,20 +1972,19 @@ async fn stream_range_on_existing<C, D, H, E, P, St>(
     task_id: TaskId,
 ) -> Result<Option<St>, DownloadError>
 where
+    T: TransportProvider,
     St: AsyncRead + AsyncWrite + Unpin,
     P: ProgressHook,
 {
     let _conn_guard = ActiveConnGuard::enter(task_state);
     let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
 
-    // 若断点续传起始偏移非 4KB 倍数，首块先补齐到下一个 4KB 边界，此后所有写入均为严格 4KB 对齐
     let mut first_align_target: Option<usize> = if !start_pos.is_multiple_of(ALIGN) {
         Some(((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size))
     } else {
         None
     };
 
-    // 使用取消安全的 RAII 守卫托管本分段对应的集中写入句柄（仅持有 `TaskId`）
     let handle_guard = WriteHandleGuard::new(
         &rt.client.writer,
         &rt.client.task_client,
@@ -1805,7 +1999,6 @@ where
         unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
     };
 
-    // 1. 将 `head_buf[head_len..]` 内的残余响应体搬移至对齐工作缓冲区，并立刻回收 `head_buf`
     let mut initial_slice = if head_len <= head_buf.len() {
         &head_buf[head_len..]
     } else {
@@ -1813,6 +2006,7 @@ where
     };
     let mut wire_body_bytes: u64 = initial_slice.len() as u64;
     let mut committed_bytes: u64 = 0;
+    let mut advanced_bytes: u64 = 0;
     let mut init_err: Option<DownloadError> = None;
 
     while !initial_slice.is_empty() {
@@ -1832,7 +2026,6 @@ where
         let target_cap = first_align_target
             .unwrap_or_else(|| work_buf.capacity().min(buf_size).max(ALIGN as usize));
         let space = target_cap.saturating_sub(work_buf.len());
-        // 在 u64 域先截断到 `usize::MAX`，杜绝 32 位目标 >4GB 文件高位截断死循环
         let max_need = remain
             .saturating_sub(work_buf.len() as u64)
             .min(usize::MAX as u64) as usize;
@@ -1844,9 +2037,8 @@ where
         }
 
         if work_buf.len() as u64 >= remain {
-            // 首包已完全覆盖当前分段
             work_buf.truncate(remain as usize);
-            let push_buf = std::mem::take(&mut work_buf);
+            let mut push_buf = std::mem::take(&mut work_buf);
             let (accepted, _) = {
                 // SAFETY: 单线程同步推进进度。
                 unsafe {
@@ -1855,7 +2047,7 @@ where
                         .advance_range(range_index, push_buf.len())
                 }
             };
-            let mut push_buf = push_buf;
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
             if let Err(e) = unsafe {
                 push_buffer_and_maybe_wake(
@@ -1876,7 +2068,7 @@ where
         }
 
         if work_buf.len() >= target_cap {
-            let push_buf = std::mem::take(&mut work_buf);
+            let mut push_buf = std::mem::take(&mut work_buf);
             let (accepted, _) = {
                 // SAFETY: 单线程同步推进进度。
                 unsafe {
@@ -1885,7 +2077,7 @@ where
                         .advance_range(range_index, push_buf.len())
                 }
             };
-            let mut push_buf = push_buf;
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
             if let Err(e) = unsafe {
                 push_buffer_and_maybe_wake(
@@ -1905,29 +2097,34 @@ where
                 report_progress(rt, task_state, accepted);
             }
             // SAFETY: 单线程同步申请新缓冲。
-            work_buf = unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
+            work_buf =
+                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
         }
     }
 
-    // 无论成功或失败都先归还 `head_buf`
-    // SAFETY: 单线程同步归还。
+    // SAFETY: 单线程同步归还 `head_buf`。
     unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
 
     if let Some(e) = init_err {
+        if advanced_bytes > 0 {
+            // SAFETY: 中止句柄将丢弃未落盘的首包已推进缓冲，必须记为脏区间以免断点漏下。
+            unsafe {
+                (&mut *task_state.get())
+                    .record_dirty_range(start_pos, start_pos.saturating_add(advanced_bytes));
+            }
+        }
         // SAFETY: 归还缓冲并中止句柄。
         unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
         handle_guard.abort_and_close().await;
         return Err(e);
     }
 
-    // 2. 双缓冲向量化接收循环：`(work_buf.uninit(), (next_buf,))`
     let mut next_buf = {
         // SAFETY: 单线程同步从池取备用缓冲区。
         unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
     };
 
     let loop_res: Result<(), DownloadError> = loop {
-        // 先检查是否已满足剩余需求（包含首包正好满或刚被其他协程收缩结束）
         let (remain, aborted) = {
             // SAFETY: 单线程同步读取区间剩余字节数。
             let st = unsafe { &*task_state.get() };
@@ -1938,10 +2135,9 @@ where
             break Ok(());
         }
 
-        // 若 `work_buf` 当前累积字节已经覆盖剩余需求，直接截断提交并完成
         if work_buf.len() as u64 >= remain {
             work_buf.truncate(remain as usize);
-            let push_buf = std::mem::take(&mut work_buf);
+            let mut push_buf = std::mem::take(&mut work_buf);
             let (accepted, _) = {
                 // SAFETY: 单线程同步推进分段进度。
                 unsafe {
@@ -1950,7 +2146,7 @@ where
                         .advance_range(range_index, push_buf.len())
                 }
             };
-            let mut push_buf = push_buf;
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
             if let Err(e) = unsafe {
                 push_buffer_and_maybe_wake(
@@ -1970,7 +2166,6 @@ where
             break Ok(());
         }
 
-        // 若存在续传首块对齐目标且已攒够，先切出对齐首块落盘并将超出部分转移到下一池化缓冲
         if let Some(align_target) = first_align_target
             && work_buf.len() >= align_target
         {
@@ -1982,7 +2177,7 @@ where
                 carry_buf.extend_from_slice(&work_buf[align_target..]);
             }
             work_buf.truncate(align_target);
-            let push_buf = std::mem::take(&mut work_buf);
+            let mut push_buf = std::mem::take(&mut work_buf);
             let (accepted, finished) = {
                 // SAFETY: 单线程同步推进分段进度。
                 unsafe {
@@ -1991,7 +2186,7 @@ where
                         .advance_range(range_index, push_buf.len())
                 }
             };
-            let mut push_buf = push_buf;
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
             if let Err(e) = unsafe {
                 push_buffer_and_maybe_wake(
@@ -2017,7 +2212,6 @@ where
                 break Ok(());
             }
             if !next_buf.is_empty() {
-                // 把 `next_buf` 中已有数据拼接至 `carry_buf`（保持容量不超过 `buf_size`）
                 let avail = carry_buf.capacity().saturating_sub(carry_buf.len());
                 let take_n = avail.min(next_buf.len());
                 carry_buf.extend_from_slice(&next_buf[..take_n]);
@@ -2032,9 +2226,8 @@ where
             continue;
         }
 
-        // 若 `work_buf` 已满页（4KB 整数倍）且仍未到段尾，先提交再轮转
         if work_buf.len() == work_buf.capacity() && !work_buf.is_empty() {
-            let push_buf = std::mem::take(&mut work_buf);
+            let mut push_buf = std::mem::take(&mut work_buf);
             let (accepted, finished) = {
                 // SAFETY: 单线程同步推进分段进度。
                 unsafe {
@@ -2043,7 +2236,7 @@ where
                         .advance_range(range_index, push_buf.len())
                 }
             };
-            let mut push_buf = push_buf;
+            advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
             if let Err(e) = unsafe {
                 push_buffer_and_maybe_wake(
@@ -2065,21 +2258,22 @@ where
             }
             work_buf = next_buf;
             // SAFETY: 单线程同步申请新缓冲。
-            next_buf = unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
+            next_buf =
+                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
             continue;
         }
 
-        // 确保 `work_buf` 和 `next_buf` 均具有非零容量
         if work_buf.capacity() == 0 {
             // SAFETY: 单线程同步取缓冲。
-            work_buf = unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
+            work_buf =
+                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
         }
         if next_buf.capacity() == 0 {
             // SAFETY: 单线程同步取缓冲。
-            next_buf = unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
+            next_buf =
+                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
         }
 
-        // 使用 `(work_buf.uninit(), (next_buf,))` 保证已有前缀不被覆盖，溢出字节自动落入 `next_buf`
         let read_out = with_opt_timeout(
             rt.config.read_timeout,
             "响应体读取",
@@ -2090,7 +2284,6 @@ where
         let BufResult(read_res, pair) = match read_out {
             Ok(res) => res,
             Err(timeout_err) => {
-                // 超时取消时缓冲区所有权已由 compio 内核完成队列接管，清空局部占位并退出
                 work_buf = Vec::new();
                 next_buf = Vec::new();
                 break Err(timeout_err);
@@ -2102,7 +2295,6 @@ where
         let n = match read_res {
             Ok(n) => n,
             Err(e) => {
-                // 丢弃未提交的部分缓冲，保持已提交偏移严格 4KB 对齐以便干净重试
                 break Err(DownloadError::Transport(TransportError::H1(H1Error::Io(e))));
             }
         };
@@ -2110,7 +2302,6 @@ where
         wire_body_bytes = wire_body_bytes.saturating_add(n as u64);
 
         if n == 0 {
-            // 对端提前 EOF；再次同步检查期间是否已被其他协程收缩完成
             let cur_rem = {
                 // SAFETY: 单线程同步查询剩余量。
                 unsafe { (&*task_state.get()).ranges.remaining(range_index) }
@@ -2130,7 +2321,6 @@ where
 
     let next_buf_empty = next_buf.is_empty();
 
-    // 3. 归还残余未提交的 `work_buf` 与 `next_buf`
     {
         // SAFETY: 单线程同步归还缓冲区到内存池。
         let pool = unsafe { &mut *rt.client.mem_pool.get() };
@@ -2138,14 +2328,20 @@ where
         pool.recycle_buffer(next_buf);
     }
 
-    // 4. 收尾刷新本句柄已提交的所有数据（出错路径也刷出已提交部分，确保重试偏移与磁盘严格一致）
     let flush_res = handle_guard.flush_and_close().await;
+    let write_failed = flush_res.is_err() || matches!(loop_res, Err(DownloadError::Io(_)));
+    if write_failed && advanced_bytes > 0 {
+        // SAFETY: 磁盘写盘或刷盘失败，将本句柄已推进区间记为脏区间以便断点重下，绝不误判已落盘。
+        unsafe {
+            (&mut *task_state.get())
+                .record_dirty_range(start_pos, start_pos.saturating_add(advanced_bytes));
+        }
+    }
 
     match (loop_res, flush_res) {
         (Err(e), _) => Err(e),
         (Ok(()), Err(io_err)) => Err(DownloadError::Io(io_err)),
         (Ok(()), Ok(())) => {
-            // 仅当对端未要求关闭且本次连接恰好读完原本请求的全部响应体字节（无提前截短也无多余溢出）时复用
             let can_reuse = !connection_close
                 && next_buf_empty
                 && committed_bytes == requested_len
@@ -2159,9 +2355,9 @@ where
     }
 }
 
-/// 单连接 `Transfer-Encoding: chunked` 流式原地解码下载路径（带 4KB 聚合缓冲防止小块内存放大与 `IOV_MAX` 越界）。
-async fn run_chunked_single_stream<C, D, H, E, P, St>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
+/// 单连接 HTTP/1.1 `Transfer-Encoding: chunked` 流式原地解码下载路径（带 4KB 聚合缓冲）。
+async fn run_chunked_single_stream<C, D, T, E, P, St>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
     stream: St,
     head_buf: Vec<u8>,
     head_len: usize,
@@ -2169,6 +2365,7 @@ async fn run_chunked_single_stream<C, D, H, E, P, St>(
     start_pos: u64,
 ) -> Result<u64, DownloadError>
 where
+    T: TransportProvider,
     St: AsyncRead + Unpin,
     P: ProgressHook,
 {
@@ -2207,8 +2404,8 @@ where
             Ok(Ok(opt)) => opt,
             Ok(Err(e)) => {
                 let (_r, leftover) = decoder.into_parts();
-                // SAFETY: 错误路径归还残余缓冲。
                 {
+                    // SAFETY: 错误路径归还残余缓冲。
                     let pool = unsafe { &mut *rt.client.mem_pool.get() };
                     pool.recycle_buffer(leftover);
                     pool.recycle_buffer(work_buf);
@@ -2231,7 +2428,6 @@ where
             break;
         };
 
-        // 快速路径：若聚合缓冲为空且当前解码块本身已达到标准 4KB 对齐满页，直接零拷贝推入写入句柄
         if work_buf.is_empty()
             && block.len() >= buf_size
             && block.len().is_multiple_of(ALIGN as usize)
@@ -2261,7 +2457,6 @@ where
             continue;
         }
 
-        // 常规路径：将小解码块聚合进 `work_buf`，攒满 `buf_size`（4KB 倍数）再统一提交
         let mut slice = block.as_slice();
         while !slice.is_empty() {
             let space = buf_size.saturating_sub(work_buf.len());
@@ -2298,12 +2493,10 @@ where
                     unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
             }
         }
-        // 归还已拷贝完毕的解码块
-        // SAFETY: 单线程同步归还。
+        // SAFETY: 单线程同步归还解码块。
         unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(block) };
     }
 
-    // 提交末尾未满页的残余聚合块
     if !work_buf.is_empty() {
         let n = work_buf.len() as u64;
         if let Err(e) = unsafe {
@@ -2329,17 +2522,15 @@ where
     Ok(total_written)
 }
 
-/// 单连接未知长度（无 `Content-Length` 且非 `chunked`）读取至 EOF 的下载路径。
-async fn run_eof_single_stream<C, D, H, E, P, St>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
-    mut stream: St,
-    head_buf: Vec<u8>,
-    head_len: usize,
+/// 未知长度响应体下载路径（支持 H1 EOF、H2 END_STREAM 与 H3 FIN）。
+async fn run_eof_single_stream<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
+    body: ExchangeBody<T::H1Stream>,
     task_id: TaskId,
     start_pos: u64,
 ) -> Result<u64, DownloadError>
 where
-    St: AsyncRead + Unpin,
+    T: TransportProvider,
     P: ProgressHook,
 {
     let handle_guard = WriteHandleGuard::new(
@@ -2350,21 +2541,145 @@ where
         start_pos,
     );
     let handle_index = handle_guard.index();
+    let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
 
+    match body {
+        ExchangeBody::H1 {
+            mut stream,
+            head_buf,
+            head_len,
+            ..
+        } => {
+            let mut total_written = 0u64;
+            let mut work_buf = {
+                // SAFETY: 单线程同步取缓冲并裁剪首包响应体前缀。
+                let pool = unsafe { &mut *rt.client.mem_pool.get() };
+                let mut b = pool.buffer_with_capacity_exact(buf_size);
+                if head_len < head_buf.len() {
+                    b.extend_from_slice(&head_buf[head_len..]);
+                }
+                pool.recycle_buffer(head_buf);
+                b
+            };
+
+            loop {
+                if work_buf.len() == work_buf.capacity() && !work_buf.is_empty() {
+                    let n = work_buf.len() as u64;
+                    let to_push = std::mem::take(&mut work_buf);
+                    if let Err(e) = unsafe {
+                        push_buffer_and_maybe_wake(
+                            &rt.client.writer.handles,
+                            &rt.client.writer.channel,
+                            &rt.client.mem_pool,
+                            handle_index,
+                            to_push,
+                        )
+                    } {
+                        handle_guard.abort_and_close().await;
+                        return Err(DownloadError::Io(e));
+                    }
+                    total_written += n;
+                    report_direct_progress(rt, start_pos + total_written, None, 1);
+                    // SAFETY: 单线程同步取新缓冲。
+                    work_buf = unsafe {
+                        (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size)
+                    };
+                }
+
+                let read_out = with_opt_timeout(
+                    rt.config.read_timeout,
+                    "EOF 响应体读取",
+                    stream.append(work_buf),
+                )
+                .await;
+
+                let BufResult(res, b) = match read_out {
+                    Ok(v) => v,
+                    Err(timeout_err) => {
+                        handle_guard.abort_and_close().await;
+                        return Err(timeout_err);
+                    }
+                };
+                work_buf = b;
+                match res {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        // SAFETY: 失败前归还缓冲。
+                        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+                        handle_guard.abort_and_close().await;
+                        return Err(DownloadError::Transport(TransportError::H1(H1Error::Io(e))));
+                    }
+                }
+            }
+
+            if !work_buf.is_empty() {
+                let n = work_buf.len() as u64;
+                if let Err(e) = unsafe {
+                    push_buffer_and_maybe_wake(
+                        &rt.client.writer.handles,
+                        &rt.client.writer.channel,
+                        &rt.client.mem_pool,
+                        handle_index,
+                        work_buf,
+                    )
+                } {
+                    handle_guard.abort_and_close().await;
+                    return Err(DownloadError::Io(e));
+                }
+                total_written += n;
+                report_direct_progress(rt, start_pos + total_written, None, 1);
+            } else {
+                // SAFETY: 归还空缓冲。
+                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+            }
+
+            handle_guard.flush_and_close().await?;
+            Ok(total_written)
+        }
+        ExchangeBody::H2(h2_stream) => {
+            run_multiplexed_eof_stream(
+                rt,
+                MultiplexedReader::H2(h2_stream),
+                handle_guard,
+                buf_size,
+                start_pos,
+            )
+            .await
+        }
+        ExchangeBody::H3(h3_stream) => {
+            run_multiplexed_eof_stream(
+                rt,
+                MultiplexedReader::H3(h3_stream),
+                handle_guard,
+                buf_size,
+                start_pos,
+            )
+            .await
+        }
+    }
+}
+
+async fn run_multiplexed_eof_stream<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
+    mut reader: MultiplexedReader,
+    handle_guard: WriteHandleGuard<'_>,
+    buf_size: usize,
+    start_pos: u64,
+) -> Result<u64, DownloadError>
+where
+    T: TransportProvider,
+    P: ProgressHook,
+{
+    let handle_index = handle_guard.index();
     let mut total_written = 0u64;
     let mut work_buf = {
-        // SAFETY: 单线程同步取缓冲并裁剪首包响应体前缀。
-        let pool = unsafe { &mut *rt.client.mem_pool.get() };
-        let mut b = pool.new_buffer();
-        if head_len < head_buf.len() {
-            b.extend_from_slice(&head_buf[head_len..]);
-        }
-        pool.recycle_buffer(head_buf);
-        b
+        // SAFETY: 单线程同步从池取 4KB 倍数缓冲。
+        unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
     };
 
     loop {
-        if work_buf.len() == work_buf.capacity() && !work_buf.is_empty() {
+        if work_buf.len() >= buf_size {
             let n = work_buf.len() as u64;
             let to_push = std::mem::take(&mut work_buf);
             if let Err(e) = unsafe {
@@ -2381,60 +2696,84 @@ where
             }
             total_written += n;
             report_direct_progress(rt, start_pos + total_written, None, 1);
-            // SAFETY: 单线程同步取新缓冲。
-            work_buf = unsafe { (&mut *rt.client.mem_pool.get()).new_buffer() };
+            // SAFETY: 单线程同步申请新缓冲。
+            work_buf =
+                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
         }
 
-        let read_out = with_opt_timeout(
+        let space = buf_size.saturating_sub(work_buf.len());
+        let read_res = with_opt_timeout(
             rt.config.read_timeout,
-            "EOF 响应体读取",
-            stream.append(work_buf),
+            "响应体读取",
+            reader.read_into_buf(&mut work_buf, space),
         )
         .await;
 
-        let BufResult(res, b) = match read_out {
-            Ok(v) => v,
-            Err(timeout_err) => {
-                handle_guard.abort_and_close().await;
-                return Err(timeout_err);
-            }
-        };
-        work_buf = b;
-
-        match res {
-            Ok(0) => {
-                if !work_buf.is_empty() {
-                    let n = work_buf.len() as u64;
-                    if let Err(e) = unsafe {
-                        push_buffer_and_maybe_wake(
-                            &rt.client.writer.handles,
-                            &rt.client.writer.channel,
-                            &rt.client.mem_pool,
-                            handle_index,
-                            work_buf,
-                        )
-                    } {
-                        handle_guard.abort_and_close().await;
-                        return Err(DownloadError::Io(e));
-                    }
-                    total_written += n;
-                    report_direct_progress(rt, start_pos + total_written, None, 1);
-                } else {
-                    // SAFETY: 归还空缓冲。
-                    unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
-                }
-                break;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                // SAFETY: 错误路径先归还缓冲再清理句柄。
+        match read_res {
+            Ok(Ok(0)) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                // SAFETY: 失败前归还缓冲。
                 unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
                 handle_guard.abort_and_close().await;
-                return Err(DownloadError::Transport(TransportError::H1(H1Error::Io(e))));
+                return Err(e);
+            }
+            Err(timeout_err) => {
+                // SAFETY: 超时前归还缓冲。
+                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+                handle_guard.abort_and_close().await;
+                return Err(timeout_err);
             }
         }
     }
 
+    if !work_buf.is_empty() {
+        let n = work_buf.len() as u64;
+        if let Err(e) = unsafe {
+            push_buffer_and_maybe_wake(
+                &rt.client.writer.handles,
+                &rt.client.writer.channel,
+                &rt.client.mem_pool,
+                handle_index,
+                work_buf,
+            )
+        } {
+            handle_guard.abort_and_close().await;
+            return Err(DownloadError::Io(e));
+        }
+        total_written += n;
+        report_direct_progress(rt, start_pos + total_written, None, 1);
+    } else {
+        // SAFETY: 归还空缓冲。
+        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+    }
+
     handle_guard.flush_and_close().await?;
     Ok(total_written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_unfinished_ranges_merges_dirty_ranges_and_computes_resume_len() {
+        let tasks = DownloadTasks::new(0);
+        // 即使 DownloadTasks 中所有分段都已 advance 完毕，写盘失败的脏区间也必须保留在未完成区间中
+        let merged = collect_unfinished_ranges(&tasks, &[(8192, 16384), (0, 8192), (32768, 40960)]);
+        assert_eq!(merged, vec![(0, 16384), (32768, 40960)]);
+
+        // 单偏移续传至少要求本地文件长度 >= downloaded_offset
+        assert_eq!(required_resume_file_len(65536, &[], Some(131072)), 65536);
+        // 存在空洞之后已完成数据（例如空洞在 [0, 4096)，总长 65536）时要求本地文件至少已扩展至 file_size
+        assert_eq!(
+            required_resume_file_len(0, &[(0, 4096)], Some(65536)),
+            65536
+        );
+        // 仅有尾部未完成区间 [(32768, 65536)] 时要求本地文件至少包含前缀 32768 字节
+        assert_eq!(
+            required_resume_file_len(32768, &[(32768, 65536)], Some(65536)),
+            32768
+        );
+    }
 }

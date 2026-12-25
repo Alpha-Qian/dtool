@@ -139,6 +139,12 @@ pub(crate) fn build_request_with_cookies<C: CookieJar>(
         let mut cookie_buf = Vec::new();
         let written = jar.get_cookie(url, &mut cookie_buf)?;
         if written > 0 {
+            if cookie_buf
+                .iter()
+                .any(|&b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                return Err(H1Error::BadResponse("Cookie 包含非法换行控制字符"));
+            }
             req.extend_from_slice(b"Cookie: ");
             req.extend_from_slice(&cookie_buf);
             req.extend_from_slice(b"\r\n");

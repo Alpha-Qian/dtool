@@ -28,6 +28,12 @@ http = "1.5.0"
 smallvec = "1.16.5"
 thiserror = "2.0.21"
 cookie = "0.18.3"
+# HTTP/3 (QUIC) 与内置 BoringSSL (boringssl-boring-crate 默认开启)
+quiche = "0.30"
+boring = "5"
+
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1"
 
 [dev-dependencies]
 compio = { version = "0.19.2", features = ["macros"] }

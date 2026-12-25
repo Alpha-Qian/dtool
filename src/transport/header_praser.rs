@@ -319,6 +319,8 @@ pub struct DefaultHeaderStrategy {
     pub(crate) effective_start_offset: u64,
     /// 若续传请求因远端变更或不支持 Range 被迫从 0 重下，该标志为 `true`
     pub(crate) restarted_from_zero: bool,
+    /// 首连接握手过程是否发生了跨域重定向（用于禁止后续分段 Range 请求透传原站敏感头）
+    pub(crate) crossed_origin: bool,
 }
 
 impl DefaultHeaderStrategy {
@@ -350,6 +352,11 @@ impl DefaultHeaderStrategy {
     /// 是否被服务器显式拒绝分段。
     pub fn explicitly_rejects_range(&self) -> bool {
         self.accept_ranges_none && !self.accept_ranges
+    }
+
+    /// 是否收到对端 `Connection: close` 指示。
+    pub fn connection_close(&self) -> bool {
+        self.connection_close
     }
 
     /// 建议输出文件名（来自 `Content-Disposition`）。
@@ -413,6 +420,17 @@ impl HeaderStrategy for DefaultHeaderStrategy {
         status: u16,
         headers: &[Header<'_>],
     ) -> Result<Self, Self::Error> {
+        let crossed_origin = !super::http_methods::is_same_origin(&data.raw_url, &final_url);
+        if !super::http_methods::is_same_origin(&data.raw_url, &persistent_url) {
+            // 发生跨域 301/308 永久重定向时，同步从持久化 custom_headers 剥离原站敏感凭据，
+            // 防止后续断点续传将原站 Authorization/Cookie 发送给第三方源
+            data.custom_headers.retain(|(name, _)| {
+                *name != http::header::AUTHORIZATION
+                    && *name != http::header::PROXY_AUTHORIZATION
+                    && *name != http::header::COOKIE
+                    && *name != http::header::HOST
+            });
+        }
         data.raw_url = persistent_url;
         let meta = ResponseMeta::from_headers(headers);
         if meta.invalid_content_length {
@@ -449,12 +467,21 @@ impl HeaderStrategy for DefaultHeaderStrategy {
                     let range_ok = meta
                         .content_range
                         .is_some_and(|cr| cr.start == s0 && cr.end + 1 == e0);
+                    let cl_ok = meta.content_length.is_none_or(|cl| cl == e0 - s0);
 
-                    if !etag_ok || !lm_ok || !range_ok {
+                    if !etag_ok
+                        || !lm_ok
+                        || !range_ok
+                        || !cl_ok
+                        || meta.transfer_encoding_chunked
+                    {
                         return Err(HeaderError::ValidatorMismatch);
                     }
                     effective_start_offset = s0;
                     file_size = meta.range_total().or(data.file_size);
+                    if file_size.is_none() {
+                        return Err(HeaderError::ValidatorMismatch);
+                    }
                 }
                 200 => {
                     // 服务端忽略 Range 或 If-Range 失效返回全量 200：清空所有断点区间并从 0 重下
@@ -561,13 +588,28 @@ impl HeaderStrategy for DefaultHeaderStrategy {
             suggested_filename: meta.file_name,
             effective_start_offset,
             restarted_from_zero,
+            crossed_origin,
         })
     }
 
     fn build_part_header(&self, start: u64, end: u64) -> (Uri, Vec<(HeaderName, HeaderValue)>) {
         debug_assert!(end > start, "分段请求区间必须非空");
         let last_inclusive = end - 1;
-        let mut headers = self.packed.custom_headers.clone();
+        let mut headers: Vec<(HeaderName, HeaderValue)> = if self.crossed_origin {
+            self.packed
+                .custom_headers
+                .iter()
+                .filter(|(name, _)| {
+                    *name != http::header::AUTHORIZATION
+                        && *name != http::header::PROXY_AUTHORIZATION
+                        && *name != http::header::COOKIE
+                        && *name != http::header::HOST
+                })
+                .cloned()
+                .collect()
+        } else {
+            self.packed.custom_headers.clone()
+        };
         if let Ok(val) = HeaderValue::from_str(&format!("bytes={start}-{last_inclusive}")) {
             headers.push((http::header::RANGE, val));
         }
@@ -587,6 +629,22 @@ impl HeaderStrategy for DefaultHeaderStrategy {
         let meta = ResponseMeta::from_headers(headers);
         if meta.invalid_content_length {
             return Err(HeaderError::InvalidValue("Content-Length 冲突或格式非法"));
+        }
+        if meta.transfer_encoding_chunked {
+            return Err(HeaderError::InvalidValue(
+                "206 分段响应不支持 Transfer-Encoding: chunked",
+            ));
+        }
+        let expect_len = expect_end
+            .checked_sub(expect_start)
+            .filter(|&l| l > 0)
+            .ok_or(HeaderError::InvalidValue("empty range"))?;
+        if let Some(cl) = meta.content_length
+            && cl != expect_len
+        {
+            return Err(HeaderError::InvalidValue(
+                "206 响应 Content-Length 与请求区间长度不一致",
+            ));
         }
         let expect_end_inclusive = expect_end
             .checked_sub(1)
@@ -946,6 +1004,74 @@ mod tests {
             strat.check_part_header(4096, 8192, 206, &bad_etag),
             Err(HeaderError::ValidatorMismatch)
         );
+
+        // 206 分段响应携带 Transfer-Encoding: chunked 或 Content-Length 不匹配必须拒绝
+        let chunked_part = [
+            Header {
+                name: "Content-Range",
+                value: b"bytes 4096-8191/8192",
+            },
+            Header {
+                name: "ETag",
+                value: b"\"v1\"",
+            },
+            Header {
+                name: "Transfer-Encoding",
+                value: b"chunked",
+            },
+        ];
+        assert!(matches!(
+            strat.check_part_header(4096, 8192, 206, &chunked_part),
+            Err(HeaderError::InvalidValue(_))
+        ));
+
+        let bad_cl_part = [
+            Header {
+                name: "Content-Range",
+                value: b"bytes 4096-8191/8192",
+            },
+            Header {
+                name: "ETag",
+                value: b"\"v1\"",
+            },
+            Header {
+                name: "Content-Length",
+                value: b"100",
+            },
+        ];
+        assert!(matches!(
+            strat.check_part_header(4096, 8192, 206, &bad_cl_part),
+            Err(HeaderError::InvalidValue(_))
+        ));
+
+        // 跨域 301/308 永久重定向必须从持久化 custom_headers 剥离敏感凭据
+        let orig_u: Uri = "https://origin.example/file.bin".parse().unwrap();
+        let third_u: Uri = "https://cdn.other.example/file.bin".parse().unwrap();
+        let packed_auth = PackedTaskMeta::new(orig_u).with_headers(vec![
+            (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer secret"),
+            ),
+            (
+                http::header::COOKIE,
+                HeaderValue::from_static("sid=1"),
+            ),
+            (
+                HeaderName::from_static("x-keep"),
+                HeaderValue::from_static("yes"),
+            ),
+        ]);
+        let strat_redir = DefaultHeaderStrategy::from_full_response_header(
+            packed_auth,
+            third_u.clone(),
+            third_u,
+            200,
+            &first_headers,
+        )
+        .unwrap();
+        let saved = strat_redir.into_data();
+        assert_eq!(saved.custom_headers.len(), 1);
+        assert_eq!(saved.custom_headers[0].0.as_str(), "x-keep");
     }
 
     #[test]

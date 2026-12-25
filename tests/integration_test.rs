@@ -9,7 +9,6 @@
 //! 6. 断点续传（`PackedTaskMeta`）在 `ETag` 一致与 `ETag` 变更（含 200 回退与 206 变更）下的正确性；
 //! 7. CLI 参数解析、`run_cli` 与编译产物 `dtool` 二进制端到端执行。
 
-use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -769,6 +768,12 @@ async fn test_cli_end_to_end_auto_filename_and_binary_execution() {
         connect_timeout_secs: 30,
         read_timeout_secs: 30,
         quiet: true,
+        http1_1: false,
+        http2: false,
+        http3: false,
+        http3_only: false,
+        insecure: false,
+        cacert: None,
     };
     let rep_cli = run_cli(args).await.unwrap();
     assert_eq!(rep_cli.total_bytes, payload.len() as u64);
@@ -860,7 +865,26 @@ async fn test_edge_cases_empty_file_eof_stream_and_https_scheme_error() {
     let msg = err.to_string();
     assert!(
         msg.contains("https") || msg.contains("TLS"),
-        "期望清晰提示 https/TLS 连接器要求，实际错误: {msg}"
+        "默认 DefaultConnector 访问明文端口应返回清晰 TLS 握手错误，实际错误: {msg}"
+    );
+
+    // 4. 显式注入明文 TcpConnector 访问 https:// 应返回明确的不支持 scheme 提示
+    let (plain_client, plain_writer) = Client::new(
+        dtool::SystemDns,
+        dtool::TcpConnector,
+        dtool::MemoryCookieJar::new(),
+    );
+    let plain_err = plain_client
+        .run_with_writer(
+            plain_writer,
+            plain_client.download_to_path(&format!("https://{}/empty", srv.addr), out_https.path()),
+        )
+        .await
+        .unwrap_err();
+    let plain_msg = plain_err.to_string();
+    assert!(
+        plain_msg.contains("https") && plain_msg.contains("TcpConnector"),
+        "明文 TcpConnector 访问 https 应明确提示不支持 scheme，实际错误: {plain_msg}"
     );
 }
 
@@ -1156,12 +1180,10 @@ async fn test_future_iterator_either_enum_concurrent_downloads() {
     let out_b = TempFileGuard::new("async_concurrent_b.bin");
     let req_a = DownloadRequest::to_file(&srv.url("/file.bin"), out_a.path()).unwrap();
     let req_b = DownloadRequest::to_file(&srv.url("/file.bin"), out_b.path()).unwrap();
-    let shared_err_log = UnsafeCell::new(ErrorLog::<DownloadError>::new());
-    let prog_max = UnsafeCell::new(0u64);
-    let shared_prog = UnsafeCell::new(|p: dtool::DownloadProgress| {
-        // SAFETY: 单线程测试运行时内同步更新最大进度。
-        let cur = unsafe { &mut *prog_max.get() };
-        *cur = (*cur).max(p.downloaded_bytes);
+    let shared_err_log = std::cell::RefCell::new(ErrorLog::<DownloadError>::new());
+    let prog_max = std::cell::Cell::new(0u64);
+    let shared_prog = std::cell::RefCell::new(|p: dtool::DownloadProgress| {
+        prog_max.set(prog_max.get().max(p.downloaded_bytes));
     });
 
     let mut remaining_m = 2usize;
@@ -1280,6 +1302,12 @@ async fn test_progress_hook_and_cli_continue() {
         connect_timeout_secs: 10,
         read_timeout_secs: 10,
         quiet: true,
+        http1_1: false,
+        http2: false,
+        http3: false,
+        http3_only: false,
+        insecure: false,
+        cacert: None,
     };
     assert!(run_cli(args_first.clone()).await.is_err(), "首次中途断流应当返回错误");
     assert!(part_path.exists(), "中断后应保留 .dtool.part 临时文件");
