@@ -13,9 +13,10 @@ use compio::fs::File;
 use compio::io::AsyncWriteAtExt;
 use slab::Slab;
 
+use crate::download::task::Task;
 use crate::page_alloc::MemPool;
 use crate::page_alloc::io_vector::IoVector;
-use crate::utils::type_alias::HandleIndex;
+use crate::utils::type_alias::{HandleIndex, TaskId};
 
 /// 默认单句柄建议刷盘阈值（1MB）
 pub const DEFAULT_SUGGEST_FLUSH_SIZE: usize = 1024 * 1024;
@@ -49,8 +50,8 @@ pub(crate) enum HandleState {
 
 /// 单个下载流对应的待写入句柄。
 pub struct WriteHandle {
-    /// 目标文件句柄（`compio::fs::File` 内部基于引用计数 `SharedFd`，可廉价克隆）
-    pub(crate) file: File,
+    /// 所属下载任务在 `Slab<Task>` 中的任务标识（写入端据此通过 `ClientInner` 访问 `Task` 中的 `File`）
+    pub(crate) task_id: TaskId,
     /// 下一次刷盘在文件中的起始字节偏移
     pub(crate) position: u64,
     /// 当前 `vector_iobuf` 中累计待写入字节数
@@ -79,7 +80,7 @@ pub struct WriteChannel {
     pub(crate) shutdown: bool,
 }
 
-/// 聚合集中写入句柄池与边缘触发通道的共享核心（供下载协程与后台写入协程通过单个 `Rc` 共享）。
+/// 聚合集中写入句柄池与边缘触发通道的共享核心（内嵌于 `ClientInner` 中，经外提的单个 `Rc<ClientInner>` 在下载协程与后台写入协程间共享）。
 pub(crate) struct WriterCore {
     pub(crate) handles: UnsafeCell<HandleClient>,
     pub(crate) channel: UnsafeCell<WriteChannel>,
@@ -118,9 +119,9 @@ impl HandleClient {
         }
     }
 
-    /// 为指定文件及起始偏移注册一个新的写入句柄。
-    pub fn new_handle(&mut self, file: File, start_position: u64) -> HandleIndex {
-        let val = WriteHandle::new(file, start_position);
+    /// 为指定任务标识及起始偏移注册一个新的写入句柄。
+    pub fn new_handle(&mut self, task_id: TaskId, start_position: u64) -> HandleIndex {
+        let val = WriteHandle::new(task_id, start_position);
         self.handlers.insert(val)
     }
 
@@ -214,10 +215,10 @@ impl WriteChannel {
 }
 
 impl WriteHandle {
-    /// 创建一个绑定目标文件与初始偏移的写入句柄。
-    pub(crate) fn new(file: File, position: u64) -> Self {
+    /// 创建一个绑定任务标识与初始偏移的写入句柄。
+    pub(crate) fn new(task_id: TaskId, position: u64) -> Self {
         Self {
-            file,
+            task_id,
             position,
             total_len: 0,
             vector_iobuf: Vec::new(),
@@ -358,6 +359,7 @@ pub(crate) async unsafe fn write_batches_and_recycle(
 ///   `Drop` 实现会在单线程下安全清理 `Slab<WriteHandle>` 槽位与残留缓冲区（或委派后台写入协程在途归零后清理）。
 pub(crate) struct WriteHandleGuard<'a> {
     writer: &'a WriterCore,
+    tasks: &'a UnsafeCell<Slab<Task>>,
     mem_pool: &'a UnsafeCell<MemPool>,
     handle_index: HandleIndex,
     closed: bool,
@@ -367,16 +369,18 @@ impl<'a> WriteHandleGuard<'a> {
     /// 注册一个新的集中写入句柄并绑定到 RAII 守卫。
     pub(crate) fn new(
         writer: &'a WriterCore,
+        tasks: &'a UnsafeCell<Slab<Task>>,
         mem_pool: &'a UnsafeCell<MemPool>,
-        file: File,
+        task_id: TaskId,
         start_position: u64,
     ) -> Self {
         let handle_index = {
             // SAFETY: 单线程同步插入新 WriteHandle，块结束立即释放借用。
-            unsafe { (&mut *writer.handles.get()).new_handle(file, start_position) }
+            unsafe { (&mut *writer.handles.get()).new_handle(task_id, start_position) }
         };
         Self {
             writer,
+            tasks,
             mem_pool,
             handle_index,
             closed: false,
@@ -404,7 +408,7 @@ impl<'a> WriteHandleGuard<'a> {
             return Ok(());
         };
         // SAFETY: 单线程协程分批落盘尾块并归还缓冲。
-        unsafe { finish_flush_removed_handle(handle, self.mem_pool).await }
+        unsafe { finish_flush_removed_handle(handle, self.tasks, self.mem_pool).await }
     }
 
     /// 异常中止时放弃未刷盘尾块并安全释放句柄。
@@ -503,9 +507,10 @@ async unsafe fn wait_and_remove_handle(
 /// 对已从 `Slab` 移除的句柄执行尾块落盘或错误传播，并归还所有池化缓冲。
 ///
 /// # Safety
-/// 调用方必须保证在单线程 `compio` 协程中执行，且跨 `.await` 期间不持有 `mem_pool` 借用。
+/// 调用方必须保证在单线程 `compio` 协程中执行，且跨 `.await` 期间不持有 `tasks` 或 `mem_pool` 借用。
 async unsafe fn finish_flush_removed_handle(
-    mut handle: WriteHandle,
+    handle: WriteHandle,
+    tasks: &UnsafeCell<Slab<Task>>,
     mem_pool: &UnsafeCell<MemPool>,
 ) -> io::Result<()> {
     // 若后台协程曾报告写入错误，归还残留缓冲并传播该错误
@@ -521,10 +526,27 @@ async unsafe fn finish_flush_removed_handle(
         return Ok(());
     }
 
+    // 同步通过 `task_id` 从 `Slab<Task>` 获取目标 `File` 并立即释放 `UnsafeCell` 借用
+    let mut file = {
+        // SAFETY: 单线程同步查询任务注册表并克隆 `compio::fs::File`（底层 `SharedFd` 廉价引用计数）。
+        let task_slab = unsafe { &*tasks.get() };
+        match task_slab.get(handle.task_id) {
+            Some(task) => task.file.clone(),
+            None => {
+                // SAFETY: 异常路径归还残留缓冲，避免内存池泄漏。
+                unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("收尾刷盘时任务槽位 {} 已不存在", handle.task_id),
+                ));
+            }
+        }
+    };
+
     // 在不持有任何 UnsafeCell 借用的状态下执行剩余尾块的分批向量化落盘并归还缓冲
     let pos = handle.position;
     // SAFETY: 单线程协程分批落盘并归还缓冲区。
-    unsafe { write_batches_and_recycle(&mut handle.file, pos, handle.vector_iobuf, mem_pool).await }
+    unsafe { write_batches_and_recycle(&mut file, pos, handle.vector_iobuf, mem_pool).await }
 }
 
 /// 等待后台在途写入完成，将句柄中残留的尾块数据直接向量化落盘，归还缓冲区并移除句柄。
@@ -535,6 +557,7 @@ async unsafe fn finish_flush_removed_handle(
 pub(crate) async unsafe fn flush_and_close_handle(
     handles: &UnsafeCell<HandleClient>,
     channel: &UnsafeCell<WriteChannel>,
+    tasks: &UnsafeCell<Slab<Task>>,
     mem_pool: &UnsafeCell<MemPool>,
     handle_index: HandleIndex,
 ) -> io::Result<()> {
@@ -544,7 +567,7 @@ pub(crate) async unsafe fn flush_and_close_handle(
         return Ok(());
     };
     // SAFETY: 单线程协程落盘尾块并归还缓冲。
-    unsafe { finish_flush_removed_handle(handle, mem_pool).await }
+    unsafe { finish_flush_removed_handle(handle, tasks, mem_pool).await }
 }
 
 /// 异常中止时放弃未刷盘的残余缓冲并安全移除句柄（同样等待后台在途写入结束以防悬挂）。

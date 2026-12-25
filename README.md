@@ -9,7 +9,7 @@
 ## 核心特性
 
 - **完成式异步 I/O（`compio`），零内置 Runtime / 零 `spawn`**：全栈基于 `compio` I/O 原语（`AsyncRead` / `AsyncWrite` / `AsyncWriteAt`），库本身不持有 `compio::runtime::Runtime`，也不在内部调用 `spawn`；构造 `Client` 直接返回 `(Client, impl Future<Output = ()> + 'static)`，组合异构 `Future` 时采用 `EitherFuture` 静态分发枚举替代 `dyn Future`。
-- **单线程无锁模型**：基于 `Slab` 固定索引与 `Rc<UnsafeCell<T>>` 在局部协程间共享缓冲池、写入队列与任务状态，零 `Arc<Mutex<T>>` 锁竞争。
+- **单线程无锁模型**：基于 `Slab` 固定索引、单个外提的 `Rc<ClientInner>` 与 `UnsafeCell<T>` 在客户端与集中写入协程间共享缓冲池、写入队列与任务文件表（`WriteHandle` 仅持 `TaskId`，经 `ClientInner` 访问 `Task` 中的 `File`），零 `Arc<Mutex<T>>` 锁竞争。
 - **两阶段连接嗅探（`Sniffing` → `MutiConnect` / `SingleConnect`）**：
   - 第一个连接握手完成后立即开始流式下载，不阻塞等待探测结果；
   - 同时并发发起第二个 `Range` 连接嗅探服务端并发分段能力：成功则原地收缩首连接末尾并按 4KB 对齐切分剩余区间并发拉取；被拒绝或失败则通过 `ErrorHook` 记录并平滑回退至单连接，绝不浪费首连接数据流。

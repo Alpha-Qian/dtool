@@ -6,19 +6,27 @@
 use std::cell::UnsafeCell;
 use std::rc::Rc;
 
+use slab::Slab;
+
+use crate::download::client::ClientInner;
+use crate::download::task::Task;
 use crate::page_alloc::MemPool;
 use crate::write_client::handle_client::{
-    HandleClient, HandleState, WriteChannel, WriterCore, write_batches_and_recycle,
+    HandleClient, HandleState, WriteChannel, write_batches_and_recycle,
 };
 
-/// 持续运行的后台写入协程，直至 [`WriteChannel::shutdown`] 被置位且队列清空后退出。
-pub(crate) async fn execute_forever(
-    writer: Rc<WriterCore>,
-    mem_pool: Rc<UnsafeCell<MemPool>>,
-) {
+/// 持续运行的后台写入协程，通过持有的 `Rc<ClientInner<C, D, H>>` 与写入句柄的 `task_id`
+/// 访问对应 `Task` 中的目标文件句柄，直至 [`WriteChannel::shutdown`] 被置位且队列清空后退出。
+pub(crate) async fn execute_forever<C, D, H>(client: Rc<ClientInner<C, D, H>>) {
     // SAFETY: 由单线程 `compio` 运行时调度，所有 `UnsafeCell` 借用均严格限制在同步代码块内。
     unsafe {
-        execute_until_shutdown(&writer.handles, &writer.channel, &mem_pool).await;
+        execute_until_shutdown(
+            &client.writer.handles,
+            &client.writer.channel,
+            &client.task_client,
+            &client.mem_pool,
+        )
+        .await;
     }
 }
 
@@ -29,6 +37,7 @@ pub(crate) async fn execute_forever(
 pub(crate) async unsafe fn execute_until_shutdown(
     handles: &UnsafeCell<HandleClient>,
     channel: &UnsafeCell<WriteChannel>,
+    tasks: &UnsafeCell<Slab<Task>>,
     mem_pool: &UnsafeCell<MemPool>,
 ) {
     loop {
@@ -48,9 +57,10 @@ pub(crate) async unsafe fn execute_until_shutdown(
         }
 
         for handle_index in write_quene.drain(..) {
-            // 同步校验状态并取出待写入批次，切入 `Writing`，立即释放 `UnsafeCell` 借用
+            // 同步校验状态、通过 `task_id` 从 `Slab<Task>` 获取目标 `File` 并取出待写入批次，
+            // 切入 `Writing` 后立即释放所有 `UnsafeCell` 借用
             let job = {
-                // SAFETY: 单线程同步访问 `HandleClient`，块结束即释放借用。
+                // SAFETY: 单线程同步访问 `HandleClient` 与 `Slab<Task>`，块结束即释放借用。
                 let hc = unsafe { &mut *handles.get() };
                 if let Some(handle) = hc.handlers.get_mut(handle_index) {
                     if !matches!(handle.state, HandleState::Queued) {
@@ -59,12 +69,29 @@ pub(crate) async unsafe fn execute_until_shutdown(
                         handle.state = HandleState::Idle;
                         None
                     } else {
-                        handle.state = HandleState::Writing { requeued: false };
-                        let pos = handle.position;
-                        let batch_len = handle.total_len;
-                        let bufs = handle.write_advance();
-                        hc.total_len = hc.total_len.saturating_sub(batch_len);
-                        Some((handle.file.clone(), pos, bufs, batch_len))
+                        // SAFETY: `tasks` 与 `handles` 指向不同对象，单线程同步只读查询目标 `Task`。
+                        let task_slab = unsafe { &*tasks.get() };
+                        if let Some(task) = task_slab.get(handle.task_id) {
+                            handle.state = HandleState::Writing { requeued: false };
+                            let file = task.file.clone();
+                            let pos = handle.position;
+                            let batch_len = handle.total_len;
+                            let bufs = handle.write_advance();
+                            hc.total_len = hc.total_len.saturating_sub(batch_len);
+                            Some((file, pos, bufs, batch_len))
+                        } else {
+                            // 防御性分支：若任务槽位已不存在，立即回收待写缓冲并记录错误，杜绝 panic 与泄漏
+                            let batch_len = handle.total_len;
+                            let bufs = handle.write_advance();
+                            hc.total_len = hc.total_len.saturating_sub(batch_len);
+                            // SAFETY: `mem_pool` 与 `handles`/`tasks` 指向不同对象，单线程同步归还缓冲。
+                            unsafe { (&mut *mem_pool.get()).extend(bufs) };
+                            handle.state = HandleState::Failed(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("写入任务槽位 {} 已不存在", handle.task_id),
+                            ));
+                            None
+                        }
                     }
                 } else {
                     None
@@ -78,6 +105,8 @@ pub(crate) async unsafe fn execute_until_shutdown(
             // 跨越 `.await` 执行分批定位向量化写入并立即归还所有缓冲区，期间不持有任何 `UnsafeCell` 引用
             // SAFETY: 单线程运行时分批落盘并回收池化缓冲。
             let res = unsafe { write_batches_and_recycle(&mut file, pos, bufs, mem_pool).await };
+            // 落盘完成后立刻释放局部 `File` 克隆引用，确保唤醒收尾协程前不延长文件句柄生命周期
+            drop(file);
 
             // 根据当前状态机变体完成落盘后转换（推进状态、记录错误、唤醒收尾协程或清理已取消句柄）
             {
@@ -124,11 +153,55 @@ pub(crate) async unsafe fn execute_until_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::client::{Client, DownloadConfig};
+    use crate::download::task::ConnectType;
+    use crate::transport::interface::{NoopCookie, SystemDns, TcpConnector};
+    use crate::utils::type_alias::TaskId;
     use crate::write_client::handle_client::{
-        MAX_IOV_BUFFERS_PER_BATCH, WriteHandleGuard, flush_and_close_handle,
+        MAX_IOV_BUFFERS_PER_BATCH, WriteHandleGuard, WriterCore, flush_and_close_handle,
         push_buffer_and_maybe_wake,
     };
-    use compio::fs::OpenOptions;
+    use compio::fs::{File, OpenOptions};
+    use http::Uri;
+    use std::time::Duration;
+
+    fn make_test_client_inner(
+        pool_initial_buffers: usize,
+        buffer_size: usize,
+        suggest_flush_size: usize,
+    ) -> Rc<ClientInner<NoopCookie, SystemDns, TcpConnector>> {
+        Rc::new(ClientInner {
+            cookie_jar: UnsafeCell::new(NoopCookie),
+            dns: SystemDns,
+            connector: TcpConnector,
+            task_client: UnsafeCell::new(Slab::new()),
+            mem_pool: UnsafeCell::new(MemPool::new_with_capacity(
+                pool_initial_buffers,
+                buffer_size,
+            )),
+            writer: WriterCore::new(suggest_flush_size),
+            config: DownloadConfig::default(),
+        })
+    }
+
+    fn insert_test_task(
+        client: &ClientInner<NoopCookie, SystemDns, TcpConnector>,
+        file: File,
+    ) -> TaskId {
+        let uri: Uri = "http://127.0.0.1/test.bin".parse().unwrap();
+        let task = Task::new(
+            0,
+            uri.clone(),
+            uri,
+            None,
+            None,
+            None,
+            None,
+            file,
+            ConnectType::SingleConnect(0),
+        );
+        unsafe { (&mut *client.task_client.get()).insert(task) }
+    }
 
     #[compio::test]
     async fn centralized_vectored_writer_flushes_multiple_handles_and_recycles_buffers() {
@@ -146,10 +219,10 @@ mod tests {
             .unwrap();
         file.set_len(16384).await.unwrap();
 
-        let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
-        let writer = Rc::new(WriterCore::new(4096));
+        let client = make_test_client_inner(8, 4096, 4096);
+        let task_id = insert_test_task(&client, file.clone());
 
-        let writer_fut = execute_forever(Rc::clone(&writer), Rc::clone(&pool));
+        let writer_fut = execute_forever(Rc::clone(&client));
 
         let mut payload0 = vec![0xAAu8; 8192];
         let mut payload1 = vec![0xBBu8; 8192];
@@ -159,49 +232,71 @@ mod tests {
         payload1[8191] = 0x44;
 
         futures::future::join(writer_fut, async {
-            // 注册两个指向不同 4KB 偏移的写入句柄
+            // 注册两个指向同一 `task_id`、不同 4KB 偏移的写入句柄
             let (h0, h1) = unsafe {
-                let hc = &mut *writer.handles.get();
-                (
-                    hc.new_handle(file.clone(), 0),
-                    hc.new_handle(file.clone(), 8192),
-                )
+                let hc = &mut *client.writer.handles.get();
+                (hc.new_handle(task_id, 0), hc.new_handle(task_id, 8192))
             };
 
             for chunk in payload0.chunks(4096) {
-                let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+                let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
                 b.extend_from_slice(chunk);
                 unsafe {
-                    push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, h0, b)
-                        .unwrap()
+                    push_buffer_and_maybe_wake(
+                        &client.writer.handles,
+                        &client.writer.channel,
+                        &client.mem_pool,
+                        h0,
+                        b,
+                    )
+                    .unwrap()
                 };
             }
             for chunk in payload1.chunks(4096) {
-                let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+                let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
                 b.extend_from_slice(chunk);
                 unsafe {
-                    push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, h1, b)
-                        .unwrap()
+                    push_buffer_and_maybe_wake(
+                        &client.writer.handles,
+                        &client.writer.channel,
+                        &client.mem_pool,
+                        h1,
+                        b,
+                    )
+                    .unwrap()
                 };
             }
 
             unsafe {
-                flush_and_close_handle(&writer.handles, &writer.channel, &pool, h0)
-                    .await
-                    .unwrap();
-                flush_and_close_handle(&writer.handles, &writer.channel, &pool, h1)
-                    .await
-                    .unwrap();
-                (&mut *writer.channel.get()).request_shutdown();
+                flush_and_close_handle(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.task_client,
+                    &client.mem_pool,
+                    h0,
+                )
+                .await
+                .unwrap();
+                flush_and_close_handle(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.task_client,
+                    &client.mem_pool,
+                    h1,
+                )
+                .await
+                .unwrap();
+                (&mut *client.writer.channel.get()).request_shutdown();
             }
         })
         .await;
 
         file.sync_all().await.unwrap();
         drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
 
         // 验证所有缓冲均已归还池中（无泄漏）
-        let idle = unsafe { (&*pool.get()).idle_count() };
+        let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
         assert!(idle >= 8, "期望缓冲区全部归还，当前空闲数: {idle}");
 
         let on_disk = std::fs::read(&tmp_path).unwrap();
@@ -228,24 +323,30 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(16, 4096)));
         // 故意设置极大刷盘字节阈值，检验超过 MAX_IOV_BUFFERS_PER_BATCH 块时的分批提交与触发
-        let writer = Rc::new(WriterCore::new(64 * 1024 * 1024));
+        let client = make_test_client_inner(16, 4096, 64 * 1024 * 1024);
+        let task_id = insert_test_task(&client, file.clone());
 
-        let writer_fut = execute_forever(Rc::clone(&writer), Rc::clone(&pool));
+        let writer_fut = execute_forever(Rc::clone(&client));
         let total_blocks = MAX_IOV_BUFFERS_PER_BATCH + 10;
 
         futures::future::join(writer_fut, async {
             // 1. 验证 WriteHandleGuard 异常 Drop 自动回收句柄与缓冲
             {
-                let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
-                let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+                let guard = WriteHandleGuard::new(
+                    &client.writer,
+                    &client.task_client,
+                    &client.mem_pool,
+                    task_id,
+                    0,
+                );
+                let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
                 b.extend_from_slice(&[0x55u8; 4096]);
                 unsafe {
                     push_buffer_and_maybe_wake(
-                        &writer.handles,
-                        &writer.channel,
-                        &pool,
+                        &client.writer.handles,
+                        &client.writer.channel,
+                        &client.mem_pool,
                         guard.index(),
                         b,
                     )
@@ -254,22 +355,28 @@ mod tests {
                 // 不调用 close，直接 Drop 模拟协程取消
             }
             let (remaining_handles, remaining_buffered) = unsafe {
-                let hc = &*writer.handles.get();
+                let hc = &*client.writer.handles.get();
                 (hc.handlers.len(), hc.total_buffered_len())
             };
             assert_eq!(remaining_handles, 0, "取消 Drop 后句柄必须被立即清理");
             assert_eq!(remaining_buffered, 0, "取消 Drop 后全局缓冲统计必须归零");
 
             // 2. 验证超过 MAX_IOV_BUFFERS_PER_BATCH 个缓冲块的分批落盘正确性
-            let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
+            let guard = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                task_id,
+                0,
+            );
             for i in 0..total_blocks {
-                let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+                let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
                 b.extend_from_slice(&[(i & 0xFF) as u8; 4096]);
                 unsafe {
                     push_buffer_and_maybe_wake(
-                        &writer.handles,
-                        &writer.channel,
-                        &pool,
+                        &client.writer.handles,
+                        &client.writer.channel,
+                        &client.mem_pool,
                         guard.index(),
                         b,
                     )
@@ -278,12 +385,13 @@ mod tests {
             }
             guard.flush_and_close().await.unwrap();
 
-            unsafe { (&mut *writer.channel.get()).request_shutdown() };
+            unsafe { (&mut *client.writer.channel.get()).request_shutdown() };
         })
         .await;
 
         file.sync_all().await.unwrap();
         drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
 
         let on_disk = std::fs::read(&tmp_path).unwrap();
         assert_eq!(on_disk.len(), total_blocks * 4096);
@@ -315,26 +423,39 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
-        let writer = Rc::new(WriterCore::new(4096));
+        let client = make_test_client_inner(8, 4096, 4096);
+        let task_id = insert_test_task(&client, file.clone());
 
         // 1. 验证在 Writing 态继续推入数据只触发一次 requeued=true 并入队一次
-        let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
+        let guard = WriteHandleGuard::new(
+            &client.writer,
+            &client.task_client,
+            &client.mem_pool,
+            task_id,
+            0,
+        );
         let idx = guard.index();
         unsafe {
-            (&mut *writer.handles.get()).handlers[idx].state =
+            (&mut *client.writer.handles.get()).handlers[idx].state =
                 HandleState::Writing { requeued: false };
         }
         for _ in 0..2 {
-            let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+            let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
             b.extend_from_slice(&[0xABu8; 4096]);
             unsafe {
-                push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, idx, b).unwrap()
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    idx,
+                    b,
+                )
+                .unwrap()
             };
         }
         unsafe {
-            let hc = &*writer.handles.get();
-            let ch = &*writer.channel.get();
+            let hc = &*client.writer.handles.get();
+            let ch = &*client.writer.channel.get();
             assert!(matches!(
                 hc.handlers[idx].state,
                 HandleState::Writing { requeued: true }
@@ -350,7 +471,7 @@ mod tests {
             let mut cx = Context::from_waker(waker);
             assert!(matches!(flush_fut.as_mut().poll(&mut cx), Poll::Pending));
             unsafe {
-                let hc = &*writer.handles.get();
+                let hc = &*client.writer.handles.get();
                 assert!(matches!(
                     hc.handlers[idx].state,
                     HandleState::Closing(Some(_))
@@ -359,7 +480,7 @@ mod tests {
             // 直接 Drop flush_fut 模拟外部取消
         }
         unsafe {
-            let hc = &mut *writer.handles.get();
+            let hc = &mut *client.writer.handles.get();
             assert!(
                 matches!(hc.handlers[idx].state, HandleState::Aborted),
                 "Closing 态被取消 Drop 后必须转为 Aborted 交由后台清理"
@@ -367,34 +488,206 @@ mod tests {
             // 模拟后台写完后清理 Aborted 句柄并回收残留缓冲
             let dead = hc.handlers.remove(idx);
             hc.total_len = hc.total_len.saturating_sub(dead.total_len);
-            (&mut *pool.get()).extend(dead.vector_iobuf);
+            (&mut *client.mem_pool.get()).extend(dead.vector_iobuf);
         }
 
         // 3. 验证 Failed 态推入新缓冲时返回错误、归还新缓冲并重置为 Idle
-        let guard2 = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
+        let guard2 = WriteHandleGuard::new(
+            &client.writer,
+            &client.task_client,
+            &client.mem_pool,
+            task_id,
+            0,
+        );
         let idx2 = guard2.index();
         unsafe {
-            (&mut *writer.handles.get()).handlers[idx2].state =
+            (&mut *client.writer.handles.get()).handlers[idx2].state =
                 HandleState::Failed(std::io::Error::other("mock disk error"));
         }
-        let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+        let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
         b.extend_from_slice(&[0xCDu8; 4096]);
         let err = unsafe {
-            push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, idx2, b)
+            push_buffer_and_maybe_wake(
+                &client.writer.handles,
+                &client.writer.channel,
+                &client.mem_pool,
+                idx2,
+                b,
+            )
         }
         .unwrap_err();
         assert_eq!(err.to_string(), "mock disk error");
         unsafe {
             assert!(matches!(
-                (&*writer.handles.get()).handlers[idx2].state,
+                (&*client.writer.handles.get()).handlers[idx2].state,
                 HandleState::Idle
             ));
         }
         drop(guard2);
 
-        let idle = unsafe { (&*pool.get()).idle_count() };
+        let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
         assert!(idle >= 8, "期望所有池化缓冲均已归还，当前空闲数: {idle}");
         drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[compio::test]
+    async fn writer_routes_multiple_task_ids_to_distinct_files_and_handles_missing_task() {
+        let path_a = std::env::temp_dir().join(format!(
+            "dtool_write_task_a_{}.bin",
+            std::process::id()
+        ));
+        let path_b = std::env::temp_dir().join(format!(
+            "dtool_write_task_b_{}.bin",
+            std::process::id()
+        ));
+        let file_a = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&path_a)
+            .await
+            .unwrap();
+        let file_b = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&path_b)
+            .await
+            .unwrap();
+
+        let client = make_test_client_inner(8, 4096, 4096);
+        let task_a = insert_test_task(&client, file_a.clone());
+        let task_b = insert_test_task(&client, file_b.clone());
+
+        let writer_fut = execute_forever(Rc::clone(&client));
+
+        futures::future::join(writer_fut, async {
+            let guard_a = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                task_a,
+                0,
+            );
+            let guard_b = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                task_b,
+                0,
+            );
+
+            let mut ba = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            ba.extend_from_slice(&[0x1Au8; 4096]);
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    guard_a.index(),
+                    ba,
+                )
+                .unwrap()
+            };
+
+            let mut bb = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            bb.extend_from_slice(&[0x2Bu8; 4096]);
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    guard_b.index(),
+                    bb,
+                )
+                .unwrap()
+            };
+
+            guard_a.flush_and_close().await.unwrap();
+            guard_b.flush_and_close().await.unwrap();
+
+            // 1. 验证无效 TaskId 在后台刷盘路径（触发 flush_quene）下安全标记 Failed(NotFound) 且不泄漏缓冲
+            let guard_missing_bg = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                9998,
+                0,
+            );
+            let mut bm_bg = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            bm_bg.extend_from_slice(&[0xEEu8; 4096]);
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    guard_missing_bg.index(),
+                    bm_bg,
+                )
+                .unwrap()
+            };
+            // 主动让出一次调度以驱动后台 `execute_forever` 消费队列中的无效 TaskId
+            compio::time::sleep(Duration::from_millis(10)).await;
+            let err_bg = guard_missing_bg.flush_and_close().await.unwrap_err();
+            assert_eq!(err_bg.kind(), std::io::ErrorKind::NotFound);
+
+            // 2. 验证无效 TaskId 在收尾直刷路径（未达刷盘阈值，不经 flush_quene）下安全返回 NotFound 且不泄漏缓冲
+            let guard_missing_direct = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                9999,
+                0,
+            );
+            let mut bm_direct = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            bm_direct.extend_from_slice(&[0xDDu8; 1024]);
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    guard_missing_direct.index(),
+                    bm_direct,
+                )
+                .unwrap()
+            };
+            let err_direct = guard_missing_direct.flush_and_close().await.unwrap_err();
+            assert_eq!(err_direct.kind(), std::io::ErrorKind::NotFound);
+
+            unsafe { (&mut *client.writer.channel.get()).request_shutdown() };
+        })
+        .await;
+
+        file_a.sync_all().await.unwrap();
+        file_b.sync_all().await.unwrap();
+        drop(file_a);
+        drop(file_b);
+        unsafe {
+            let slab = &mut *client.task_client.get();
+            slab.remove(task_a);
+            slab.remove(task_b);
+        }
+
+        assert_eq!(std::fs::read(&path_a).unwrap(), vec![0x1Au8; 4096]);
+        assert_eq!(std::fs::read(&path_b).unwrap(), vec![0x2Bu8; 4096]);
+        let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
+        assert!(idle >= 8, "期望所有池化缓冲均已归还，当前空闲数: {idle}");
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[compio::test]
+    async fn dropping_client_wakes_and_exits_writer_future() {
+        let (client, writer_fut) = Client::with_defaults();
+        // `writer_fut` 仍持有 `Rc<ClientInner>`，释放外部 `Client` 句柄必须触发 shutdown 唤醒写入协程退出
+        drop(client);
+        compio::time::timeout(Duration::from_secs(2), writer_fut)
+            .await
+            .expect("释放 Client 后集中式写入协程必须在超时前优雅退出");
     }
 }

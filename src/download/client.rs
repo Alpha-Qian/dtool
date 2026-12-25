@@ -185,19 +185,25 @@ impl DownloadRequest {
     }
 }
 
+/// 客户端内部共享核心状态（由 [`Client`] 与后台集中写入协程共同通过单个 `Rc<ClientInner<C, D, H>>` 持有）。
+pub(crate) struct ClientInner<C, D, H> {
+    pub(crate) cookie_jar: UnsafeCell<C>,
+    pub(crate) dns: D,
+    pub(crate) connector: H,
+    pub(crate) task_client: UnsafeCell<Slab<Task>>,
+    pub(crate) mem_pool: UnsafeCell<MemPool>,
+    pub(crate) writer: WriterCore,
+    pub(crate) config: DownloadConfig,
+}
+
 /// 单线程无锁多流下载客户端单例（无内置 Runtime，不调用 `spawn`）。
 ///
+/// 内部仅通过单个 `Rc<ClientInner<C, D, H>>` 与后台集中写入协程共享内存池、写入队列与任务注册表。
 /// 通过构造函数获取 `(Client, writer_future)` 后，调用方须与下载任务并发轮询 `writer_future`
 /// （例如使用 [`Client::run_with_writer`]、[`Client::download_futures_with_writer`] 或外部执行器），
 /// 并在全部任务完成后调用 [`Client::shutdown`]（或释放 `Client`）使 `writer_future` 优雅退出。
 pub struct Client<C, D, H> {
-    cookie_jar: UnsafeCell<C>,
-    dns: D,
-    connector: H,
-    task_client: UnsafeCell<Slab<Task>>,
-    mem_pool: Rc<UnsafeCell<MemPool>>,
-    writer: Rc<WriterCore>,
-    config: DownloadConfig,
+    inner: Rc<ClientInner<C, D, H>>,
 }
 
 impl Client<MemoryCookieJar, SystemDns, TcpConnector> {
@@ -236,49 +242,46 @@ where
     ) -> (Self, impl Future<Output = ()> + 'static) {
         let config = config.normalized();
 
-        let mem_pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(
-            config.pool_initial_buffers,
-            config.buffer_size,
-        )));
-        let writer = Rc::new(WriterCore::new(config.suggest_flush_size));
-
-        // 直接返回集中向量化写入协程 Future，交由调用方与下载任务并发驱动
-        let writer_fut = execute_forever(Rc::clone(&writer), Rc::clone(&mem_pool));
-
-        let client = Self {
+        let inner = Rc::new(ClientInner {
             cookie_jar: UnsafeCell::new(cookie_jar),
             dns,
             connector,
             task_client: UnsafeCell::new(Slab::new()),
-            mem_pool,
-            writer,
+            mem_pool: UnsafeCell::new(MemPool::new_with_capacity(
+                config.pool_initial_buffers,
+                config.buffer_size,
+            )),
+            writer: WriterCore::new(config.suggest_flush_size),
             config,
-        };
+        });
 
-        (client, writer_fut)
+        // 直接返回集中向量化写入协程 Future，交由调用方与下载任务并发驱动
+        let writer_fut = execute_forever(Rc::clone(&inner));
+
+        (Self { inner }, writer_fut)
     }
 
     /// 获取当前生效的下载配置。
     pub fn config(&self) -> &DownloadConfig {
-        &self.config
+        &self.inner.config
     }
 
     /// 查看当前内存池空闲缓冲区数量（供监控与测试校验无缓冲区泄漏）。
     pub fn pool_idle_buffers(&self) -> usize {
         // SAFETY: 同步方法调用时无正在运行的并发协程持有 `mem_pool` 可变借用。
-        unsafe { (&*self.mem_pool.get()).idle_count() }
+        unsafe { (&*self.inner.mem_pool.get()).idle_count() }
     }
 
     /// 查看当前 `Slab<Task>` 中正在执行的活跃任务数量。
     pub fn active_task_count(&self) -> usize {
         // SAFETY: 单线程同步只读查询任务注册表长度。
-        unsafe { (&*self.task_client.get()).len() }
+        unsafe { (&*self.inner.task_client.get()).len() }
     }
 
     /// 通知集中式写入执行协程在刷完已入队批次后优雅退出。
     pub fn shutdown(&self) {
         // SAFETY: 单线程同步置位关闭标志并唤醒写入协程，不跨 `.await` 持有借用。
-        unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
+        unsafe { (&mut *self.inner.writer.channel.get()).request_shutdown() };
     }
 
     /// 将集中式写入协程与指定下载逻辑合并为单一 `Future`（无需 `spawn`）。
@@ -289,7 +292,7 @@ where
         W: Future<Output = ()> + 'a,
         F: Future<Output = T> + 'a,
     {
-        let channel = &self.writer.channel;
+        let channel = &self.inner.writer.channel;
         JoinWithCleanup::new(writer_fut, task, move || {
             // SAFETY: 单线程同步通知集中式写入协程刷盘退出。
             unsafe { (&mut *channel.get()).request_shutdown() };
@@ -369,7 +372,7 @@ where
             .into());
         }
 
-        let mut cfg = self.config.clone();
+        let mut cfg = self.inner.config.clone();
         if let Some(n) = req.max_connections_override {
             cfg.max_connections = n.max(1);
         }
@@ -384,18 +387,14 @@ where
         let dns_cache = UnsafeCell::new(Vec::new());
 
         let shared = SharedRuntime {
-            mem_pool: &self.mem_pool,
-            writer: &self.writer,
-            cookie_jar: &self.cookie_jar,
-            dns: &self.dns,
-            connector: &self.connector,
+            client: &self.inner,
             error_hook,
             progress_hook,
             dns_cache: &dns_cache,
             config: &cfg,
         };
 
-        execute_download_task(shared, &self.task_client, req.packed, req.output).await
+        execute_download_task(shared, req.packed, req.output).await
     }
 
     /// 将一组 [`DownloadRequest`] 惰性映射为同构下载任务 `Future` 迭代器（零 `spawn`）。
@@ -435,7 +434,8 @@ where
 
 impl<C, D, H> Drop for Client<C, D, H> {
     fn drop(&mut self) {
-        // SAFETY: 客户端销毁时同步通知集中式写入协程退出，避免外部持有的写入 Future 永久挂起。
-        unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
+        // SAFETY: 客户端句柄销毁时同步通知持有着 `Rc<ClientInner>` 的集中式写入协程退出，
+        // 避免外部驱动的写入 Future 永久挂起。
+        unsafe { (&mut *self.inner.writer.channel.get()).request_shutdown() };
     }
 }

@@ -29,6 +29,6 @@ pub use transport::{
     NoopCookie, PackedTaskMeta, ResponseMeta, SystemDns, TcpConnectError, TcpConnector,
 };
 pub use utils::{
-    ConnectIndex, EitherFuture, EitherOutput, HandleIndex, JoinWithCleanup, TaskIndex,
+    ConnectIndex, EitherFuture, EitherOutput, HandleIndex, JoinWithCleanup, TaskId, TaskIndex,
     merge_either_futures, merge_writer_and_futures, type_alias,
 };
