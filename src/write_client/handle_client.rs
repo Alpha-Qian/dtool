@@ -25,6 +25,28 @@ pub const MAX_IOV_BUFFERS_PER_BATCH: usize = 512;
 
 type HandleSlab = Slab<WriteHandle>;
 
+/// 写入句柄生命周期与并发协作状态机。
+///
+/// 由于后台写入执行协程（`execute_until_shutdown`）在单线程内串行消费待刷盘队列，
+/// 单个句柄最多只会存在 **1 批**在途写入，因此所有分散的入队标记、在途计数、关闭状态、
+/// 取消托孤标记、错误与唤醒器均收敛进互斥枚举变体中，由类型系统杜绝非法状态组合。
+pub(crate) enum HandleState {
+    /// 空闲活跃态：未入队、无在途写入、无错误
+    Idle,
+    /// 已入队等待态：已推入 `WriteChannel::flush_quene`，等待后台协程领取批次
+    Queued,
+    /// 后台在途写入态：后台协程正在执行该句柄的 `write_batches_and_recycle`；
+    /// `requeued` 标记在途期间下载流是否又攒满新数据并再次入队
+    Writing { requeued: bool },
+    /// 收尾等待态：下载流正在等待当前在途写入完成以便安全关闭句柄
+    Closing(Option<Waker>),
+    /// 取消托孤态：下载流在存在在途写入时被异步取消（Drop），
+    /// 委托后台写入协程在本次落盘完成后移除句柄并回收残留缓冲
+    Aborted,
+    /// 错误态：后台落盘遇到首个 I/O 错误，等待下载流提取并上报
+    Failed(io::Error),
+}
+
 /// 单个下载流对应的待写入句柄。
 pub struct WriteHandle {
     /// 目标文件句柄（`compio::fs::File` 内部基于引用计数 `SharedFd`，可廉价克隆）
@@ -35,19 +57,8 @@ pub struct WriteHandle {
     pub(crate) total_len: usize,
     /// 可直接用于向量化写入的缓冲区队列
     pub(crate) vector_iobuf: Vec<Vec<u8>>,
-    /// 是否已加入 `WriteChannel::flush_quene`，防止重复入队并抵御 Slab 槽位复用导致的旧索引
-    pub(crate) queued: bool,
-    /// 后台写入协程当前正在对该句柄执行的在途写入数量
-    pub(crate) in_flight_writes: usize,
-    /// 句柄是否正在收尾关闭（置位后后台协程将跳过该句柄）
-    pub(crate) closing: bool,
-    /// 下载协程在挂起点被取消（Drop）且当时仍有在途写入时置位，
-    /// 指示后台写入协程在 `in_flight_writes` 归零后自动移除句柄并回收残留缓冲
-    pub(crate) aborted_on_drop: bool,
-    /// 后台写入协程遇到的首个 I/O 错误
-    pub(crate) last_error: Option<io::Error>,
-    /// 当下载流调用收尾刷新且存在在途写入时注册的唤醒器
-    pub(crate) close_waker: Option<Waker>,
+    /// 句柄生命周期与并发协作状态机
+    pub(crate) state: HandleState,
 }
 
 /// 集中管理所有活跃写入句柄的 Slab 容器，便于下载协程与写入协程共享访问。
@@ -116,7 +127,7 @@ impl HandleClient {
     /// 向指定写入句柄追加一个缓冲区，并更新全局积压统计。
     pub fn push_buffer(&mut self, handle_index: HandleIndex, buffer: Vec<u8>) -> io::Result<usize> {
         let handle = &mut self.handlers[handle_index];
-        if let Some(err) = handle.last_error.take() {
+        if let Some(err) = handle.take_error() {
             return Err(err);
         }
         let len = buffer.len();
@@ -210,12 +221,7 @@ impl WriteHandle {
             position,
             total_len: 0,
             vector_iobuf: Vec::new(),
-            queued: false,
-            in_flight_writes: 0,
-            closing: false,
-            aborted_on_drop: false,
-            last_error: None,
-            close_waker: None,
+            state: HandleState::Idle,
         }
     }
 
@@ -230,6 +236,16 @@ impl WriteHandle {
         self.position += self.total_len as u64;
         self.total_len = 0;
         std::mem::take(&mut self.vector_iobuf)
+    }
+
+    /// 若句柄处于 [`HandleState::Failed`]，取出其中的 I/O 错误并将状态重置为 [`HandleState::Idle`]。
+    pub(crate) fn take_error(&mut self) -> Option<io::Error> {
+        if matches!(self.state, HandleState::Failed(_))
+            && let HandleState::Failed(err) = std::mem::replace(&mut self.state, HandleState::Idle)
+        {
+            return Some(err);
+        }
+        None
     }
 }
 
@@ -257,7 +273,7 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     let ch = unsafe { &mut *channel.get() };
 
     let handle = &mut hc.handlers[handle_index];
-    if let Some(err) = handle.last_error.take() {
+    if let Some(err) = handle.take_error() {
         // 即使发生错误也先归还当前缓冲区，避免池泄漏
         // SAFETY: `mem_pool` 与 `handles`/`channel` 指向不同对象。
         unsafe { (&mut *mem_pool.get()).recycle_buffer(buf) };
@@ -268,14 +284,28 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     hc.total_len += len;
     handle.push_buffer(buf);
 
-    if (handle.total_len >= ch.suggest_flush_size
-        || handle.vector_iobuf.len() >= MAX_IOV_BUFFERS_PER_BATCH)
-        && !handle.queued
-        && !handle.closing
+    if handle.total_len >= ch.suggest_flush_size
+        || handle.vector_iobuf.len() >= MAX_IOV_BUFFERS_PER_BATCH
     {
-        handle.queued = true;
-        ch.flush_quene.push(handle_index);
-        ch.wake_write_executer();
+        match &mut handle.state {
+            HandleState::Idle => {
+                handle.state = HandleState::Queued;
+                ch.flush_quene.push(handle_index);
+                ch.wake_write_executer();
+            }
+            HandleState::Writing {
+                requeued: requeued @ false,
+            } => {
+                *requeued = true;
+                ch.flush_quene.push(handle_index);
+                ch.wake_write_executer();
+            }
+            HandleState::Queued
+            | HandleState::Writing { requeued: true }
+            | HandleState::Closing(_)
+            | HandleState::Aborted
+            | HandleState::Failed(_) => {}
+        }
     }
     Ok(())
 }
@@ -361,31 +391,34 @@ impl<'a> WriteHandleGuard<'a> {
 
     /// 等待在途写入完成，刷出全部尾块并安全释放句柄。
     pub(crate) async fn flush_and_close(mut self) -> io::Result<()> {
-        self.closed = true;
+        // 先等待在途写入完成并从 Slab 移除句柄；若等待期间被外部取消，
+        // `self.closed` 仍为 `false`，`Drop` 会将 `Closing` 切为 `Aborted` 移交后台安全清理。
         // SAFETY: 单线程协程收尾刷盘，不跨 `.await` 持有 `UnsafeCell` 借用。
-        unsafe {
-            flush_and_close_handle(
-                &self.writer.handles,
-                &self.writer.channel,
-                self.mem_pool,
-                self.handle_index,
-            )
-            .await
-        }
+        let removed = unsafe {
+            wait_and_remove_handle(&self.writer.handles, &self.writer.channel, self.handle_index)
+                .await
+        };
+        self.closed = true;
+
+        let Some(handle) = removed else {
+            return Ok(());
+        };
+        // SAFETY: 单线程协程分批落盘尾块并归还缓冲。
+        unsafe { finish_flush_removed_handle(handle, self.mem_pool).await }
     }
 
     /// 异常中止时放弃未刷盘尾块并安全释放句柄。
     pub(crate) async fn abort_and_close(mut self) {
+        // SAFETY: 单线程协程等待在途写入结束并移除句柄。
+        let removed = unsafe {
+            wait_and_remove_handle(&self.writer.handles, &self.writer.channel, self.handle_index)
+                .await
+        };
         self.closed = true;
-        // SAFETY: 单线程协程安全中止句柄。
-        unsafe {
-            abort_and_close_handle(
-                &self.writer.handles,
-                &self.writer.channel,
-                self.mem_pool,
-                self.handle_index,
-            )
-            .await;
+
+        if let Some(handle) = removed {
+            // SAFETY: 单线程同步归还缓冲区。
+            unsafe { (&mut *self.mem_pool.get()).extend(handle.vector_iobuf) };
         }
     }
 }
@@ -400,71 +433,83 @@ impl Drop for WriteHandleGuard<'_> {
         let Some(handle) = hc.handlers.get_mut(self.handle_index) else {
             return;
         };
-        handle.closing = true;
-        handle.queued = false;
-        if handle.in_flight_writes == 0 {
-            let dead = hc.handlers.remove(self.handle_index);
-            hc.total_len = hc.total_len.saturating_sub(dead.total_len);
-            // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还缓冲区。
-            unsafe { (&mut *self.mem_pool.get()).extend(dead.vector_iobuf) };
-        } else {
-            // 后台协程正在对该句柄执行在途写入：标记交由后台协程在 `in_flight_writes` 归零后移除
-            handle.aborted_on_drop = true;
-            // SAFETY: 单线程同步唤醒后台写入协程。
-            unsafe { (&mut *self.writer.channel.get()).wake_write_executer() };
+        match handle.state {
+            HandleState::Idle | HandleState::Queued | HandleState::Failed(_) => {
+                let dead = hc.handlers.remove(self.handle_index);
+                hc.total_len = hc.total_len.saturating_sub(dead.total_len);
+                // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还缓冲区。
+                unsafe { (&mut *self.mem_pool.get()).extend(dead.vector_iobuf) };
+            }
+            HandleState::Writing { .. } | HandleState::Closing(_) | HandleState::Aborted => {
+                // 后台协程正在对该句柄执行在途写入：转为 `Aborted` 交由后台写完后移除并回收缓冲
+                handle.state = HandleState::Aborted;
+                // SAFETY: 单线程同步唤醒后台写入协程。
+                unsafe { (&mut *self.writer.channel.get()).wake_write_executer() };
+            }
         }
     }
 }
 
-/// 等待后台在途写入完成，将句柄中残留的尾块数据直接向量化落盘，归还缓冲区并移除句柄。
+/// 等待后台在途写入完成，并从 `Slab<WriteHandle>` 中同步移除该句柄。
 ///
 /// # Safety
 /// 调用方必须保证在单线程 `compio` 协程中调用，且调用时无其他跨越 `.await` 的 `UnsafeCell` 借用。
-pub(crate) async unsafe fn flush_and_close_handle(
+async unsafe fn wait_and_remove_handle(
     handles: &UnsafeCell<HandleClient>,
     channel: &UnsafeCell<WriteChannel>,
-    mem_pool: &UnsafeCell<MemPool>,
     handle_index: HandleIndex,
-) -> io::Result<()> {
-    // 1. 标记 closing，等待该句柄已提交至后台协程的所有在途写入完成
+) -> Option<WriteHandle> {
     std::future::poll_fn(|cx| {
-        // SAFETY: 单线程同步检查在途写入计数，闭包返回前释放借用。
+        // SAFETY: 单线程同步检查与推进状态机，闭包返回前释放借用。
         let hc = unsafe { &mut *handles.get() };
         let Some(handle) = hc.handlers.get_mut(handle_index) else {
             return Poll::Ready(());
         };
-        handle.closing = true;
-        handle.queued = false;
-        if handle.in_flight_writes == 0 {
-            return Poll::Ready(());
+        match &mut handle.state {
+            HandleState::Idle | HandleState::Failed(_) | HandleState::Aborted => Poll::Ready(()),
+            HandleState::Queued => {
+                handle.state = HandleState::Idle;
+                Poll::Ready(())
+            }
+            HandleState::Writing { .. } => {
+                handle.state = HandleState::Closing(Some(cx.waker().clone()));
+                // 确保后台协程未被阻塞
+                // SAFETY: 单线程同步唤醒。
+                unsafe { (&mut *channel.get()).wake_write_executer() };
+                Poll::Pending
+            }
+            HandleState::Closing(waker) => {
+                *waker = Some(cx.waker().clone());
+                // SAFETY: 单线程同步唤醒。
+                unsafe { (&mut *channel.get()).wake_write_executer() };
+                Poll::Pending
+            }
         }
-        handle.close_waker = Some(cx.waker().clone());
-        // 确保后台协程未被阻塞
-        // SAFETY: 单线程同步唤醒。
-        unsafe { (&mut *channel.get()).wake_write_executer() };
-        Poll::Pending
     })
     .await;
 
-    // 2. 同步移除句柄并取出残留缓冲
-    let removed = {
-        // SAFETY: 单线程同步移除 Slab 条目，借用在块结束时释放。
-        let hc = unsafe { &mut *handles.get() };
-        if hc.handlers.contains(handle_index) {
-            let handle = hc.handlers.remove(handle_index);
-            hc.total_len = hc.total_len.saturating_sub(handle.total_len);
-            Some(handle)
-        } else {
-            None
-        }
-    };
+    // 同步移除句柄并扣减全局积压统计
+    // SAFETY: 单线程同步移除 Slab 条目，借用在返回前释放。
+    let hc = unsafe { &mut *handles.get() };
+    if hc.handlers.contains(handle_index) {
+        let handle = hc.handlers.remove(handle_index);
+        hc.total_len = hc.total_len.saturating_sub(handle.total_len);
+        Some(handle)
+    } else {
+        None
+    }
+}
 
-    let Some(mut handle) = removed else {
-        return Ok(());
-    };
-
+/// 对已从 `Slab` 移除的句柄执行尾块落盘或错误传播，并归还所有池化缓冲。
+///
+/// # Safety
+/// 调用方必须保证在单线程 `compio` 协程中执行，且跨 `.await` 期间不持有 `mem_pool` 借用。
+async unsafe fn finish_flush_removed_handle(
+    mut handle: WriteHandle,
+    mem_pool: &UnsafeCell<MemPool>,
+) -> io::Result<()> {
     // 若后台协程曾报告写入错误，归还残留缓冲并传播该错误
-    if let Some(err) = handle.last_error.take() {
+    if let HandleState::Failed(err) = handle.state {
         // SAFETY: 单线程同步归还残留缓冲区。
         unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
         return Err(err);
@@ -476,53 +521,45 @@ pub(crate) async unsafe fn flush_and_close_handle(
         return Ok(());
     }
 
-    // 3. 在不持有任何 UnsafeCell 借用的状态下执行剩余尾块的分批向量化落盘并归还缓冲
+    // 在不持有任何 UnsafeCell 借用的状态下执行剩余尾块的分批向量化落盘并归还缓冲
     let pos = handle.position;
     // SAFETY: 单线程协程分批落盘并归还缓冲区。
     unsafe { write_batches_and_recycle(&mut handle.file, pos, handle.vector_iobuf, mem_pool).await }
+}
+
+/// 等待后台在途写入完成，将句柄中残留的尾块数据直接向量化落盘，归还缓冲区并移除句柄。
+///
+/// # Safety
+/// 调用方必须保证在单线程 `compio` 协程中调用，且调用时无其他跨越 `.await` 的 `UnsafeCell` 借用。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async unsafe fn flush_and_close_handle(
+    handles: &UnsafeCell<HandleClient>,
+    channel: &UnsafeCell<WriteChannel>,
+    mem_pool: &UnsafeCell<MemPool>,
+    handle_index: HandleIndex,
+) -> io::Result<()> {
+    // SAFETY: 单线程协程等待在途写入结束并移除句柄。
+    let Some(handle) = (unsafe { wait_and_remove_handle(handles, channel, handle_index).await })
+    else {
+        return Ok(());
+    };
+    // SAFETY: 单线程协程落盘尾块并归还缓冲。
+    unsafe { finish_flush_removed_handle(handle, mem_pool).await }
 }
 
 /// 异常中止时放弃未刷盘的残余缓冲并安全移除句柄（同样等待后台在途写入结束以防悬挂）。
 ///
 /// # Safety
 /// 与 [`flush_and_close_handle`] 相同的单线程借用安全契约。
+#[allow(dead_code)]
 pub(crate) async unsafe fn abort_and_close_handle(
     handles: &UnsafeCell<HandleClient>,
     channel: &UnsafeCell<WriteChannel>,
     mem_pool: &UnsafeCell<MemPool>,
     handle_index: HandleIndex,
 ) {
-    std::future::poll_fn(|cx| {
-        // SAFETY: 单线程同步检查在途写入计数。
-        let hc = unsafe { &mut *handles.get() };
-        let Some(handle) = hc.handlers.get_mut(handle_index) else {
-            return Poll::Ready(());
-        };
-        handle.closing = true;
-        handle.queued = false;
-        if handle.in_flight_writes == 0 {
-            return Poll::Ready(());
-        }
-        handle.close_waker = Some(cx.waker().clone());
-        // SAFETY: 单线程同步唤醒。
-        unsafe { (&mut *channel.get()).wake_write_executer() };
-        Poll::Pending
-    })
-    .await;
-
-    let removed = {
-        // SAFETY: 单线程同步移除句柄。
-        let hc = unsafe { &mut *handles.get() };
-        if hc.handlers.contains(handle_index) {
-            let handle = hc.handlers.remove(handle_index);
-            hc.total_len = hc.total_len.saturating_sub(handle.total_len);
-            Some(handle)
-        } else {
-            None
-        }
-    };
-
-    if let Some(handle) = removed {
+    // SAFETY: 单线程协程等待在途写入结束并移除句柄。
+    if let Some(handle) = unsafe { wait_and_remove_handle(handles, channel, handle_index).await } {
         // SAFETY: 单线程同步归还缓冲区。
         unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
     }

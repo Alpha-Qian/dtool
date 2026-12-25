@@ -74,7 +74,7 @@ src/
 │   ├── freeze_vec.rs           # PinMem / PinData / PinVec：基于 std::alloc 4096 字节地址对齐的固定容量页缓冲区
 │   └── io_vector.rs            # IoVector：实现 compio::buf::IoVectoredBuf 的 O(1) 长度聚合包装
 └── write_client/               # [集中写入层] 异步聚合落盘协程
-    ├── handle_client.rs        # WriterCore、WriteHandle（含在途写入计数与防槽位复用标志）、HandleClient、WriteChannel、WriteHandleGuard、flush_and_close_handle
+    ├── handle_client.rs        # WriterCore、WriteHandle（内嵌 HandleState 枚举状态机）、HandleClient、WriteChannel、WriteHandleGuard、flush_and_close_handle
     └── write_executer.rs       # execute_forever / execute_until_shutdown：后台集中向量化落盘并批量归还 MemPool
 tests/
 └── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
@@ -95,18 +95,21 @@ tests/
    - 调用读取前必须保证剩余容量大于 `0`（例如 `buf.capacity() > buf.len()`），否则将读入 `0` 字节。
 
 ### 4.2 单线程并发模型：`Slab` + `UnsafeCell`（无锁设计）
-1. **不使用 `Arc<Mutex<T>>`，并最小化 `Rc`**：`compio` 采用单线程局部协程模型（`!Send`），仅跨越 `'static` 常驻/局部后台写入协程（`execute_forever`）生命周期及承担取消安全延迟回收（`aborted_on_drop`）的 `MemPool` 与 `WriterCore`（聚合 `HandleClient` 与 `WriteChannel`）使用 `Rc` 共享；其余客户端组件（`CookieJar`、`DNS`、`HttpStream`、`Slab<Task>`）、外部钩子（`ErrorHook`、`ProgressHook`）以及单任务多流分段协程均通过结构化并发（`FuturesUnordered`）与栈生命周期借用 `&UnsafeCell<T>` / `&T` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）零 `Rc` 共享。
+1. **不使用 `Arc<Mutex<T>>`，并最小化 `Rc`**：`compio` 采用单线程局部协程模型（`!Send`），仅跨越 `'static` 常驻/局部后台写入协程（`execute_forever`）生命周期及承担取消安全延迟回收（`HandleState::Aborted`）的 `MemPool` 与 `WriterCore`（聚合 `HandleClient` 与 `WriteChannel`）使用 `Rc` 共享；其余客户端组件（`CookieJar`、`DNS`、`HttpStream`、`Slab<Task>`）、外部钩子（`ErrorHook`、`ProgressHook`）以及单任务多流分段协程均通过结构化并发（`FuturesUnordered`）与栈生命周期借用 `&UnsafeCell<T>` / `&T` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）零 `Rc` 共享。
 2. **借用生命周期红线（Safety Invariant）**：
    - **绝对禁止跨越 `.await` 挂起点持有从 `UnsafeCell` 取出的 `&mut T` 或 `&T` 引用！**
    - 必须在同步代码块内完成缓冲区弹出、压入、`std::mem::take` 或状态更新，立即释放借用，随后再执行 `.await` I/O。
    - 任何 `unsafe` 代码块或 `unsafe fn` 必须附带清晰的 `// SAFETY:` 简体中文注释说明单线程不重入与内存布局保证。
 3. **内存布局安全（Windows MSVC / 全局分配器）**：
    - `MemPool` 的 `vec_to_mem` / `mem_to_vec` 仅在布局完全一致的 `Vec<u8>` 与 `Box<[MaybeUninit<u8>]>`（`size = 1, align = 1`）间零拷贝转换；**禁止**将 `align(4096)` 分配的块强转为 `Vec<u8>` 释放。需要真实 4096 地址对齐时使用 `freeze_vec::PinMem` / `PinData`（通过同 `Layout` 成对 `alloc`/`dealloc`）。
+4. **异步 RAII Guard 取消安全红线**：
+   - 托管 `Slab` 槽位、写入句柄或后台资源的 RAII Guard（如 `WriteHandleGuard`）在提供显式异步收尾方法（`async fn flush_and_close` / `abort_and_close`）时，**禁止在 `.await` 挂起点之前提前撤防（如提前设置 `closed = true`）**。
+   - 必须先完成异步等待并同步从共享容器移除条目后，再撤防；确保在收尾等待期间被外部取消（Drop）时，`Drop` 仍能接管清理或切入延迟回收态（如 `HandleState::Aborted`）。
 
 ### 4.3 4KB（4096 字节）对齐与集中落盘不变量
 1. **区间表示约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。
 2. **首包裁剪与双缓冲向量化接收**：HTTP 响应头长度不固定，首包残余响应体（`head_buf[head_len..]`）须搬移至池化 4KB 倍数缓冲区并回收 `head_buf`；后续通过 `stream.read_vectored((work_buf.uninit(), (next_buf,)))` 持续填满 4KB 倍数缓冲块后提交。
-3. **集中式边缘触发落盘、批次上限与取消安全**：下载流通过 `WriteHandleGuard` 托管写入句柄并经 `push_buffer_and_maybe_wake` 推入缓冲区，单句柄积压达 `suggest_flush_size` 或块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 且 `!queued` 时入队 `flush_quene` 并唤醒 `execute_forever` 分批执行 `write_vectored_all_at` 后归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `aborted_on_drop` 闭环安全回收槽位与缓冲。
+3. **集中式边缘触发落盘、批次上限与取消安全**：下载流通过 `WriteHandleGuard` 托管写入句柄并经 `push_buffer_and_maybe_wake` 推入缓冲区，单句柄积压达 `suggest_flush_size` 或块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 时在 `HandleState::Idle` / `Writing { requeued: false }` 态入队 `flush_quene` 并唤醒 `execute_forever` 分批执行 `write_vectored_all_at` 后归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `HandleState::Aborted` 闭环安全回收槽位与缓冲。
 4. **安全与协议加固约定**：`MemPool::recycle_buffer` 仅接纳 4KB 对齐且在合理容量范围内的缓冲区，防止小 `Vec` 污染池；`redirect_loop_with_cookies` 自动跳过 `1xx` 临时响应并在跨域重定向时剥离 `Authorization`/`Proxy-Authorization`/`Cookie`/`Host`；`MemoryCookieJar` 拦截跨域 Cookie Tossing、禁用 IP 后缀匹配、支持 `Expires` 与长 Path 优先排序；`sanitize_filename` 额外规避 Windows 保留设备名。
 
 ### 4.4 协议与状态机设计哲学
@@ -118,6 +121,8 @@ tests/
    - `301`/`308` 永久重定向更新持久化 `raw_url`，`302`/`303`/`307` 临时重定向仅更新当次 `final_url`；续传时若服务端 `ETag`/`Last-Modified` 变更或返回 `200`，自动清空偏移并截断旧文件从 `0` 重下。
 3. **无全局状态的网络层依赖注入**：
    - DNS 解析（`DNS`）、底层流/TLS/代理（`HttpStream`）与 Cookie 管理（`CookieJar`）均作为外部泛型注入 `Client<C, D, H>`，不在传输层内部引入全局静态状态。
+4. **互斥状态收敛为 `enum` 状态机（禁止平铺耦合标志）**：
+   - 当结构体出现多个相互耦合或互斥的生命周期/并发控制字段（如多个 `bool` 标志、`Option<Waker>`、`Option<Error>`、在途状态等）时，**必须优先收敛为互斥的 `enum` 状态机**（如 `ConnectType`、`HandleState`），避免继续叠加散落标志位；所有状态转换使用穷尽 `match`（避免无条件通配分支掩盖新状态）。
 
 ### 4.5 注释与代码风格
 - 代码注释、模块文档（`//!` / `///`）及设计说明统一使用**简体中文**。
