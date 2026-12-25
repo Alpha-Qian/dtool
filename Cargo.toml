@@ -7,7 +7,7 @@ repository = "https://github.com/Alpha-Qian/dtool"
 
 [features]
 default = ["cli"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "compio/macros"]
 
 [[bin]]
 name = "dtool"
@@ -17,8 +17,8 @@ required-features = ["cli"]
 [dependencies]
 # 命令行解析（通过默认开启的 cli feature 可选引入）
 clap = { version = "4.6.7", features = ["derive"], optional = true }
-# 完成式异步运行时
-compio = { version = "0.19.2", features = ["macros", "fs", "bytes", "net", "time"] }
+# 完成式异步 I/O 原语（库本身不持有 Runtime，也不调用 spawn）
+compio = { version = "0.19.2", features = ["fs", "bytes", "net", "time"] }
 futures = "0.3.34"
 # 数据结构
 slab = "0.4.12"
@@ -28,3 +28,6 @@ http = "1.5.0"
 smallvec = "1.16.5"
 thiserror = "2.0.21"
 cookie = "0.18.3"
+
+[dev-dependencies]
+compio = { version = "0.19.2", features = ["macros"] }

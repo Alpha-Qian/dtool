@@ -130,44 +130,43 @@ mod tests {
     };
     use compio::fs::OpenOptions;
 
-    #[test]
-    fn centralized_vectored_writer_flushes_multiple_handles_and_recycles_buffers() {
-        let rt = compio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let tmp_path = std::env::temp_dir().join(format!(
-                "dtool_write_executer_test_{}.bin",
-                std::process::id()
-            ));
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .read(true)
-                .open(&tmp_path)
-                .await
-                .unwrap();
-            file.set_len(16384).await.unwrap();
+    #[compio::test]
+    async fn centralized_vectored_writer_flushes_multiple_handles_and_recycles_buffers() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_write_executer_test_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
+        file.set_len(16384).await.unwrap();
 
-            let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
-            let writer = Rc::new(WriterCore::new(4096));
+        let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
+        let writer = Rc::new(WriterCore::new(4096));
 
-            let writer_task = compio::runtime::spawn(execute_forever(
-                Rc::clone(&writer),
-                Rc::clone(&pool),
-            ));
+        let writer_fut = execute_forever(Rc::clone(&writer), Rc::clone(&pool));
 
+        let mut payload0 = vec![0xAAu8; 8192];
+        let mut payload1 = vec![0xBBu8; 8192];
+        payload0[0] = 0x11;
+        payload0[8191] = 0x22;
+        payload1[0] = 0x33;
+        payload1[8191] = 0x44;
+
+        futures::future::join(writer_fut, async {
             // 注册两个指向不同 4KB 偏移的写入句柄
             let (h0, h1) = unsafe {
                 let hc = &mut *writer.handles.get();
-                (hc.new_handle(file.clone(), 0), hc.new_handle(file.clone(), 8192))
+                (
+                    hc.new_handle(file.clone(), 0),
+                    hc.new_handle(file.clone(), 8192),
+                )
             };
-
-            let mut payload0 = vec![0xAAu8; 8192];
-            let mut payload1 = vec![0xBBu8; 8192];
-            payload0[0] = 0x11;
-            payload0[8191] = 0x22;
-            payload1[0] = 0x33;
-            payload1[8191] = 0x44;
 
             for chunk in payload0.chunks(4096) {
                 let mut b = unsafe { (&mut *pool.get()).new_buffer() };
@@ -195,51 +194,48 @@ mod tests {
                     .unwrap();
                 (&mut *writer.channel.get()).request_shutdown();
             }
+        })
+        .await;
 
-            writer_task.await.unwrap();
-            file.sync_all().await.unwrap();
-            drop(file);
+        file.sync_all().await.unwrap();
+        drop(file);
 
-            // 验证所有缓冲均已归还池中（无泄漏）
-            let idle = unsafe { (&*pool.get()).idle_count() };
-            assert!(idle >= 8, "期望缓冲区全部归还，当前空闲数: {idle}");
+        // 验证所有缓冲均已归还池中（无泄漏）
+        let idle = unsafe { (&*pool.get()).idle_count() };
+        assert!(idle >= 8, "期望缓冲区全部归还，当前空闲数: {idle}");
 
-            let on_disk = std::fs::read(&tmp_path).unwrap();
-            let mut expected = Vec::with_capacity(16384);
-            expected.extend_from_slice(&payload0);
-            expected.extend_from_slice(&payload1);
-            assert_eq!(on_disk, expected);
+        let on_disk = std::fs::read(&tmp_path).unwrap();
+        let mut expected = Vec::with_capacity(16384);
+        expected.extend_from_slice(&payload0);
+        expected.extend_from_slice(&payload1);
+        assert_eq!(on_disk, expected);
 
-            let _ = std::fs::remove_file(&tmp_path);
-        });
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
-    #[test]
-    fn write_handle_guard_drop_and_large_iov_batch_are_safe() {
-        let rt = compio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let tmp_path = std::env::temp_dir().join(format!(
-                "dtool_write_guard_batch_test_{}.bin",
-                std::process::id()
-            ));
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .read(true)
-                .open(&tmp_path)
-                .await
-                .unwrap();
+    #[compio::test]
+    async fn write_handle_guard_drop_and_large_iov_batch_are_safe() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_write_guard_batch_test_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
 
-            let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(16, 4096)));
-            // 故意设置极大刷盘字节阈值，检验超过 MAX_IOV_BUFFERS_PER_BATCH 块时的分批提交与触发
-            let writer = Rc::new(WriterCore::new(64 * 1024 * 1024));
+        let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(16, 4096)));
+        // 故意设置极大刷盘字节阈值，检验超过 MAX_IOV_BUFFERS_PER_BATCH 块时的分批提交与触发
+        let writer = Rc::new(WriterCore::new(64 * 1024 * 1024));
 
-            let writer_task = compio::runtime::spawn(execute_forever(
-                Rc::clone(&writer),
-                Rc::clone(&pool),
-            ));
+        let writer_fut = execute_forever(Rc::clone(&writer), Rc::clone(&pool));
+        let total_blocks = MAX_IOV_BUFFERS_PER_BATCH + 10;
 
+        futures::future::join(writer_fut, async {
             // 1. 验证 WriteHandleGuard 异常 Drop 自动回收句柄与缓冲
             {
                 let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
@@ -266,7 +262,6 @@ mod tests {
 
             // 2. 验证超过 MAX_IOV_BUFFERS_PER_BATCH 个缓冲块的分批落盘正确性
             let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
-            let total_blocks = MAX_IOV_BUFFERS_PER_BATCH + 10;
             for i in 0..total_blocks {
                 let mut b = unsafe { (&mut *pool.get()).new_buffer() };
                 b.extend_from_slice(&[(i & 0xFF) as u8; 4096]);
@@ -284,118 +279,122 @@ mod tests {
             guard.flush_and_close().await.unwrap();
 
             unsafe { (&mut *writer.channel.get()).request_shutdown() };
-            writer_task.await.unwrap();
-            file.sync_all().await.unwrap();
-            drop(file);
+        })
+        .await;
 
-            let on_disk = std::fs::read(&tmp_path).unwrap();
-            assert_eq!(on_disk.len(), total_blocks * 4096);
-            assert_eq!(on_disk[0], 0);
-            assert_eq!(on_disk[(total_blocks - 1) * 4096], ((total_blocks - 1) & 0xFF) as u8);
+        file.sync_all().await.unwrap();
+        drop(file);
 
-            let _ = std::fs::remove_file(&tmp_path);
-        });
+        let on_disk = std::fs::read(&tmp_path).unwrap();
+        assert_eq!(on_disk.len(), total_blocks * 4096);
+        assert_eq!(on_disk[0], 0);
+        assert_eq!(
+            on_disk[(total_blocks - 1) * 4096],
+            ((total_blocks - 1) & 0xFF) as u8
+        );
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
-    #[test]
-    fn handle_state_machine_handles_requeue_failed_and_cancel_while_closing() {
+    #[compio::test]
+    async fn handle_state_machine_handles_requeue_failed_and_cancel_while_closing() {
         use std::future::Future;
+        use std::pin::pin;
         use std::task::{Context, Poll, Waker};
 
-        let rt = compio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let tmp_path = std::env::temp_dir().join(format!(
-                "dtool_handle_state_machine_test_{}.bin",
-                std::process::id()
-            ));
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .read(true)
-                .open(&tmp_path)
-                .await
-                .unwrap();
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_handle_state_machine_test_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
 
-            let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
-            let writer = Rc::new(WriterCore::new(4096));
+        let pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(8, 4096)));
+        let writer = Rc::new(WriterCore::new(4096));
 
-            // 1. 验证在 Writing 态继续推入数据只触发一次 requeued=true 并入队一次
-            let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
-            let idx = guard.index();
+        // 1. 验证在 Writing 态继续推入数据只触发一次 requeued=true 并入队一次
+        let guard = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
+        let idx = guard.index();
+        unsafe {
+            (&mut *writer.handles.get()).handlers[idx].state =
+                HandleState::Writing { requeued: false };
+        }
+        for _ in 0..2 {
+            let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+            b.extend_from_slice(&[0xABu8; 4096]);
             unsafe {
-                (&mut *writer.handles.get()).handlers[idx].state =
-                    HandleState::Writing { requeued: false };
-            }
-            for _ in 0..2 {
-                let mut b = unsafe { (&mut *pool.get()).new_buffer() };
-                b.extend_from_slice(&[0xABu8; 4096]);
-                unsafe {
-                    push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, idx, b)
-                        .unwrap()
-                };
-            }
+                push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, idx, b).unwrap()
+            };
+        }
+        unsafe {
+            let hc = &*writer.handles.get();
+            let ch = &*writer.channel.get();
+            assert!(matches!(
+                hc.handlers[idx].state,
+                HandleState::Writing { requeued: true }
+            ));
+            assert_eq!(ch.flush_quene.len(), 1, "Writing 期间重入队只能触发一次");
+        }
+
+        // 2. 验证在 flush_and_close 等待在途写入（Closing 态）期间被外部取消 Drop 时，
+        //    状态必须切为 Aborted 而不会因为提前 self.closed=true 导致槽位泄漏
+        {
+            let mut flush_fut = pin!(guard.flush_and_close());
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(flush_fut.as_mut().poll(&mut cx), Poll::Pending));
             unsafe {
                 let hc = &*writer.handles.get();
-                let ch = &*writer.channel.get();
                 assert!(matches!(
                     hc.handlers[idx].state,
-                    HandleState::Writing { requeued: true }
-                ));
-                assert_eq!(ch.flush_quene.len(), 1, "Writing 期间重入队只能触发一次");
-            }
-
-            // 2. 验证在 flush_and_close 等待在途写入（Closing 态）期间被外部取消 Drop 时，
-            //    状态必须切为 Aborted 而不会因为提前 self.closed=true 导致槽位泄漏
-            {
-                let mut flush_fut = Box::pin(guard.flush_and_close());
-                let waker = Waker::noop();
-                let mut cx = Context::from_waker(waker);
-                assert!(matches!(flush_fut.as_mut().poll(&mut cx), Poll::Pending));
-                unsafe {
-                    let hc = &*writer.handles.get();
-                    assert!(matches!(hc.handlers[idx].state, HandleState::Closing(Some(_))));
-                }
-                // 直接 Drop flush_fut 模拟外部取消
-            }
-            unsafe {
-                let hc = &mut *writer.handles.get();
-                assert!(
-                    matches!(hc.handlers[idx].state, HandleState::Aborted),
-                    "Closing 态被取消 Drop 后必须转为 Aborted 交由后台清理"
-                );
-                // 模拟后台写完后清理 Aborted 句柄并回收残留缓冲
-                let dead = hc.handlers.remove(idx);
-                hc.total_len = hc.total_len.saturating_sub(dead.total_len);
-                (&mut *pool.get()).extend(dead.vector_iobuf);
-            }
-
-            // 3. 验证 Failed 态推入新缓冲时返回错误、归还新缓冲并重置为 Idle
-            let guard2 = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
-            let idx2 = guard2.index();
-            unsafe {
-                (&mut *writer.handles.get()).handlers[idx2].state =
-                    HandleState::Failed(std::io::Error::other("mock disk error"));
-            }
-            let mut b = unsafe { (&mut *pool.get()).new_buffer() };
-            b.extend_from_slice(&[0xCDu8; 4096]);
-            let err = unsafe {
-                push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, idx2, b)
-            }
-            .unwrap_err();
-            assert_eq!(err.to_string(), "mock disk error");
-            unsafe {
-                assert!(matches!(
-                    (&*writer.handles.get()).handlers[idx2].state,
-                    HandleState::Idle
+                    HandleState::Closing(Some(_))
                 ));
             }
-            drop(guard2);
+            // 直接 Drop flush_fut 模拟外部取消
+        }
+        unsafe {
+            let hc = &mut *writer.handles.get();
+            assert!(
+                matches!(hc.handlers[idx].state, HandleState::Aborted),
+                "Closing 态被取消 Drop 后必须转为 Aborted 交由后台清理"
+            );
+            // 模拟后台写完后清理 Aborted 句柄并回收残留缓冲
+            let dead = hc.handlers.remove(idx);
+            hc.total_len = hc.total_len.saturating_sub(dead.total_len);
+            (&mut *pool.get()).extend(dead.vector_iobuf);
+        }
 
-            let idle = unsafe { (&*pool.get()).idle_count() };
-            assert!(idle >= 8, "期望所有池化缓冲均已归还，当前空闲数: {idle}");
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-        });
+        // 3. 验证 Failed 态推入新缓冲时返回错误、归还新缓冲并重置为 Idle
+        let guard2 = WriteHandleGuard::new(&writer, &pool, file.clone(), 0);
+        let idx2 = guard2.index();
+        unsafe {
+            (&mut *writer.handles.get()).handlers[idx2].state =
+                HandleState::Failed(std::io::Error::other("mock disk error"));
+        }
+        let mut b = unsafe { (&mut *pool.get()).new_buffer() };
+        b.extend_from_slice(&[0xCDu8; 4096]);
+        let err = unsafe {
+            push_buffer_and_maybe_wake(&writer.handles, &writer.channel, &pool, idx2, b)
+        }
+        .unwrap_err();
+        assert_eq!(err.to_string(), "mock disk error");
+        unsafe {
+            assert!(matches!(
+                (&*writer.handles.get()).handlers[idx2].state,
+                HandleState::Idle
+            ));
+        }
+        drop(guard2);
+
+        let idle = unsafe { (&*pool.get()).idle_count() };
+        assert!(idle >= 8, "期望所有池化缓冲均已归还，当前空闲数: {idle}");
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

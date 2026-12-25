@@ -18,7 +18,7 @@
 
 - **语言与工具链**：Stable Rust `edition = "2024"`（当前环境 `rustc 1.100.0`），全库完全基于稳定版标准库实现，不依赖任何 `#![feature(...)]`。
 - **核心依赖（`Cargo.toml`）**：
-  - `compio` (`0.19`, features: `macros`, `fs`, `bytes`, `net`, `time`)：完成式异步 I/O 运行时（含定时器超时与退避支持）。
+  - `compio` (`0.19`, features: `fs`, `bytes`, `net`, `time`；`macros` 仅在 `cli` feature 与 `dev-dependencies` 中启用)：完成式异步 I/O 与定时器原语（库本身不持有 `compio::runtime::Runtime`，也不调用 `spawn`）。
   - `httparse` (`1.10`) + `http` (`1.5`)：零拷贝 HTTP/1.1 响应头解析与 `Uri`/`HeaderName`/`HeaderValue` 类型。
   - `slab` (`0.4`)：固定索引对象池（替代引用计数指针，在单线程协程间用 `usize` 索引共享状态）。
   - `cookie` (`0.18`)、`smallvec` (`1.16`)、`futures` (`0.3`)、`thiserror` (`2.0`)，以及置于默认开启 `cli` feature 下的可选 `clap` (`4.6`, `derive`)——纯库调用方可使用 `default-features = false` 零 `clap` 依赖引入。
@@ -26,8 +26,8 @@
 
 ### 当前工程状态
 项目已完成核心库与 CLI 二进制端到端打通，所有子系统均可正常编译并通过单元与本地 HTTP/1.1 集成测试：
-- **库入口**：`Client::with_defaults()` / `Client::with_config(...)` / `Client::new(dns, connector, cookie_jar)` 支持直接下载到路径或目录（自动安全文件名推导）、自定义请求头、多段断点续传（`PackedTaskMeta` 含 `unfinished_ranges` 与文本序列化）、`.dtool.part` 原子重命名、超时/指数退避、跨 Runtime 异步安全调用以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
-- **CLI 入口**：`src/main.rs` + `src/cil.rs`（受 `cli` feature 门控）提供 `dtool <URL> [-o PATH] [-n CONNS] [-H "K: V"] [--buffer-kb] [--flush-kb] [--min-segment-kb] [--max-redirects] [--retries] [-A UA] [-c/--continue] [--connect-timeout] [--read-timeout] [-q]`。
+- **库入口**：`Client::with_defaults()` / `Client::with_config(...)` / `Client::new(dns, connector, cookie_jar)` 直接返回 `(Client, impl Future<Output = ()> + 'static)`（零内置 `Runtime`、零 `spawn`），由调用方通过 `Client::run_with_writer`、`Client::download_futures_with_writer` / `merge_writer_and_futures`（返回元素为 `EitherFuture<F1, F2>` 静态分发枚举的 `Future` 迭代器，替代 `dyn Future`）或自定义执行器驱动；支持直接下载到路径或目录（自动安全文件名推导）、自定义请求头、多段断点续传（`PackedTaskMeta` 含 `unfinished_ranges` 与文本序列化）、`.dtool.part` 原子重命名、超时/指数退避以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
+- **CLI 入口**：`src/main.rs`（`#[compio::main]`）+ `src/cil.rs`（异步 `run_cli`，受 `cli` feature 门控）提供 `dtool <URL> [-o PATH] [-n CONNS] [-H "K: V"] [--buffer-kb] [--flush-kb] [--min-segment-kb] [--max-redirects] [--retries] [-A UA] [-c/--continue] [--connect-timeout] [--read-timeout] [-q]`。
 - **TLS/代理扩展**：内置 `TcpConnector` 支持明文 `http://`；`https://` 或代理可通过实现 `transport::HttpStream` trait 注入外部 TLS/代理连接器。
 
 ### 常用命令
@@ -49,9 +49,12 @@ src/
 ├── main.rs                     # dtool 命令行可执行入口
 ├── cil.rs                      # 基于 clap 的命令行参数解析与 run_cli 执行逻辑（保留文件名 cil.rs）
 ├── error.rs                    # 顶层错误重导出
-├── type_alias.rs               # Slab 索引别名：TaskIndex, HandleIndex, ConnectIndex
+├── utils.rs                    # 通用基础工具模块入口（导出 future 与 type_alias 工具）
+├── utils/                      # [基础工具层] 与业务解耦的 Future 组合器与类型别名
+│   ├── future.rs               # EitherFuture/EitherOutput、JoinWithCleanup、merge_either_futures/merge_writer_and_futures
+│   └── type_alias.rs           # Slab 索引别名：TaskIndex, HandleIndex, ConnectIndex
 ├── download/                   # [顶层下载层] 任务生命周期、状态机与区间调度
-│   ├── client.rs               # Client<C, D, H> 单例、DownloadConfig、DownloadRequest，管理后台写入协程生命周期
+│   ├── client.rs               # Client<C, D, H>（无内置 Runtime、无 spawn，返回写入 Future）、DownloadConfig、DownloadRequest
 │   ├── task.rs                 # Task 元数据与连接状态机（Sniffing -> MutiConnect / SingleConnect）
 │   ├── schedule.rs             # SegmentEnds 与 plan_aligned_segments：按 4KB (4096B) 向下对齐切分分段边界
 │   ├── manager.rs              # DownloadTasks & SliceRange：区间剩余量推进与 4KB 对齐动态二分窃取
@@ -95,7 +98,7 @@ tests/
    - 调用读取前必须保证剩余容量大于 `0`（例如 `buf.capacity() > buf.len()`），否则将读入 `0` 字节。
 
 ### 4.2 单线程并发模型：`Slab` + `UnsafeCell`（无锁设计）
-1. **不使用 `Arc<Mutex<T>>`，并最小化 `Rc`**：`compio` 采用单线程局部协程模型（`!Send`），仅跨越 `'static` 常驻/局部后台写入协程（`execute_forever`）生命周期及承担取消安全延迟回收（`HandleState::Aborted`）的 `MemPool` 与 `WriterCore`（聚合 `HandleClient` 与 `WriteChannel`）使用 `Rc` 共享；其余客户端组件（`CookieJar`、`DNS`、`HttpStream`、`Slab<Task>`）、外部钩子（`ErrorHook`、`ProgressHook`）以及单任务多流分段协程均通过结构化并发（`FuturesUnordered`）与栈生命周期借用 `&UnsafeCell<T>` / `&T` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）零 `Rc` 共享。
+1. **不使用 `Arc<Mutex<T>>`，并最小化 `Rc`，严禁库内持有 `Runtime` 或调用 `spawn`**：`compio` 采用单线程局部协程模型（`!Send`），库层完全不持有 `compio::runtime::Runtime`，也不调用 `spawn`；构造 `Client` 时直接返回 `(Client, impl Future<Output = ()> + 'static)` 供调用方驱动，需在同构迭代器或 `FuturesUnordered` 中组合异构 `Future` 时使用 [`EitherFuture`] 静态分发枚举替代 `dyn Future`。仅跨越 `'static` 集中写入协程（`execute_forever`）生命周期及承担取消安全延迟回收（`HandleState::Aborted`）的 `MemPool` 与 `WriterCore`（聚合 `HandleClient` 与 `WriteChannel`）使用 `Rc` 共享；其余客户端组件（`CookieJar`、`DNS`、`HttpStream`、`Slab<Task>`）、外部钩子（`ErrorHook`、`ProgressHook`）以及单任务多流分段协程均通过结构化并发（`FuturesUnordered`）与栈生命周期借用 `&UnsafeCell<T>` / `&T` + `Slab` 整数索引（`TaskIndex`、`HandleIndex`）零 `Rc` 共享。
 2. **借用生命周期红线（Safety Invariant）**：
    - **绝对禁止跨越 `.await` 挂起点持有从 `UnsafeCell` 取出的 `&mut T` 或 `&T` 引用！**
    - 必须在同步代码块内完成缓冲区弹出、压入、`std::mem::take` 或状态更新，立即释放借用，随后再执行 `.await` I/O。

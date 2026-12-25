@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **完成式异步 I/O（`compio`）**：全栈基于 `compio`（`AsyncRead` / `AsyncWrite` / `AsyncWriteAt`），不混入 `tokio` 运行时开销。
+- **完成式异步 I/O（`compio`），零内置 Runtime / 零 `spawn`**：全栈基于 `compio` I/O 原语（`AsyncRead` / `AsyncWrite` / `AsyncWriteAt`），库本身不持有 `compio::runtime::Runtime`，也不在内部调用 `spawn`；构造 `Client` 直接返回 `(Client, impl Future<Output = ()> + 'static)`，组合异构 `Future` 时采用 `EitherFuture` 静态分发枚举替代 `dyn Future`。
 - **单线程无锁模型**：基于 `Slab` 固定索引与 `Rc<UnsafeCell<T>>` 在局部协程间共享缓冲池、写入队列与任务状态，零 `Arc<Mutex<T>>` 锁竞争。
 - **两阶段连接嗅探（`Sniffing` → `MutiConnect` / `SingleConnect`）**：
   - 第一个连接握手完成后立即开始流式下载，不阻塞等待探测结果；
@@ -102,9 +102,15 @@ dtool http://example.com/large.iso \
 ```rust
 use dtool::Client;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::with_defaults()?;
-    let report = client.download_to_path("http://example.com/file.bin", "./file.bin")?;
+#[compio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (client, writer_fut) = Client::with_defaults();
+    let report = client
+        .run_with_writer(
+            writer_fut,
+            client.download_to_path("http://example.com/file.bin", "./file.bin"),
+        )
+        .await?;
 
     println!(
         "下载完成: {} ({} 字节, 模式: {:?})",
@@ -116,13 +122,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 2. 自定义配置、自动文件名推导与内部错误观测
+### 2. 自定义配置、多任务 `EitherFuture` 迭代器与内部错误观测
 
 ```rust
-use dtool::{Client, DownloadConfig, DownloadError, DownloadRequest, ErrorLog};
+use dtool::{
+    Client, DownloadConfig, DownloadError, DownloadRequest, EitherOutput, ErrorLog,
+};
+use futures::stream::{FuturesUnordered, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[compio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = DownloadConfig {
         max_connections: 8,
         buffer_size: 64 * 1024,
@@ -133,17 +143,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let client = Client::with_config(config)?;
+    let (client, writer_fut) = Client::with_config(config);
     let req = DownloadRequest::to_dir("http://example.com/download", "./downloads")?
         .with_header(AUTHORIZATION, HeaderValue::from_static("Bearer token"));
 
     let mut err_log = ErrorLog::<DownloadError>::new();
     let report = client
-        .download_request_with_hook(req, &mut err_log)
+        .run_with_writer(writer_fut, client.download_request_with_hook(req, &mut err_log))
+        .await
         .map_err(|e| e.into_download_error())?;
 
     println!("保存至: {}", report.output_path.display());
     println!("内部非致命事件数（如嗅探回退或单段重试）: {}", err_log.len());
+
+    // 批量并发下载：返回元素为 EitherFuture 枚举的 Future 迭代器（零 dyn Future、零 spawn）
+    let (batch_client, batch_writer) = Client::with_defaults();
+    let reqs = [
+        DownloadRequest::to_file("http://example.com/a.bin", "./a.bin")?,
+        DownloadRequest::to_file("http://example.com/b.bin", "./b.bin")?,
+    ];
+    let mut remaining = reqs.len();
+    let mut tasks: FuturesUnordered<_> = batch_client
+        .download_futures_with_writer(batch_writer, reqs)
+        .collect();
+    while let Some(out) = tasks.next().await {
+        if let EitherOutput::Second(res) = out {
+            let _rep = res.map_err(|e| e.into_download_error())?;
+            remaining -= 1;
+            if remaining == 0 {
+                batch_client.shutdown();
+            }
+        }
+    }
     Ok(())
 }
 ```
@@ -153,8 +184,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 use dtool::{Client, DownloadRequest, PackedTaskMeta};
 
-fn resume_example() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::with_defaults()?;
+async fn resume_example() -> Result<(), Box<dyn std::error::Error>> {
+    let (client, writer_fut) = Client::with_defaults();
 
     // 从上次保存的元数据（或 TaskFailure::checkpoint()）恢复
     let checkpoint = PackedTaskMeta::new("http://example.com/large.bin".parse()?).with_resume(
@@ -166,7 +197,8 @@ fn resume_example() -> Result<(), Box<dyn std::error::Error>> {
 
     let req = DownloadRequest::from_checkpoint(checkpoint, "./large.bin");
     let report = client
-        .download_request(req)
+        .run_with_writer(writer_fut, client.download_request(req))
+        .await
         .map_err(|e| e.into_download_error())?;
 
     if report.restarted_from_zero {
@@ -198,8 +230,8 @@ impl HttpStream for MyTlsConnector {
     }
 }
 
-// 组合外部注入组件创建客户端
-// let client = Client::new(SystemDns, MyTlsConnector, NoopCookie)?;
+// 组合外部注入组件创建客户端与集中写入协程 Future
+// let (client, writer_fut) = Client::new(SystemDns, MyTlsConnector, NoopCookie);
 ```
 
 ---
@@ -243,6 +275,7 @@ impl HttpStream for MyTlsConnector {
 | 传输层 | `src/transport/` | `DNS`/`HttpStream`/`CookieJar` 抽象及默认实现、HTTP/1.1 报文收发与重定向、安全文件名解析、`HeaderStrategy` 与原地 `ChunkedDecoder` |
 | 页分配层 | `src/page_alloc/` | `MemPool` 零重分配缓冲复用池、`PagedBuffer`、`IoVector` 及 4096 字节地址对齐 `PinMem`/`PinData` |
 | 集中写入层 | `src/write_client/` | `WriteHandle`、`HandleClient`、`WriteChannel` 与后台异步定位向量化落盘协程 `execute_forever` |
+| 基础工具层 | `src/utils/` | `EitherFuture`/`EitherOutput`、`JoinWithCleanup`、`merge_either_futures` 等静态分发 `Future` 工具与 `Slab` 索引类型别名 |
 | 命令行层 | `src/cil.rs`, `src/main.rs` | 基于 `clap` 的参数解析与 `dtool` 可执行程序入口 |
 | 集成测试 | `tests/integration_test.rs` | 本地可控 HTTP/1.1 服务端端到端测试（多流 4KB 对齐、嗅探回退、Chunked、301/302 + Cookie、断流重试与动态窃取、断点续传、CLI 二进制） |
 

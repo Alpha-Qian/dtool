@@ -278,8 +278,7 @@ mod tests {
 
     #[test]
     fn chunked_decoder_handles_one_byte_trickle_ext_trailer_and_leftover() {
-        let rt = compio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
+        futures::executor::block_on(async {
             let wire = b"5;ext=1\r\nHello\r\n7\r\n, World\r\n0\r\nX-Checksum: ok\r\n\r\nNEXT";
             let reader = OneByteReader {
                 data: wire.to_vec(),

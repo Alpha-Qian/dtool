@@ -22,9 +22,10 @@ use std::time::Duration;
 
 use dtool::cil::{CliArgs, run_cli};
 use dtool::{
-    ALIGN, Client, ConnectionMode, DownloadConfig, DownloadError, DownloadRequest, ErrorLog,
-    PackedTaskMeta,
+    ALIGN, Client, ConnectionMode, DownloadConfig, DownloadError, DownloadRequest, EitherOutput,
+    ErrorLog, PackedTaskMeta, merge_writer_and_futures,
 };
+use futures::stream::{FuturesUnordered, StreamExt};
 
 /// 生成确定性伪随机测试载荷（每字节均不重复平庸模式，便于发现任何偏移错位或丢字节）。
 fn make_payload(len: usize, seed: u64) -> Vec<u8> {
@@ -209,8 +210,8 @@ impl Drop for TestServer {
     }
 }
 
-#[test]
-fn test_multi_connection_4k_aligned_range_download() {
+#[compio::test]
+async fn test_multi_connection_4k_aligned_range_download() {
     // 非 4KB 整数倍总大小：512KB + 1337B
     let payload = Arc::new(make_payload(512 * 1024 + 1337, 101));
     let seen_ranges = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
@@ -264,9 +265,13 @@ fn test_multi_connection_4k_aligned_range_download() {
         min_segment_size: 16 * 1024,
         ..Default::default()
     };
-    let client = Client::with_config(config).unwrap();
+    let (client, writer_fut) = Client::with_config(config);
     let report = client
-        .download_to_path(&srv.url("/big.bin"), out.path())
+        .run_with_writer(
+            writer_fut,
+            client.download_to_path(&srv.url("/big.bin"), out.path()),
+        )
+        .await
         .unwrap();
 
     assert_eq!(report.total_bytes, payload.len() as u64);
@@ -298,8 +303,8 @@ fn test_multi_connection_4k_aligned_range_download() {
     assert!(client.pool_idle_buffers() >= 8, "内存池缓冲区应全部归还");
 }
 
-#[test]
-fn test_sniffing_fallback_to_single_connect_on_range_rejection() {
+#[compio::test]
+async fn test_sniffing_fallback_to_single_connect_on_range_rejection() {
     let payload = Arc::new(make_payload(192 * 1024 + 511, 202));
     let p_srv = Arc::clone(&payload);
 
@@ -332,11 +337,14 @@ fn test_sniffing_fallback_to_single_connect_on_range_rejection() {
         min_segment_size: 16 * 1024,
         ..Default::default()
     };
-    let client = Client::with_config(config).unwrap();
+    let (client, writer_fut) = Client::with_config(config);
     let req = DownloadRequest::to_file(&srv.url("/no_range.bin"), out.path()).unwrap();
     let mut err_log = ErrorLog::<DownloadError>::new();
 
-    let report = client.download_request_with_hook(req, &mut err_log).unwrap();
+    let report = client
+        .run_with_writer(writer_fut, client.download_request_with_hook(req, &mut err_log))
+        .await
+        .unwrap();
     assert_eq!(report.mode, ConnectionMode::SingleConnect);
     assert_eq!(report.total_bytes, payload.len() as u64);
     assert!(
@@ -348,8 +356,8 @@ fn test_sniffing_fallback_to_single_connect_on_range_rejection() {
     assert_eq!(on_disk, *payload);
 }
 
-#[test]
-fn test_chunked_transfer_encoding_download() {
+#[compio::test]
+async fn test_chunked_transfer_encoding_download() {
     let payload = Arc::new(make_payload(140 * 1024 + 321, 303));
     let p_srv = Arc::clone(&payload);
 
@@ -382,15 +390,18 @@ fn test_chunked_transfer_encoding_download() {
     });
 
     let out = TempFileGuard::new("chunked.bin");
-    let client = Client::with_config(DownloadConfig {
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         buffer_size: 8 * 1024,
         suggest_flush_size: 16 * 1024,
         ..Default::default()
-    })
-    .unwrap();
+    });
 
     let report = client
-        .download_to_path(&srv.url("/stream"), out.path())
+        .run_with_writer(
+            writer_fut,
+            client.download_to_path(&srv.url("/stream"), out.path()),
+        )
+        .await
         .unwrap();
     assert_eq!(report.mode, ConnectionMode::SingleConnect);
     assert_eq!(report.total_bytes, payload.len() as u64);
@@ -399,8 +410,8 @@ fn test_chunked_transfer_encoding_download() {
     assert_eq!(on_disk, *payload);
 }
 
-#[test]
-fn test_redirects_301_302_and_cookie_auth_across_range_streams() {
+#[compio::test]
+async fn test_redirects_301_302_and_cookie_auth_across_range_streams() {
     let payload = Arc::new(make_payload(256 * 1024 + 999, 404));
     let p_srv = Arc::clone(&payload);
     let authed_range_count = Arc::new(AtomicUsize::new(0));
@@ -470,16 +481,19 @@ fn test_redirects_301_302_and_cookie_auth_across_range_streams() {
     });
 
     let out = TempFileGuard::new("redirect_cookie.bin");
-    let client = Client::with_config(DownloadConfig {
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         max_connections: 4,
         buffer_size: 16 * 1024,
         min_segment_size: 16 * 1024,
         ..Default::default()
-    })
-    .unwrap();
+    });
 
     let report = client
-        .download_to_path(&srv.url("/start"), out.path())
+        .run_with_writer(
+            writer_fut,
+            client.download_to_path(&srv.url("/start"), out.path()),
+        )
+        .await
         .unwrap();
     assert_eq!(
         report.persistent_url.path(),
@@ -494,8 +508,8 @@ fn test_redirects_301_302_and_cookie_auth_across_range_streams() {
     assert_eq!(on_disk, *payload);
 }
 
-#[test]
-fn test_segment_midstream_disconnect_retry_and_work_stealing() {
+#[compio::test]
+async fn test_segment_midstream_disconnect_retry_and_work_stealing() {
     let payload = Arc::new(make_payload(384 * 1024 + 777, 505));
     let p_srv = Arc::clone(&payload);
     let dropped_once = Arc::new(AtomicBool::new(false));
@@ -544,18 +558,20 @@ fn test_segment_midstream_disconnect_retry_and_work_stealing() {
     });
 
     let out = TempFileGuard::new("retry_steal.bin");
-    let client = Client::with_config(DownloadConfig {
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         max_connections: 4,
         buffer_size: 16 * 1024,
         min_segment_size: 16 * 1024,
         max_retries: 3,
         ..Default::default()
-    })
-    .unwrap();
+    });
     let req = DownloadRequest::to_file(&srv.url("/flaky.bin"), out.path()).unwrap();
     let mut err_log = ErrorLog::<DownloadError>::new();
 
-    let report = client.download_request_with_hook(req, &mut err_log).unwrap();
+    let report = client
+        .run_with_writer(writer_fut, client.download_request_with_hook(req, &mut err_log))
+        .await
+        .unwrap();
     assert!(matches!(report.mode, ConnectionMode::MutiConnect(_)));
     assert!(
         !err_log.is_empty(),
@@ -570,8 +586,8 @@ fn test_segment_midstream_disconnect_retry_and_work_stealing() {
     assert_eq!(on_disk, *payload);
 }
 
-#[test]
-fn test_resume_from_checkpoint_matching_and_changed_etag() {
+#[compio::test]
+async fn test_resume_from_checkpoint_matching_and_changed_etag() {
     let payload_v1 = Arc::new(make_payload(192 * 1024 + 42, 606));
     let payload_v2 = Arc::new(make_payload(192 * 1024 + 42, 707));
 
@@ -608,13 +624,12 @@ fn test_resume_from_checkpoint_matching_and_changed_etag() {
     let out_a = TempFileGuard::new("resume_ok.bin");
     std::fs::write(out_a.path(), &payload_v1[..65536]).unwrap();
 
-    let client = Client::with_config(DownloadConfig {
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         max_connections: 4,
         buffer_size: 16 * 1024,
         min_segment_size: 16 * 1024,
         ..Default::default()
-    })
-    .unwrap();
+    });
 
     let cp_ok = PackedTaskMeta::new(srv_v1.url("/file.bin").parse().unwrap()).with_resume(
         65536,
@@ -622,12 +637,7 @@ fn test_resume_from_checkpoint_matching_and_changed_etag() {
         None,
         Some(payload_v1.len() as u64),
     );
-    let rep_a = client
-        .download_request(DownloadRequest::from_checkpoint(cp_ok, out_a.path()))
-        .unwrap();
-    assert!(!rep_a.restarted_from_zero);
-    assert!(saw_if_range.load(Ordering::SeqCst));
-    assert_eq!(std::fs::read(out_a.path()).unwrap(), *payload_v1);
+    let mut err_log = ErrorLog::<DownloadError>::new();
 
     // ---------- 场景 6b：远端 ETag 变更（即使服务器忽略 If-Range 仍返回 206），客户端识别并重置全量重下 ----------
     let p2 = Arc::clone(&payload_v2);
@@ -664,13 +674,27 @@ fn test_resume_from_checkpoint_matching_and_changed_etag() {
         None,
         Some(payload_v2.len() as u64),
     );
-    let mut err_log = ErrorLog::<DownloadError>::new();
-    let rep_b = client
-        .download_request_with_hook(
-            DownloadRequest::from_checkpoint(cp_stale, out_b.path()),
-            &mut err_log,
-        )
-        .unwrap();
+
+    let (rep_a, rep_b) = client
+        .run_with_writer(writer_fut, async {
+            let a = client
+                .download_request(DownloadRequest::from_checkpoint(cp_ok, out_a.path()))
+                .await
+                .unwrap();
+            let b = client
+                .download_request_with_hook(
+                    DownloadRequest::from_checkpoint(cp_stale, out_b.path()),
+                    &mut err_log,
+                )
+                .await
+                .unwrap();
+            (a, b)
+        })
+        .await;
+
+    assert!(!rep_a.restarted_from_zero);
+    assert!(saw_if_range.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(out_a.path()).unwrap(), *payload_v1);
     assert!(rep_b.restarted_from_zero, "ETag 变更后应重置从 0 重下");
     assert!(!err_log.is_empty(), "应记录 ETag 不匹配事件");
     assert_eq!(
@@ -680,8 +704,8 @@ fn test_resume_from_checkpoint_matching_and_changed_etag() {
     );
 }
 
-#[test]
-fn test_cli_end_to_end_auto_filename_and_binary_execution() {
+#[compio::test]
+async fn test_cli_end_to_end_auto_filename_and_binary_execution() {
     let payload = Arc::new(make_payload(128 * 1024 + 123, 808));
     let p_srv = Arc::clone(&payload);
 
@@ -714,14 +738,17 @@ fn test_cli_end_to_end_auto_filename_and_binary_execution() {
 
     // 1. 测试库侧目录自动推导安全文件名（过滤 ../../ 路径穿越）
     let tmp_dir = TempDirGuard::new("cli_dir");
-    let client = Client::with_defaults().unwrap();
+    let (client, writer_fut) = Client::with_defaults();
     let req = DownloadRequest::to_dir(&srv.url("/download/item"), tmp_dir.path())
         .unwrap()
         .with_header(
             http::header::HeaderName::from_static("x-api-key"),
             http::header::HeaderValue::from_static("secret-42"),
         );
-    let rep_dir = client.download_request(req).unwrap();
+    let rep_dir = client
+        .run_with_writer(writer_fut, client.download_request(req))
+        .await
+        .unwrap();
     assert_eq!(rep_dir.output_path, tmp_dir.path().join("safe_cli.bin"));
     assert_eq!(std::fs::read(&rep_dir.output_path).unwrap(), *payload);
 
@@ -743,7 +770,7 @@ fn test_cli_end_to_end_auto_filename_and_binary_execution() {
         read_timeout_secs: 30,
         quiet: true,
     };
-    let rep_cli = run_cli(args).unwrap();
+    let rep_cli = run_cli(args).await.unwrap();
     assert_eq!(rep_cli.total_bytes, payload.len() as u64);
     assert_eq!(std::fs::read(out_fn.path()).unwrap(), *payload);
 
@@ -772,8 +799,8 @@ fn test_cli_end_to_end_auto_filename_and_binary_execution() {
     assert_eq!(std::fs::read(out_bin.path()).unwrap(), *payload);
 }
 
-#[test]
-fn test_edge_cases_empty_file_eof_stream_and_https_scheme_error() {
+#[compio::test]
+async fn test_edge_cases_empty_file_eof_stream_and_https_scheme_error() {
     let eof_payload = Arc::new(make_payload(70_000 + 333, 909));
     let p_srv = Arc::clone(&eof_payload);
 
@@ -797,29 +824,39 @@ fn test_edge_cases_empty_file_eof_stream_and_https_scheme_error() {
         }
     });
 
-    let client = Client::with_defaults().unwrap();
+    let (client, writer_fut) = Client::with_defaults();
 
-    // 1. 0 字节文件下载
     let out_empty = TempFileGuard::new("empty.bin");
-    let rep_empty = client
-        .download_to_path(&srv.url("/empty"), out_empty.path())
-        .unwrap();
+    let out_eof = TempFileGuard::new("eof.bin");
+    let out_https = TempFileGuard::new("https_err.bin");
+
+    let (rep_empty, rep_eof, err) = client
+        .run_with_writer(writer_fut, async {
+            // 1. 0 字节文件下载
+            let rep_empty = client
+                .download_to_path(&srv.url("/empty"), out_empty.path())
+                .await
+                .unwrap();
+
+            // 2. 未知长度（EOF 界定）流下载
+            let rep_eof = client
+                .download_to_path(&srv.url("/eof"), out_eof.path())
+                .await
+                .unwrap();
+
+            // 3. 默认明文 TcpConnector 访问 https 应返回清晰错误提示
+            let err = client
+                .download_to_path(&format!("https://{}/empty", srv.addr), out_https.path())
+                .await
+                .unwrap_err();
+            (rep_empty, rep_eof, err)
+        })
+        .await;
+
     assert_eq!(rep_empty.total_bytes, 0);
     assert_eq!(std::fs::read(out_empty.path()).unwrap().len(), 0);
-
-    // 2. 未知长度（EOF 界定）流下载
-    let out_eof = TempFileGuard::new("eof.bin");
-    let rep_eof = client
-        .download_to_path(&srv.url("/eof"), out_eof.path())
-        .unwrap();
     assert_eq!(rep_eof.total_bytes, eof_payload.len() as u64);
     assert_eq!(std::fs::read(out_eof.path()).unwrap(), *eof_payload);
-
-    // 3. 默认明文 TcpConnector 访问 https 应返回清晰错误提示
-    let out_https = TempFileGuard::new("https_err.bin");
-    let err = client
-        .download_to_path(&format!("https://{}/empty", srv.addr), out_https.path())
-        .unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("https") || msg.contains("TLS"),
@@ -827,8 +864,8 @@ fn test_edge_cases_empty_file_eof_stream_and_https_scheme_error() {
     );
 }
 
-#[test]
-fn test_read_timeout_triggers_cleanly_without_task_or_handle_leak() {
+#[compio::test]
+async fn test_read_timeout_triggers_cleanly_without_task_or_handle_leak() {
     let srv = TestServer::start(|mut stream, _req| {
         let _ = stream.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\nhello",
@@ -838,17 +875,20 @@ fn test_read_timeout_triggers_cleanly_without_task_or_handle_leak() {
     });
 
     let out = TempFileGuard::new("timeout.bin");
-    let client = Client::with_config(DownloadConfig {
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         max_connections: 1,
         connect_timeout: Some(Duration::from_secs(2)),
         read_timeout: Some(Duration::from_millis(150)),
         max_retries: 0,
         ..Default::default()
-    })
-    .unwrap();
+    });
 
     let err = client
-        .download_to_path(&srv.url("/stall"), out.path())
+        .run_with_writer(
+            writer_fut,
+            client.download_to_path(&srv.url("/stall"), out.path()),
+        )
+        .await
         .unwrap_err();
     assert!(
         matches!(err, DownloadError::Timeout { .. }),
@@ -857,8 +897,8 @@ fn test_read_timeout_triggers_cleanly_without_task_or_handle_leak() {
     assert_eq!(client.active_task_count(), 0, "超时后活跃任务槽位必须完全归零");
 }
 
-#[test]
-fn test_multi_connection_hole_checkpoint_resume_and_416_completed() {
+#[compio::test]
+async fn test_multi_connection_hole_checkpoint_resume_and_416_completed() {
     let payload = Arc::new(make_payload(256 * 1024, 1201));
     let fail_middle = Arc::new(AtomicBool::new(true));
     let seen_ranges = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
@@ -915,7 +955,7 @@ fn test_multi_connection_hole_checkpoint_resume_and_416_completed() {
     });
 
     let out = TempFileGuard::new("hole_resume.bin");
-    let client = Client::with_config(DownloadConfig {
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         max_connections: 4,
         buffer_size: 16 * 1024,
         suggest_flush_size: 16 * 1024,
@@ -923,50 +963,58 @@ fn test_multi_connection_hole_checkpoint_resume_and_416_completed() {
         max_retries: 1,
         retry_initial_backoff: Duration::from_millis(10),
         ..Default::default()
-    })
-    .unwrap();
+    });
 
-    // 1. 首次多流下载在第 3 段重试耗尽失败，返回含精确空洞的断点元数据
-    let first_err = client
-        .download_request(DownloadRequest::to_file(&srv.url("/part.bin"), out.path()).unwrap())
-        .unwrap_err();
-    let cp = first_err
-        .checkpoint()
-        .expect("已初始化失败应携带可恢复断点")
-        .clone();
-    assert!(
-        cp.downloaded_offset > 0 || !cp.unfinished_ranges.is_empty(),
-        "多连接失败应保住已完成的连续前缀或离散空洞，实际: {cp:?}"
-    );
+    client
+        .run_with_writer(writer_fut, async {
+            // 1. 首次多流下载在第 3 段重试耗尽失败，返回含精确空洞的断点元数据
+            let first_err = client
+                .download_request(
+                    DownloadRequest::to_file(&srv.url("/part.bin"), out.path()).unwrap(),
+                )
+                .await
+                .unwrap_err();
+            let cp = first_err
+                .checkpoint()
+                .expect("已初始化失败应携带可恢复断点")
+                .clone();
+            assert!(
+                cp.downloaded_offset > 0 || !cp.unfinished_ranges.is_empty(),
+                "多连接失败应保住已完成的连续前缀或离散空洞，实际: {cp:?}"
+            );
 
-    // 验证断点文本序列化往返无损
-    let cp_roundtrip = PackedTaskMeta::from_text(&cp.to_text()).unwrap();
-    assert_eq!(cp_roundtrip, cp);
+            // 验证断点文本序列化往返无损
+            let cp_roundtrip = PackedTaskMeta::from_text(&cp.to_text()).unwrap();
+            assert_eq!(cp_roundtrip, cp);
 
-    // 2. 修复服务端并用断点恢复，仅补齐缺失空洞
-    fail_middle.store(false, Ordering::SeqCst);
-    seen_ranges.lock().unwrap().clear();
+            // 2. 修复服务端并用断点恢复，仅补齐缺失空洞
+            fail_middle.store(false, Ordering::SeqCst);
+            seen_ranges.lock().unwrap().clear();
 
-    let rep = client
-        .download_request(DownloadRequest::from_checkpoint(cp_roundtrip, out.path()))
-        .unwrap();
-    assert!(!rep.restarted_from_zero);
-    assert_eq!(rep.total_bytes, payload.len() as u64);
-    assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+            let rep = client
+                .download_request(DownloadRequest::from_checkpoint(cp_roundtrip, out.path()))
+                .await
+                .unwrap();
+            assert!(!rep.restarted_from_zero);
+            assert_eq!(rep.total_bytes, payload.len() as u64);
+            assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
 
-    // 3. 对已经 100% 完成的断点发起续传（服务端返回 416 bytes */total），应直接优雅完成
-    let done_cp = rep.checkpoint;
-    assert_eq!(done_cp.downloaded_offset, payload.len() as u64);
-    let rep_416 = client
-        .download_request(DownloadRequest::from_checkpoint(done_cp, out.path()))
-        .unwrap();
-    assert!(!rep_416.restarted_from_zero);
-    assert_eq!(rep_416.total_bytes, payload.len() as u64);
-    assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+            // 3. 对已经 100% 完成的断点发起续传（服务端返回 416 bytes */total），应直接优雅完成
+            let done_cp = rep.checkpoint;
+            assert_eq!(done_cp.downloaded_offset, payload.len() as u64);
+            let rep_416 = client
+                .download_request(DownloadRequest::from_checkpoint(done_cp, out.path()))
+                .await
+                .unwrap();
+            assert!(!rep_416.restarted_from_zero);
+            assert_eq!(rep_416.total_bytes, payload.len() as u64);
+            assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+        })
+        .await;
 }
 
-#[test]
-fn test_cross_origin_redirect_strips_auth_skips_1xx_and_blocks_cookie_tossing() {
+#[compio::test]
+async fn test_cross_origin_redirect_strips_auth_skips_1xx_and_blocks_cookie_tossing() {
     let payload = Arc::new(make_payload(64 * 1024 + 77, 1301));
     let p_cdn = Arc::clone(&payload);
     let cdn_saw_auth = Arc::new(AtomicBool::new(false));
@@ -1003,7 +1051,7 @@ fn test_cross_origin_redirect_strips_auth_skips_1xx_and_blocks_cookie_tossing() 
     });
 
     let out = TempFileGuard::new("cross_origin.bin");
-    let client = Client::with_defaults().unwrap();
+    let (client, writer_fut) = Client::with_defaults();
     let req = DownloadRequest::to_file(&srv_origin.url("/api/download"), out.path())
         .unwrap()
         .with_header(
@@ -1011,7 +1059,10 @@ fn test_cross_origin_redirect_strips_auth_skips_1xx_and_blocks_cookie_tossing() 
             http::header::HeaderValue::from_static("Bearer top-secret"),
         );
 
-    let rep = client.download_request(req).unwrap();
+    let rep = client
+        .run_with_writer(writer_fut, client.download_request(req))
+        .await
+        .unwrap();
     assert!(origin_saw_auth.load(Ordering::SeqCst), "源站应收到原始 Authorization 头");
     assert!(
         !cdn_saw_auth.load(Ordering::SeqCst),
@@ -1021,9 +1072,128 @@ fn test_cross_origin_redirect_strips_auth_skips_1xx_and_blocks_cookie_tossing() 
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
 }
 
-#[test]
-fn test_external_runtime_async_progress_hook_and_cli_continue() {
+#[compio::test]
+async fn test_future_iterator_either_enum_concurrent_downloads() {
     let payload = Arc::new(make_payload(128 * 1024 + 555, 1401));
+    let p_srv = Arc::clone(&payload);
+    let srv = TestServer::start(move |mut stream, req| {
+        if let Some(range_val) = req.headers.get("range") {
+            let (start, end) = parse_range_header(range_val, p_srv.len()).unwrap();
+            let slice = &p_srv[start..=end];
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"iter-v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                slice.len(),
+                start,
+                end,
+                p_srv.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(slice);
+        } else {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"iter-v1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                p_srv.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            // 轻微限速确保多连接嗅探稳定完成而不触发在途 IOCP 取消丢弃缓冲
+            for chunk in p_srv.chunks(8192) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    // 1. 验证 `download_futures_with_writer` 返回 `EitherFuture` 枚举迭代器，
+    //    直接交给 `FuturesUnordered` 驱动（零 `Runtime`、零 `spawn`、零 `dyn Future`）
+    let (client_iter, writer_iter) = Client::with_config(DownloadConfig {
+        max_connections: 4,
+        buffer_size: 16 * 1024,
+        suggest_flush_size: 32 * 1024,
+        min_segment_size: 16 * 1024,
+        ..Default::default()
+    });
+    let out_iter_a = TempFileGuard::new("iter_a.bin");
+    let out_iter_b = TempFileGuard::new("iter_b.bin");
+    let req_iter_a = DownloadRequest::to_file(&srv.url("/file.bin"), out_iter_a.path()).unwrap();
+    let req_iter_b = DownloadRequest::to_file(&srv.url("/file.bin"), out_iter_b.path()).unwrap();
+
+    let mut remaining = 2usize;
+    let mut writer_done = false;
+    let mut iter_reports = Vec::new();
+    let mut futs: FuturesUnordered<_> = client_iter
+        .download_futures_with_writer(writer_iter, [req_iter_a, req_iter_b])
+        .collect();
+    while let Some(out) = futs.next().await {
+        match out {
+            EitherOutput::First(()) => writer_done = true,
+            EitherOutput::Second(res) => {
+                iter_reports.push(res.unwrap());
+                remaining -= 1;
+                if remaining == 0 {
+                    client_iter.shutdown();
+                }
+            }
+        }
+    }
+    assert!(writer_done, "shutdown 后集中式写入协程 Future 必须正常退出");
+    assert_eq!(iter_reports.len(), 2);
+    assert_eq!(std::fs::read(out_iter_a.path()).unwrap(), *payload);
+    assert_eq!(std::fs::read(out_iter_b.path()).unwrap(), *payload);
+    assert_eq!(client_iter.active_task_count(), 0);
+    assert!(client_iter.pool_idle_buffers() >= 16);
+
+    // 2. 验证 `merge_writer_and_futures` 配合带共享栈借用钩子的并发多任务
+    let (client_m, writer_m) = Client::with_config(DownloadConfig {
+        max_connections: 4,
+        buffer_size: 16 * 1024,
+        suggest_flush_size: 32 * 1024,
+        min_segment_size: 16 * 1024,
+        ..Default::default()
+    });
+    let out_a = TempFileGuard::new("async_concurrent_a.bin");
+    let out_b = TempFileGuard::new("async_concurrent_b.bin");
+    let req_a = DownloadRequest::to_file(&srv.url("/file.bin"), out_a.path()).unwrap();
+    let req_b = DownloadRequest::to_file(&srv.url("/file.bin"), out_b.path()).unwrap();
+    let shared_err_log = UnsafeCell::new(ErrorLog::<DownloadError>::new());
+    let prog_max = UnsafeCell::new(0u64);
+    let shared_prog = UnsafeCell::new(|p: dtool::DownloadProgress| {
+        // SAFETY: 单线程测试运行时内同步更新最大进度。
+        let cur = unsafe { &mut *prog_max.get() };
+        *cur = (*cur).max(p.downloaded_bytes);
+    });
+
+    let mut remaining_m = 2usize;
+    let mut merged: FuturesUnordered<_> = merge_writer_and_futures(
+        writer_m,
+        [
+            client_m.download_request_with_shared_hooks(req_a, &shared_err_log, &shared_prog),
+            client_m.download_request_with_shared_hooks(req_b, &shared_err_log, &shared_prog),
+        ],
+    )
+    .collect();
+    while let Some(out) = merged.next().await {
+        if let EitherOutput::Second(res) = out {
+            assert_eq!(res.unwrap().total_bytes, payload.len() as u64);
+            remaining_m -= 1;
+            if remaining_m == 0 {
+                client_m.shutdown();
+            }
+        }
+    }
+    drop(merged);
+    assert_eq!(std::fs::read(out_a.path()).unwrap(), *payload);
+    assert_eq!(std::fs::read(out_b.path()).unwrap(), *payload);
+    assert_eq!(prog_max.into_inner(), payload.len() as u64);
+    assert!(shared_err_log.into_inner().is_empty());
+    assert_eq!(client_m.active_task_count(), 0, "并发异步下载完成后活跃任务计数应归零");
+    assert!(client_m.pool_idle_buffers() >= 16, "并发异步下载完成后内存池缓冲区应全部归还");
+}
+
+#[compio::test]
+async fn test_progress_hook_and_cli_continue() {
+    let payload = Arc::new(make_payload(128 * 1024 + 555, 1402));
     let fail_once = Arc::new(AtomicBool::new(true));
 
     let p_srv = Arc::clone(&payload);
@@ -1061,26 +1231,14 @@ fn test_external_runtime_async_progress_hook_and_cli_continue() {
         }
     });
 
-    // 1. 验证在外部独立 compio::runtime::Runtime 中调用 `download_request_async` 不死锁
-    let client = Client::with_config(DownloadConfig {
+    // 1. 验证 `download_request_with_hooks` 实时进度回调单调递增
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
         max_connections: 4,
         buffer_size: 16 * 1024,
         suggest_flush_size: 32 * 1024,
         min_segment_size: 16 * 1024,
         ..Default::default()
-    })
-    .unwrap();
-
-    let out_ext = TempFileGuard::new("external_rt.bin");
-    let ext_rt = compio::runtime::Runtime::new().unwrap();
-    let req_ext = DownloadRequest::to_file(&srv.url("/file.bin"), out_ext.path()).unwrap();
-    let rep_ext = ext_rt
-        .block_on(client.download_request_async(req_ext))
-        .unwrap();
-    assert_eq!(rep_ext.total_bytes, payload.len() as u64);
-    assert_eq!(std::fs::read(out_ext.path()).unwrap(), *payload);
-
-    // 2. 验证同步 `download_request_with_hooks` 实时进度回调单调递增
+    });
     let out_prog = TempFileGuard::new("progress.bin");
     let req_prog = DownloadRequest::to_file(&srv.url("/file.bin"), out_prog.path()).unwrap();
     let mut err_log = ErrorLog::<DownloadError>::new();
@@ -1089,48 +1247,18 @@ fn test_external_runtime_async_progress_hook_and_cli_continue() {
         samples.push(p.downloaded_bytes);
     };
     let rep_prog = client
-        .download_request_with_hooks(req_prog, &mut err_log, &mut prog_hook)
+        .run_with_writer(
+            writer_fut,
+            client.download_request_with_hooks(req_prog, &mut err_log, &mut prog_hook),
+        )
+        .await
         .unwrap();
     assert_eq!(rep_prog.total_bytes, payload.len() as u64);
     assert!(!samples.is_empty(), "应至少收到一次实时进度回调");
     assert!(samples.windows(2).all(|w| w[0] <= w[1]), "进度必须单调非递减");
     assert_eq!(*samples.last().unwrap(), payload.len() as u64);
 
-    // 2b. 验证无 Rc 栈借用异步钩子接口：同 Runtime 下并发 join 两个任务共享栈上 ErrorLog 与各自进度回调
-    let out_a = TempFileGuard::new("async_concurrent_a.bin");
-    let out_b = TempFileGuard::new("async_concurrent_b.bin");
-    let req_a = DownloadRequest::to_file(&srv.url("/file.bin"), out_a.path()).unwrap();
-    let req_b = DownloadRequest::to_file(&srv.url("/file.bin"), out_b.path()).unwrap();
-    let shared_err_log = UnsafeCell::new(ErrorLog::<DownloadError>::new());
-    let prog_a_max = UnsafeCell::new(0u64);
-    let prog_b_max = UnsafeCell::new(0u64);
-    let hook_a = UnsafeCell::new(|p: dtool::DownloadProgress| {
-        // SAFETY: 单线程测试运行时内同步更新最大进度。
-        let cur = unsafe { &mut *prog_a_max.get() };
-        *cur = (*cur).max(p.downloaded_bytes);
-    });
-    let hook_b = UnsafeCell::new(|p: dtool::DownloadProgress| {
-        // SAFETY: 单线程测试运行时内同步更新最大进度。
-        let cur = unsafe { &mut *prog_b_max.get() };
-        *cur = (*cur).max(p.downloaded_bytes);
-    });
-    let (res_a, res_b) = client.runtime().block_on(futures::future::join(
-        client.download_request_async_with_hooks(req_a, &shared_err_log, &hook_a),
-        client.download_request_async_with_hooks(req_b, &shared_err_log, &hook_b),
-    ));
-    let rep_a = res_a.unwrap();
-    let rep_b = res_b.unwrap();
-    assert_eq!(rep_a.total_bytes, payload.len() as u64);
-    assert_eq!(rep_b.total_bytes, payload.len() as u64);
-    assert_eq!(std::fs::read(out_a.path()).unwrap(), *payload);
-    assert_eq!(std::fs::read(out_b.path()).unwrap(), *payload);
-    assert_eq!(prog_a_max.into_inner(), payload.len() as u64);
-    assert_eq!(prog_b_max.into_inner(), payload.len() as u64);
-    assert!(shared_err_log.into_inner().is_empty());
-    assert_eq!(client.active_task_count(), 0, "并发异步下载完成后活跃任务计数应归零");
-    assert!(client.pool_idle_buffers() >= 16, "并发异步下载完成后内存池缓冲区应全部归还");
-
-    // 3. 验证 CLI `-c / --continue`：首次中断生成 `.dtool.part` 与 `.dtool.meta`，第二次自动恢复并原子重命名
+    // 2. 验证 CLI `-c / --continue`：首次中断生成 `.dtool.part` 与 `.dtool.meta`，第二次自动恢复并原子重命名
     let out_cli = TempFileGuard::new("cli_continue.bin");
     let part_path = PathBuf::from(format!("{}.dtool.part", out_cli.path().display()));
     let meta_path = dtool::cil::meta_file_path(out_cli.path());
@@ -1153,12 +1281,12 @@ fn test_external_runtime_async_progress_hook_and_cli_continue() {
         read_timeout_secs: 10,
         quiet: true,
     };
-    assert!(run_cli(args_first.clone()).is_err(), "首次中途断流应当返回错误");
+    assert!(run_cli(args_first.clone()).await.is_err(), "首次中途断流应当返回错误");
     assert!(part_path.exists(), "中断后应保留 .dtool.part 临时文件");
     assert!(meta_path.exists(), "中断后应保存 .dtool.meta 侧车断点文件");
     assert!(!out_cli.path().exists(), "未完成前不应污染最终目标文件名");
 
-    let rep_resumed = run_cli(args_first).unwrap();
+    let rep_resumed = run_cli(args_first).await.unwrap();
     assert_eq!(rep_resumed.total_bytes, payload.len() as u64);
     assert!(!part_path.exists(), "完成后 .dtool.part 应已原子重命名");
     assert!(!meta_path.exists(), "完成后 .dtool.meta 应已清理");

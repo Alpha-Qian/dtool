@@ -820,33 +820,34 @@ where
         let workers = FuturesUnordered::new();
 
         // 首流直接用已建好的 `stream0` 下载首个空洞 `[s0, e0)`，支持断流重试与后续窃取
-        workers.push(run_segment_worker(
-            rt,
-            &task_state,
-            &strategy,
-            file.clone(),
-            WorkerInit::ExistingWithRetry {
-                range_index: range_idx_0,
-                initial_start: s0,
-                requested_len: e0 - s0,
-                connection_close: strategy.connection_close,
-                stream: stream0,
-                head_buf,
-                head_len,
-            },
-        ));
-
-        for (idx, seg_start) in extra_jobs {
-            workers.push(run_segment_worker(
+        push_worker(&workers, || {
+            run_segment_worker(
                 rt,
                 &task_state,
                 &strategy,
                 file.clone(),
-                WorkerInit::DialRange {
-                    range_index: idx,
-                    seg_start,
+                WorkerInit::ExistingWithRetry {
+                    range_index: range_idx_0,
+                    initial_start: s0,
+                    requested_len: e0 - s0,
+                    connection_close: strategy.connection_close,
+                    stream: stream0,
+                    head_buf,
+                    head_len,
                 },
-            ));
+            )
+        });
+
+        for (idx, _seg_start) in extra_jobs {
+            push_worker(&workers, || {
+                run_segment_worker(
+                    rt,
+                    &task_state,
+                    &strategy,
+                    file.clone(),
+                    WorkerInit::DialRange { range_index: idx },
+                )
+            });
         }
 
         // 若单空洞很大且仍有空闲并发槽位，直接触发额外窃取协程协助二分拉取
@@ -856,13 +857,15 @@ where
             .saturating_sub(workers.len());
         if extra_stealers > 0 && !strategy.explicitly_rejects_range() {
             for _ in 0..extra_stealers {
-                workers.push(run_segment_worker(
-                    rt,
-                    &task_state,
-                    &strategy,
-                    file.clone(),
-                    WorkerInit::StealOnly,
-                ));
+                push_worker(&workers, || {
+                    run_segment_worker(
+                        rt,
+                        &task_state,
+                        &strategy,
+                        file.clone(),
+                        WorkerInit::StealOnly,
+                    )
+                });
             }
         }
 
@@ -909,21 +912,23 @@ where
         } else {
             // 两阶段并发嗅探：连接 1 立即在结构化并发集合中开跑，同时连接 2 发起 Range 探测
             let mut workers = FuturesUnordered::new();
-            workers.push(run_segment_worker(
-                rt,
-                &task_state,
-                &strategy,
-                file.clone(),
-                WorkerInit::ExistingDirect {
-                    range_index: range_idx_0,
-                    start_pos: start_offset,
-                    requested_len: requested_len_0,
-                    connection_close: conn0_close,
-                    stream: stream0,
-                    head_buf,
-                    head_len,
-                },
-            ));
+            push_worker(&workers, || {
+                run_segment_worker(
+                    rt,
+                    &task_state,
+                    &strategy,
+                    file.clone(),
+                    WorkerInit::ExistingDirect {
+                        range_index: range_idx_0,
+                        start_pos: start_offset,
+                        requested_len: requested_len_0,
+                        connection_close: conn0_close,
+                        stream: stream0,
+                        head_buf,
+                        head_len,
+                    },
+                )
+            });
 
             let (probe_start, probe_end) = planned[1];
             let sniffer_fut = pin!(dial_range_stream(&rt, &strategy, probe_start, probe_end));
@@ -987,34 +992,35 @@ where
                                     };
 
                                     // 立即用连接 2 下载 `[probe_start, probe_end)`，出错可重试，完成后参与窃取
-                                    workers.push(run_segment_worker(
-                                        rt,
-                                        &task_state,
-                                        &strategy,
-                                        file.clone(),
-                                        WorkerInit::ExistingWithRetry {
-                                            range_index: range_idx_1,
-                                            initial_start: probe_start,
-                                            requested_len: probe_end - probe_start,
-                                            connection_close: conn2_close,
-                                            stream: stream2,
-                                            head_buf: head_buf2,
-                                            head_len: head_len2,
-                                        },
-                                    ));
-
-                                    // 并发启动剩余分段的拉取协程
-                                    for (idx, seg_start, _seg_end) in extra_jobs {
-                                        workers.push(run_segment_worker(
+                                    push_worker(&workers, || {
+                                        run_segment_worker(
                                             rt,
                                             &task_state,
                                             &strategy,
                                             file.clone(),
-                                            WorkerInit::DialRange {
-                                                range_index: idx,
-                                                seg_start,
+                                            WorkerInit::ExistingWithRetry {
+                                                range_index: range_idx_1,
+                                                initial_start: probe_start,
+                                                requested_len: probe_end - probe_start,
+                                                connection_close: conn2_close,
+                                                stream: stream2,
+                                                head_buf: head_buf2,
+                                                head_len: head_len2,
                                             },
-                                        ));
+                                        )
+                                    });
+
+                                    // 并发启动剩余分段的拉取协程
+                                    for (idx, _seg_start, _seg_end) in extra_jobs {
+                                        push_worker(&workers, || {
+                                            run_segment_worker(
+                                                rt,
+                                                &task_state,
+                                                &strategy,
+                                                file.clone(),
+                                                WorkerInit::DialRange { range_index: idx },
+                                            )
+                                        });
                                     }
                                 } else {
                                     // 极速本地回环竞态：流 1 已越过 probe_start，丢弃过期的探测连接并按新 4KB 边界重切
@@ -1055,17 +1061,16 @@ where
                                             jobs
                                         };
 
-                                        for (idx, seg_start) in jobs {
-                                            workers.push(run_segment_worker(
-                                                rt,
-                                                &task_state,
-                                                &strategy,
-                                                file.clone(),
-                                                WorkerInit::DialRange {
-                                                    range_index: idx,
-                                                    seg_start,
-                                                },
-                                            ));
+                                        for (idx, _seg_start) in jobs {
+                                            push_worker(&workers, || {
+                                                run_segment_worker(
+                                                    rt,
+                                                    &task_state,
+                                                    &strategy,
+                                                    file.clone(),
+                                                    WorkerInit::DialRange { range_index: idx },
+                                                )
+                                            });
                                         }
                                     }
                                 }
@@ -1179,13 +1184,51 @@ enum WorkerInit<St> {
     /// 新建 Range 连接拉取指定区间（支持断流退避重试，完成后参与窃取）
     DialRange {
         range_index: usize,
-        seg_start: u64,
     },
     /// 无初始区间，直接进入动态二分窃取循环
     StealOnly,
 }
 
+/// 归还池化缓冲区的取消安全 RAII 守卫：当所在异步协程在 `.await` 处被 `select`/超时取消 Drop 时，
+/// 自动将未交接的池化缓冲归还 [`MemPool`]，避免缓冲池空闲计数流失。
+struct PooledBufGuard<'a> {
+    pool: &'a UnsafeCell<MemPool>,
+    buf: Vec<u8>,
+}
+
+impl<'a> PooledBufGuard<'a> {
+    fn new(pool: &'a UnsafeCell<MemPool>, buf: Vec<u8>) -> Self {
+        Self { pool, buf }
+    }
+
+    fn take(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for PooledBufGuard<'_> {
+    fn drop(&mut self) {
+        if self.buf.capacity() > 0 {
+            let buf = std::mem::take(&mut self.buf);
+            // SAFETY: 单线程运行时内同步归还缓冲到内存池。
+            unsafe { (&mut *self.pool.get()).recycle_buffer(buf) };
+        }
+    }
+}
+
+/// 将分段工作协程压入 `FuturesUnordered`（禁止内联，避免父协程帧为多次 push 预留多份临时栈空间）。
+#[inline(never)]
+fn push_worker<F>(workers: &FuturesUnordered<F>, make: impl FnOnce() -> F)
+where
+    F: Future<Output = Result<(), DownloadError>>,
+{
+    workers.push(make());
+}
+
 /// 统一同构的分段下载工作协程入口（纯栈生命周期借用，无需 `spawn` 与 `Rc`）。
+///
+/// 采用单副本扁平状态机循环，确保全协程仅包含 1 份 `stream_range_on_existing` 与 1 份 `dial_range_stream`
+/// 子状态，防止 Debug 构建下协程帧体积膨胀。
 async fn run_segment_worker<'a, C, D, H, E, P>(
     rt: SharedRuntime<'a, C, D, H, E, P>,
     task_state: &'a UnsafeCell<SharedTaskRanges>,
@@ -1200,7 +1243,40 @@ where
     E: ErrorHook<DownloadError>,
     P: ProgressHook,
 {
-    let idle = match init {
+    enum RetryPolicy {
+        /// 首连接直连模式：出错直接返回，不重试
+        None,
+        /// 已建立连接出错后从 `attempt = 0` 开始退避重试
+        ResetFromZero,
+        /// 处于第 `attempt` 次退避重试中（若本轮失败且达到上限则上报 `RetriesExhausted`）
+        InAttempt {
+            attempt: usize,
+            dial_end: u64,
+        },
+    }
+
+    enum WorkerStep<St> {
+        StreamExisting {
+            range_index: usize,
+            start: u64,
+            requested_len: u64,
+            connection_close: bool,
+            stream: St,
+            head_buf: Vec<u8>,
+            head_len: usize,
+            retry_policy: RetryPolicy,
+        },
+        DialWithRetries {
+            range_index: usize,
+            attempt: usize,
+        },
+        Steal {
+            idle_stream: Option<St>,
+        },
+    }
+
+    let max_attempts = rt.config.max_retries.saturating_add(1);
+    let mut step = match init {
         WorkerInit::ExistingDirect {
             range_index,
             start_pos,
@@ -1209,21 +1285,16 @@ where
             stream,
             head_buf,
             head_len,
-        } => {
-            stream_range_on_existing(
-                &rt,
-                task_state,
-                range_index,
-                start_pos,
-                requested_len,
-                connection_close,
-                stream,
-                head_buf,
-                head_len,
-                file.clone(),
-            )
-            .await?
-        }
+        } => WorkerStep::StreamExisting {
+            range_index,
+            start: start_pos,
+            requested_len,
+            connection_close,
+            stream,
+            head_buf,
+            head_len,
+            retry_policy: RetryPolicy::None,
+        },
         WorkerInit::ExistingWithRetry {
             range_index,
             initial_start,
@@ -1232,32 +1303,254 @@ where
             stream,
             head_buf,
             head_len,
-        } => {
-            run_worker_starting_with_stream(
-                &rt,
-                task_state,
-                strategy,
+        } => WorkerStep::StreamExisting {
+            range_index,
+            start: initial_start,
+            requested_len,
+            connection_close,
+            stream,
+            head_buf,
+            head_len,
+            retry_policy: RetryPolicy::ResetFromZero,
+        },
+        WorkerInit::DialRange { range_index } => WorkerStep::DialWithRetries {
+            range_index,
+            attempt: 0,
+        },
+        WorkerInit::StealOnly => WorkerStep::Steal { idle_stream: None },
+    };
+
+    loop {
+        match step {
+            WorkerStep::StreamExisting {
                 range_index,
-                initial_start,
+                start,
                 requested_len,
                 connection_close,
                 stream,
                 head_buf,
                 head_len,
-                file.clone(),
-            )
-            .await?
+                retry_policy,
+            } => {
+                match stream_range_on_existing(
+                    &rt,
+                    task_state,
+                    range_index,
+                    start,
+                    requested_len,
+                    connection_close,
+                    stream,
+                    head_buf,
+                    head_len,
+                    file.clone(),
+                )
+                .await
+                {
+                    Ok(idle) => {
+                        step = WorkerStep::Steal { idle_stream: idle };
+                    }
+                    Err(err) => match retry_policy {
+                        RetryPolicy::None => return Err(err),
+                        RetryPolicy::ResetFromZero => {
+                            if is_fatal_non_retryable(&err) {
+                                // SAFETY: 遇到致命不可重试错误立即置位中止标志。
+                                unsafe { (&mut *task_state.get()).aborted = true };
+                                return Err(err);
+                            }
+                            {
+                                // SAFETY: 单线程同步记录单段瞬断错误。
+                                let hook = unsafe { &mut *rt.error_hook.get() };
+                                hook.record_inner_error(err);
+                            }
+                            let has_more = {
+                                // SAFETY: 单线程同步查询该段是否仍有剩余字节。
+                                let st = unsafe { &*task_state.get() };
+                                st.ranges.remaining(range_index) > 0
+                            };
+                            if has_more {
+                                step = WorkerStep::DialWithRetries {
+                                    range_index,
+                                    attempt: 0,
+                                };
+                            } else {
+                                step = WorkerStep::Steal { idle_stream: None };
+                            }
+                        }
+                        RetryPolicy::InAttempt { attempt, dial_end } => {
+                            if is_fatal_non_retryable(&err) {
+                                // SAFETY: 致命错误立即置位中止标志。
+                                unsafe { (&mut *task_state.get()).aborted = true };
+                                return Err(err);
+                            }
+                            let last_err_msg = err.to_string();
+                            {
+                                // SAFETY: 单线程同步记录内部重试错误。
+                                let hook = unsafe { &mut *rt.error_hook.get() };
+                                hook.record_inner_error(err);
+                            }
+                            let still_remaining = {
+                                // SAFETY: 单线程同步检查剩余字节。
+                                let st = unsafe { &*task_state.get() };
+                                st.ranges.remaining(range_index)
+                            };
+                            if still_remaining == 0 {
+                                step = WorkerStep::Steal { idle_stream: None };
+                                continue;
+                            }
+                            if attempt + 1 >= max_attempts {
+                                let final_end = {
+                                    // SAFETY: 单线程同步读取结束偏移。
+                                    let st = unsafe { &*task_state.get() };
+                                    st.ranges
+                                        .task_ranges()
+                                        .get(range_index)
+                                        .map_or(dial_end, |r| r.end)
+                                };
+                                // SAFETY: 重试耗尽立即置位中止标志。
+                                unsafe { (&mut *task_state.get()).aborted = true };
+                                return Err(DownloadError::RetriesExhausted {
+                                    start,
+                                    end: final_end,
+                                    last_error: last_err_msg,
+                                });
+                            }
+                            step = WorkerStep::DialWithRetries {
+                                range_index,
+                                attempt: attempt + 1,
+                            };
+                        }
+                    },
+                }
+            }
+            WorkerStep::DialWithRetries {
+                range_index,
+                attempt,
+            } => {
+                if attempt >= max_attempts {
+                    step = WorkerStep::Steal { idle_stream: None };
+                    continue;
+                }
+                if attempt > 0 {
+                    let backoff = compute_retry_backoff(
+                        rt.config.retry_initial_backoff,
+                        attempt - 1,
+                        range_index,
+                    );
+                    if !backoff.is_zero() {
+                        compio::time::sleep(backoff).await;
+                    }
+                }
+
+                let (start, end, aborted) = {
+                    // SAFETY: 单线程同步读取区间最新起止。
+                    let st = unsafe { &*task_state.get() };
+                    if st.aborted {
+                        return Ok(());
+                    }
+                    let Some(r) = st.ranges.task_ranges().get(range_index) else {
+                        step = WorkerStep::Steal { idle_stream: None };
+                        continue;
+                    };
+                    (r.process(), r.end, st.aborted)
+                };
+                if aborted || start >= end {
+                    step = WorkerStep::Steal { idle_stream: None };
+                    continue;
+                }
+
+                let dial_res = dial_range_stream(&rt, strategy, start, end).await;
+                let (stream, head_buf, head_len, conn_close) = match dial_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if is_fatal_non_retryable(&e) {
+                            // SAFETY: 遇到致命不可重试错误立即置位中止标志。
+                            unsafe { (&mut *task_state.get()).aborted = true };
+                            return Err(e);
+                        }
+                        let last_err_msg = e.to_string();
+                        {
+                            // SAFETY: 单线程同步记录内部重试错误。
+                            let hook = unsafe { &mut *rt.error_hook.get() };
+                            hook.record_inner_error(e);
+                        }
+                        if attempt + 1 >= max_attempts {
+                            // SAFETY: 重试耗尽立即置位中止标志，通知其余协程尽快收尾。
+                            unsafe { (&mut *task_state.get()).aborted = true };
+                            return Err(DownloadError::RetriesExhausted {
+                                start,
+                                end,
+                                last_error: last_err_msg,
+                            });
+                        }
+                        step = WorkerStep::DialWithRetries {
+                            range_index,
+                            attempt: attempt + 1,
+                        };
+                        continue;
+                    }
+                };
+
+                step = WorkerStep::StreamExisting {
+                    range_index,
+                    start,
+                    requested_len: end - start,
+                    connection_close: conn_close,
+                    stream,
+                    head_buf,
+                    head_len,
+                    retry_policy: RetryPolicy::InAttempt {
+                        attempt,
+                        dial_end: end,
+                    },
+                };
+            }
+            WorkerStep::Steal { mut idle_stream } => {
+                let stolen = {
+                    // SAFETY: 单线程同步尝试二分窃取最大剩余分段。
+                    let st = unsafe { &mut *task_state.get() };
+                    if st.aborted || !st.multi_enabled {
+                        return Ok(());
+                    }
+                    let res = st
+                        .ranges
+                        .try_split_largest_aligned(rt.config.min_segment_size);
+                    if res.is_some()
+                        && let ConnectionMode::MutiConnect(ref mut count) = st.mode
+                    {
+                        *count += 1;
+                    }
+                    res
+                };
+
+                let Some((new_idx, new_start, new_end)) = stolen else {
+                    return Ok(());
+                };
+
+                // 优先尝试零握手复用刚刚读完精确字节数的 Keep-Alive 空闲流
+                if let Some(stream) = idle_stream.take()
+                    && let Some((reused_stream, head_buf, head_len, conn_close)) =
+                        try_reuse_range_stream(&rt, strategy, stream, new_start, new_end).await
+                {
+                    step = WorkerStep::StreamExisting {
+                        range_index: new_idx,
+                        start: new_start,
+                        requested_len: new_end - new_start,
+                        connection_close: conn_close,
+                        stream: reused_stream,
+                        head_buf,
+                        head_len,
+                        retry_policy: RetryPolicy::ResetFromZero,
+                    };
+                    continue;
+                }
+
+                step = WorkerStep::DialWithRetries {
+                    range_index: new_idx,
+                    attempt: 0,
+                };
+            }
         }
-        WorkerInit::DialRange {
-            range_index,
-            seg_start,
-        } => {
-            run_range_with_retries(&rt, task_state, strategy, range_index, seg_start, file.clone())
-                .await?
-        }
-        WorkerInit::StealOnly => None,
-    };
-    steal_and_run_loop(&rt, task_state, strategy, file, idle).await
+    }
 }
 
 /// 并发等待所有分段工作协程完成；任一协程率先报错时立即置位 `aborted` 通知其余协程提前收尾。
@@ -1301,16 +1594,16 @@ where
     H: HttpStream,
 {
     let (url, headers) = strategy.build_part_header(start, end);
-    let mut head_buf = {
+    let mut head_guard = PooledBufGuard::new(rt.mem_pool, {
         // SAFETY: 单线程同步从池取缓冲。
         unsafe { (&mut *rt.mem_pool.get()).new_buffer() }
-    };
+    });
 
     let req_res = request_with_redirects(
         rt,
         url,
         &headers,
-        &mut head_buf,
+        &mut head_guard.buf,
         |_final_url, _persistent_url, status, hdrs| {
             strategy
                 .check_part_header(start, end, status, hdrs)
@@ -1322,12 +1615,10 @@ where
     .await;
 
     match req_res {
-        Ok((stream, head_len, conn_close)) => Ok((stream, head_buf, head_len, conn_close)),
-        Err(e) => {
-            // SAFETY: 错误路径先归还缓冲。
-            unsafe { (&mut *rt.mem_pool.get()).recycle_buffer(head_buf) };
-            Err(e)
+        Ok((stream, head_len, conn_close)) => {
+            Ok((stream, head_guard.take(), head_len, conn_close))
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -1363,22 +1654,22 @@ where
         .ok()?
     };
 
-    let mut head_buf = {
+    let mut head_guard = PooledBufGuard::new(rt.mem_pool, {
         // SAFETY: 单线程同步取缓冲。
         unsafe { (&mut *rt.mem_pool.get()).new_buffer() }
-    };
+    });
 
     let exchange = with_opt_timeout(rt.config.connect_timeout, "复用连接响应头读取", async {
         let BufResult(write_res, _req) = stream.write_all(req).await;
         write_res.map_err(H1Error::Io)?;
 
-        head_buf.clear();
+        head_guard.buf.clear();
         loop {
-            let head_len = read_head(&mut stream, &mut head_buf).await?;
+            let head_len = read_head(&mut stream, &mut head_guard.buf).await?;
             let mut probe = [EMPTY_HEADER; MAX_HEADERS];
             let mut resp = RawResponse::new(&mut probe);
             match resp
-                .parse(&head_buf[..head_len])
+                .parse(&head_guard.buf[..head_len])
                 .map_err(H1Error::Parse)?
             {
                 Status::Complete(_) => {
@@ -1386,7 +1677,7 @@ where
                         .code
                         .ok_or(H1Error::BadResponse("复用连接响应缺少状态码"))?;
                     if (100..200).contains(&code) && code != 101 {
-                        head_buf.drain(..head_len);
+                        head_guard.buf.drain(..head_len);
                         continue;
                     }
                     // 校验是否合法 206（若收到重定向等则放弃复用，交由完整建连流程处理）
@@ -1407,73 +1698,8 @@ where
     .await;
 
     match exchange {
-        Ok(Ok((head_len, conn_close))) => Some((stream, head_buf, head_len, conn_close)),
-        _ => {
-            // SAFETY: 复用失败时立即归还头缓冲区。
-            unsafe { (&mut *rt.mem_pool.get()).recycle_buffer(head_buf) };
-            None
-        }
-    }
-}
-
-/// 在已建立的分段流上启动下载；若中途断流，自动从最新已提交偏移退避重试直至完成或耗尽次数。
-#[allow(clippy::too_many_arguments)]
-async fn run_worker_starting_with_stream<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
-    task_state: &UnsafeCell<SharedTaskRanges>,
-    strategy: &DefaultHeaderStrategy,
-    range_index: usize,
-    initial_start: u64,
-    requested_len: u64,
-    connection_close: bool,
-    stream: H::Stream,
-    head_buf: Vec<u8>,
-    head_len: usize,
-    file: File,
-) -> Result<Option<H::Stream>, DownloadError>
-where
-    C: CookieJar,
-    D: DNS,
-    H: HttpStream,
-    E: ErrorHook<DownloadError>,
-    P: ProgressHook,
-{
-    match stream_range_on_existing(
-        rt,
-        task_state,
-        range_index,
-        initial_start,
-        requested_len,
-        connection_close,
-        stream,
-        head_buf,
-        head_len,
-        file.clone(),
-    )
-    .await
-    {
-        Ok(idle) => Ok(idle),
-        Err(first_err) => {
-            if is_fatal_non_retryable(&first_err) {
-                // SAFETY: 遇到致命不可重试错误立即置位中止标志。
-                unsafe { (&mut *task_state.get()).aborted = true };
-                return Err(first_err);
-            }
-            {
-                // SAFETY: 单线程同步记录单段瞬断错误。
-                let hook = unsafe { &mut *rt.error_hook.get() };
-                hook.record_inner_error(first_err);
-            }
-            let next_pos = {
-                // SAFETY: 单线程同步查询该段已提交进度。
-                let st = unsafe { &*task_state.get() };
-                match st.ranges.current_pos(range_index) {
-                    Some(p) => p,
-                    None => return Ok(None),
-                }
-            };
-            run_range_with_retries(rt, task_state, strategy, range_index, next_pos, file).await
-        }
+        Ok(Ok((head_len, conn_close))) => Some((stream, head_guard.take(), head_len, conn_close)),
+        _ => None,
     }
 }
 
@@ -1487,202 +1713,6 @@ fn compute_retry_backoff(base: Duration, attempt: usize, range_index: usize) -> 
     let jitter_ms = ((range_index.wrapping_mul(37) ^ attempt.wrapping_mul(17)) % 50) as u64;
     exp.saturating_add(Duration::from_millis(jitter_ms))
         .min(MAX_RETRY_BACKOFF)
-}
-
-/// 带指数退避自动重试的 `Range` 分段拉取循环（始终从 `range_index` 最新已提交偏移续传）。
-async fn run_range_with_retries<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
-    task_state: &UnsafeCell<SharedTaskRanges>,
-    strategy: &DefaultHeaderStrategy,
-    range_index: usize,
-    _initial_start: u64,
-    file: File,
-) -> Result<Option<H::Stream>, DownloadError>
-where
-    C: CookieJar,
-    D: DNS,
-    H: HttpStream,
-    E: ErrorHook<DownloadError>,
-    P: ProgressHook,
-{
-    let max_attempts = rt.config.max_retries.saturating_add(1);
-
-    for attempt in 0..max_attempts {
-        if attempt > 0 {
-            let backoff =
-                compute_retry_backoff(rt.config.retry_initial_backoff, attempt - 1, range_index);
-            if !backoff.is_zero() {
-                compio::time::sleep(backoff).await;
-            }
-        }
-
-        let (start, end, aborted) = {
-            // SAFETY: 单线程同步读取区间最新起止。
-            let st = unsafe { &*task_state.get() };
-            if st.aborted {
-                return Ok(None);
-            }
-            let Some(r) = st.ranges.task_ranges().get(range_index) else {
-                return Ok(None);
-            };
-            (r.process(), r.end, st.aborted)
-        };
-        if aborted || start >= end {
-            return Ok(None);
-        }
-
-        let dial_res = dial_range_stream(rt, strategy, start, end).await;
-        let (stream, head_buf, head_len, conn_close) = match dial_res {
-            Ok(v) => v,
-            Err(e) => {
-                if is_fatal_non_retryable(&e) {
-                    // SAFETY: 遇到致命不可重试错误立即置位中止标志。
-                    unsafe { (&mut *task_state.get()).aborted = true };
-                    return Err(e);
-                }
-                let last_err_msg = e.to_string();
-                {
-                    // SAFETY: 单线程同步记录内部重试错误。
-                    let hook = unsafe { &mut *rt.error_hook.get() };
-                    hook.record_inner_error(e);
-                }
-                if attempt + 1 >= max_attempts {
-                    // SAFETY: 重试耗尽立即置位中止标志，通知其余协程尽快收尾。
-                    unsafe { (&mut *task_state.get()).aborted = true };
-                    return Err(DownloadError::RetriesExhausted {
-                        start,
-                        end,
-                        last_error: last_err_msg,
-                    });
-                }
-                continue;
-            }
-        };
-
-        match stream_range_on_existing(
-            rt,
-            task_state,
-            range_index,
-            start,
-            end - start,
-            conn_close,
-            stream,
-            head_buf,
-            head_len,
-            file.clone(),
-        )
-        .await
-        {
-            Ok(idle) => return Ok(idle),
-            Err(e) => {
-                if is_fatal_non_retryable(&e) {
-                    // SAFETY: 致命错误立即置位中止标志。
-                    unsafe { (&mut *task_state.get()).aborted = true };
-                    return Err(e);
-                }
-                let last_err_msg = e.to_string();
-                {
-                    // SAFETY: 单线程同步记录内部重试错误。
-                    let hook = unsafe { &mut *rt.error_hook.get() };
-                    hook.record_inner_error(e);
-                }
-                // 若重试前发现区间已被其他协程或自身提交完毕，直接成功返回
-                let still_remaining = {
-                    // SAFETY: 单线程同步检查剩余字节。
-                    let st = unsafe { &*task_state.get() };
-                    st.ranges.remaining(range_index)
-                };
-                if still_remaining == 0 {
-                    return Ok(None);
-                }
-                if attempt + 1 >= max_attempts {
-                    let final_end = {
-                        // SAFETY: 单线程同步读取结束偏移。
-                        let st = unsafe { &*task_state.get() };
-                        st.ranges
-                            .task_ranges()
-                            .get(range_index)
-                            .map_or(end, |r| r.end)
-                    };
-                    // SAFETY: 重试耗尽立即置位中止标志。
-                    unsafe { (&mut *task_state.get()).aborted = true };
-                    return Err(DownloadError::RetriesExhausted {
-                        start,
-                        end: final_end,
-                        last_error: last_err_msg,
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(None)
-}
-
-/// 当工作协程完成当前分段后，尝试在 4KB 边界动态二分窃取其他大剩余分段并发加速，
-/// 若持有干净的 HTTP/1.1 Keep-Alive 空闲流则优先零握手复用。
-async fn steal_and_run_loop<C, D, H, E, P>(
-    rt: &SharedRuntime<'_, C, D, H, E, P>,
-    task_state: &UnsafeCell<SharedTaskRanges>,
-    strategy: &DefaultHeaderStrategy,
-    file: File,
-    mut idle_stream: Option<H::Stream>,
-) -> Result<(), DownloadError>
-where
-    C: CookieJar,
-    D: DNS,
-    H: HttpStream,
-    E: ErrorHook<DownloadError>,
-    P: ProgressHook,
-{
-    loop {
-        let stolen = {
-            // SAFETY: 单线程同步尝试二分窃取最大剩余分段。
-            let st = unsafe { &mut *task_state.get() };
-            if st.aborted || !st.multi_enabled {
-                return Ok(());
-            }
-            let res = st
-                .ranges
-                .try_split_largest_aligned(rt.config.min_segment_size);
-            if res.is_some()
-                && let ConnectionMode::MutiConnect(ref mut count) = st.mode
-            {
-                *count += 1;
-            }
-            res
-        };
-
-        let Some((new_idx, new_start, new_end)) = stolen else {
-            return Ok(());
-        };
-
-        // 优先尝试零握手复用刚刚读完精确字节数的 Keep-Alive 空闲流
-        if let Some(stream) = idle_stream.take()
-            && let Some((reused_stream, head_buf, head_len, conn_close)) =
-                try_reuse_range_stream(rt, strategy, stream, new_start, new_end).await
-        {
-            idle_stream = run_worker_starting_with_stream(
-                rt,
-                task_state,
-                strategy,
-                new_idx,
-                new_start,
-                new_end - new_start,
-                conn_close,
-                reused_stream,
-                head_buf,
-                head_len,
-                file.clone(),
-            )
-            .await?;
-            continue;
-        }
-
-        idle_stream =
-            run_range_with_retries(rt, task_state, strategy, new_idx, new_start, file.clone())
-                .await?;
-    }
 }
 
 /// 判断错误是否属于确定性不可恢复错误（不应对其做无意义的盲目重试）。

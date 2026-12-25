@@ -94,8 +94,8 @@ pub fn parse_header_pair(raw: &str) -> Result<(HeaderName, HeaderValue), String>
     Ok((name, value))
 }
 
-/// 执行命令行下载流程并返回详细下载报告。
-pub fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
+/// 异步执行命令行下载流程并返回详细下载报告。
+pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
     let mut parsed_headers = Vec::with_capacity(args.headers.len());
     for raw in &args.headers {
         parsed_headers.push(parse_header_pair(raw)?);
@@ -121,7 +121,7 @@ pub fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
         ..Default::default()
     };
 
-    let client = Client::with_config(config)?;
+    let (client, writer_fut) = Client::with_config(config);
     let explicit_output = args.output.clone();
 
     let req = match &explicit_output {
@@ -192,7 +192,12 @@ pub fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
         let _ = std::io::stderr().flush();
     };
 
-    let res = client.download_request_with_hooks(req, &mut err_hook, &mut progress_hook);
+    let res = client
+        .run_with_writer(
+            writer_fut,
+            client.download_request_with_hooks(req, &mut err_hook, &mut progress_hook),
+        )
+        .await;
     if printed_progress {
         eprintln!();
     }

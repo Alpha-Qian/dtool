@@ -15,7 +15,7 @@ use slab::Slab;
 
 use crate::page_alloc::MemPool;
 use crate::page_alloc::io_vector::IoVector;
-use crate::type_alias::HandleIndex;
+use crate::utils::type_alias::HandleIndex;
 
 /// 默认单句柄建议刷盘阈值（1MB）
 pub const DEFAULT_SUGGEST_FLUSH_SIZE: usize = 1024 * 1024;

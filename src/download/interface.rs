@@ -92,3 +92,21 @@ impl<F: FnMut(DownloadProgress)> ProgressHook for F {
         self(progress);
     }
 }
+
+/// 零分配栈借用错误钩子适配器（避免与外部闭包或引用实现冲突）。
+pub(crate) struct MutErrorHook<'a, E>(pub(crate) &'a mut E);
+
+impl<Err, E: ErrorHook<Err>> ErrorHook<Err> for MutErrorHook<'_, E> {
+    fn record_inner_error(&mut self, error: Err) {
+        self.0.record_inner_error(error);
+    }
+}
+
+/// 零分配栈借用进度钩子适配器（避免与 `impl<F: FnMut(DownloadProgress)> ProgressHook for F` 冲突）。
+pub(crate) struct MutProgressHook<'a, P>(pub(crate) &'a mut P);
+
+impl<P: ProgressHook> ProgressHook for MutProgressHook<'_, P> {
+    fn on_progress(&mut self, progress: DownloadProgress) {
+        self.0.on_progress(progress);
+    }
+}

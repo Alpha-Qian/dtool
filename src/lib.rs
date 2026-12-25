@@ -13,7 +13,7 @@ pub mod download;
 pub mod error;
 pub mod page_alloc;
 pub mod transport;
-pub mod type_alias;
+pub mod utils;
 pub(crate) mod write_client;
 
 pub use download::{
@@ -27,4 +27,8 @@ pub use transport::{
     CheckExt, ChunkedDecoder, ContentRange, CookieJar, DNS, DefaultHeaderStrategy, H1Error,
     HeaderError, HeaderIter, HeaderStrategy, HttpStream, MemoryCookieError, MemoryCookieJar,
     NoopCookie, PackedTaskMeta, ResponseMeta, SystemDns, TcpConnectError, TcpConnector,
+};
+pub use utils::{
+    ConnectIndex, EitherFuture, EitherOutput, HandleIndex, JoinWithCleanup, TaskIndex,
+    merge_either_futures, merge_writer_and_futures, type_alias,
 };

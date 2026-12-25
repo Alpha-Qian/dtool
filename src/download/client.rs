@@ -1,31 +1,34 @@
 //! 下载器顶层客户端单例 `Client<C, D, H>`。
 //!
-//! 持有单线程 `compio::runtime::Runtime`、全局复用的 [`MemPool`]、集中式写入管理器
-//! [`HandleClient`]/[`WriteChannel`] 以及外部注入的 `CookieJar`、`DNS` 与 `HttpStream`。
+//! 不持有任何 `compio::runtime::Runtime`，也不在内部调用 `spawn`：
+//! 构造客户端时直接返回 `(Client, impl Future<Output = ()> + 'static)`，
+//! 由调用方通过 `join`、`FuturesUnordered` 或自定义执行器驱动后台集中写入协程；
+//! 当需要将写入协程与下载任务放入同一迭代器或集合时，使用 [`EitherFuture`] 静态分发枚举替代 `dyn Future`。
 
 use std::cell::UnsafeCell;
-use std::io;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use compio::driver::AsRawFd;
-use compio::runtime::{JoinHandle, Runtime};
 use http::{HeaderName, HeaderValue, Uri};
 use slab::Slab;
 
 use crate::download::download_stream::{OutputTarget, SharedRuntime, execute_download_task};
 use crate::download::error::DownloadError;
 use crate::download::interface::{
-    DownloadProgress, ErrorHook, NoopErrorHook, NoopProgressHook, ProgressHook,
+    ErrorHook, MutErrorHook, MutProgressHook, NoopErrorHook, NoopProgressHook, ProgressHook,
 };
 use crate::download::result::{DownloadReport, TaskFailure, TaskUninitedError};
 use crate::download::schedule::ALIGN;
 use crate::download::task::Task;
 use crate::page_alloc::{DEFAULT_BUFFER_SIZE, MemPool, PAGE_SIZE, align_up_4k};
 use crate::transport::header_praser::PackedTaskMeta;
-use crate::transport::interface::{CookieJar, DNS, HttpStream, MemoryCookieJar, SystemDns, TcpConnector};
-use crate::write_client::handle_client::{DEFAULT_SUGGEST_FLUSH_SIZE, WriteChannel, WriterCore};
+use crate::transport::interface::{
+    CookieJar, DNS, HttpStream, MemoryCookieJar, SystemDns, TcpConnector,
+};
+use crate::utils::future::{EitherFuture, JoinWithCleanup, merge_writer_and_futures};
+use crate::write_client::handle_client::{DEFAULT_SUGGEST_FLUSH_SIZE, WriterCore};
 use crate::write_client::write_executer::execute_forever;
 
 /// 下载器运行参数配置。
@@ -114,9 +117,9 @@ pub struct DownloadRequest {
 impl DownloadRequest {
     /// 创建一个下载到指定文件路径的请求。
     pub fn to_file(url: &str, path: impl Into<PathBuf>) -> Result<Self, DownloadError> {
-        let uri: Uri = url
-            .parse()
-            .map_err(|e: http::uri::InvalidUri| DownloadError::InvalidUrl(url.to_string(), e.to_string()))?;
+        let uri: Uri = url.parse().map_err(|e: http::uri::InvalidUri| {
+            DownloadError::InvalidUrl(url.to_string(), e.to_string())
+        })?;
         Ok(Self {
             packed: PackedTaskMeta::new(uri),
             output: OutputTarget::File(path.into()),
@@ -128,9 +131,9 @@ impl DownloadRequest {
 
     /// 创建一个下载到指定目录（自动推导安全文件名）的请求。
     pub fn to_dir(url: &str, dir: impl Into<PathBuf>) -> Result<Self, DownloadError> {
-        let uri: Uri = url
-            .parse()
-            .map_err(|e: http::uri::InvalidUri| DownloadError::InvalidUrl(url.to_string(), e.to_string()))?;
+        let uri: Uri = url.parse().map_err(|e: http::uri::InvalidUri| {
+            DownloadError::InvalidUrl(url.to_string(), e.to_string())
+        })?;
         Ok(Self {
             packed: PackedTaskMeta::new(uri),
             output: OutputTarget::Dir(dir.into()),
@@ -182,73 +185,31 @@ impl DownloadRequest {
     }
 }
 
-/// 单线程完成式多流下载客户端单例。
+/// 单线程无锁多流下载客户端单例（无内置 Runtime，不调用 `spawn`）。
+///
+/// 通过构造函数获取 `(Client, writer_future)` 后，调用方须与下载任务并发轮询 `writer_future`
+/// （例如使用 [`Client::run_with_writer`]、[`Client::download_futures_with_writer`] 或外部执行器），
+/// 并在全部任务完成后调用 [`Client::shutdown`]（或释放 `Client`）使 `writer_future` 优雅退出。
 pub struct Client<C, D, H> {
     cookie_jar: UnsafeCell<C>,
     dns: D,
     connector: H,
-    runtime: Runtime,
     task_client: UnsafeCell<Slab<Task>>,
     mem_pool: Rc<UnsafeCell<MemPool>>,
     writer: Rc<WriterCore>,
-    writer_handle: Option<JoinHandle<()>>,
     config: DownloadConfig,
 }
 
-/// 零分配栈借用错误钩子适配器（避免与闭包 blanket impl 冲突）。
-struct MutErrorHook<'a, E>(&'a mut E);
-
-impl<E: ErrorHook<DownloadError>> ErrorHook<DownloadError> for MutErrorHook<'_, E> {
-    fn record_inner_error(&mut self, error: DownloadError) {
-        self.0.record_inner_error(error);
-    }
-}
-
-/// 零分配栈借用进度钩子适配器（避免与 `impl<F: FnMut(DownloadProgress)> ProgressHook for F` 冲突）。
-struct MutProgressHook<'a, P>(&'a mut P);
-
-impl<P: ProgressHook> ProgressHook for MutProgressHook<'_, P> {
-    fn on_progress(&mut self, progress: DownloadProgress) {
-        self.0.on_progress(progress);
-    }
-}
-
-/// 跨 Runtime 调用 `download_request_async*` 时，确保异常取消（Drop）也能通知局部写入协程退出。
-struct LocalWriterShutdownGuard<'a> {
-    channel: &'a UnsafeCell<WriteChannel>,
-    done: bool,
-}
-
-impl<'a> LocalWriterShutdownGuard<'a> {
-    fn new(channel: &'a UnsafeCell<WriteChannel>) -> Self {
-        Self {
-            channel,
-            done: false,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.done = true;
-    }
-}
-
-impl Drop for LocalWriterShutdownGuard<'_> {
-    fn drop(&mut self) {
-        if !self.done {
-            // SAFETY: 单线程下通知局部写入协程退出。
-            unsafe { (&mut *self.channel.get()).request_shutdown() };
-        }
-    }
-}
-
 impl Client<MemoryCookieJar, SystemDns, TcpConnector> {
-    /// 使用默认组件（`MemoryCookieJar` + `SystemDns` + `TcpConnector`）与默认配置创建客户端。
-    pub fn with_defaults() -> io::Result<Self> {
+    /// 使用默认组件（`MemoryCookieJar` + `SystemDns` + `TcpConnector`）与默认配置创建客户端，
+    /// 并返回需并发驱动的集中式写入协程 `Future`。
+    pub fn with_defaults() -> (Self, impl Future<Output = ()> + 'static) {
         Self::with_config(DownloadConfig::default())
     }
 
-    /// 使用默认网络组件与自定义 [`DownloadConfig`] 创建客户端。
-    pub fn with_config(config: DownloadConfig) -> io::Result<Self> {
+    /// 使用默认网络组件与自定义 [`DownloadConfig`] 创建客户端，
+    /// 并返回需并发驱动的集中式写入协程 `Future`。
+    pub fn with_config(config: DownloadConfig) -> (Self, impl Future<Output = ()> + 'static) {
         Self::new_with_config(SystemDns, TcpConnector, MemoryCookieJar::new(), config)
     }
 }
@@ -259,20 +220,21 @@ where
     D: DNS + 'static,
     H: HttpStream + 'static,
 {
-    /// 使用外部注入的 `DNS`、`HttpStream` 与 `CookieJar` 创建默认配置客户端。
-    pub fn new(dns: D, connector: H, cookie_jar: C) -> io::Result<Self> {
+    /// 使用外部注入的 `DNS`、`HttpStream` 与 `CookieJar` 创建默认配置客户端，
+    /// 并返回需并发驱动的集中式写入协程 `Future`。
+    pub fn new(dns: D, connector: H, cookie_jar: C) -> (Self, impl Future<Output = ()> + 'static) {
         Self::new_with_config(dns, connector, cookie_jar, DownloadConfig::default())
     }
 
-    /// 使用外部注入组件与完整 [`DownloadConfig`] 创建客户端，并立即启动后台集中写入协程。
+    /// 使用外部注入组件与完整 [`DownloadConfig`] 创建客户端，
+    /// 直接返回后台集中向量化写入协程 `Future` 替代 `spawn`。
     pub fn new_with_config(
         dns: D,
         connector: H,
         cookie_jar: C,
         config: DownloadConfig,
-    ) -> io::Result<Self> {
+    ) -> (Self, impl Future<Output = ()> + 'static) {
         let config = config.normalized();
-        let runtime = Runtime::new()?;
 
         let mem_pool = Rc::new(UnsafeCell::new(MemPool::new_with_capacity(
             config.pool_initial_buffers,
@@ -280,33 +242,25 @@ where
         )));
         let writer = Rc::new(WriterCore::new(config.suggest_flush_size));
 
-        // 在客户端专属 `compio` 运行时中拉起后台集中向量化写入协程
-        let writer_handle = runtime.spawn(execute_forever(
-            Rc::clone(&writer),
-            Rc::clone(&mem_pool),
-        ));
+        // 直接返回集中向量化写入协程 Future，交由调用方与下载任务并发驱动
+        let writer_fut = execute_forever(Rc::clone(&writer), Rc::clone(&mem_pool));
 
-        Ok(Self {
+        let client = Self {
             cookie_jar: UnsafeCell::new(cookie_jar),
             dns,
             connector,
-            runtime,
             task_client: UnsafeCell::new(Slab::new()),
             mem_pool,
             writer,
-            writer_handle: Some(writer_handle),
             config,
-        })
+        };
+
+        (client, writer_fut)
     }
 
     /// 获取当前生效的下载配置。
     pub fn config(&self) -> &DownloadConfig {
         &self.config
-    }
-
-    /// 获取客户端内置的 `compio::runtime::Runtime` 引用（便于并发驱动多个异步下载任务）。
-    pub fn runtime(&self) -> &Runtime {
-        &self.runtime
     }
 
     /// 查看当前内存池空闲缓冲区数量（供监控与测试校验无缓冲区泄漏）。
@@ -321,26 +275,52 @@ where
         unsafe { (&*self.task_client.get()).len() }
     }
 
-    /// 便捷同步入口：下载 `url` 并保存至指定文件路径 `path`。
-    pub fn download_to_path(
+    /// 通知集中式写入执行协程在刷完已入队批次后优雅退出。
+    pub fn shutdown(&self) {
+        // SAFETY: 单线程同步置位关闭标志并唤醒写入协程，不跨 `.await` 持有借用。
+        unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
+    }
+
+    /// 将集中式写入协程与指定下载逻辑合并为单一 `Future`（无需 `spawn`）。
+    ///
+    /// 当 `task` 执行完毕（或提前取消 Drop）时自动调用 [`Self::shutdown`]，等待写入协程刷盘退出后返回结果。
+    pub fn run_with_writer<'a, W, F, T>(&'a self, writer_fut: W, task: F) -> impl Future<Output = T> + 'a
+    where
+        W: Future<Output = ()> + 'a,
+        F: Future<Output = T> + 'a,
+    {
+        let channel = &self.writer.channel;
+        JoinWithCleanup::new(writer_fut, task, move || {
+            // SAFETY: 单线程同步通知集中式写入协程刷盘退出。
+            unsafe { (&mut *channel.get()).request_shutdown() };
+        })
+    }
+
+    /// 便捷异步入口：下载 `url` 并保存至指定文件路径 `path`。
+    pub async fn download_to_path(
         &self,
         url: &str,
         path: impl AsRef<Path>,
     ) -> Result<DownloadReport, DownloadError> {
         let req = DownloadRequest::to_file(url, path.as_ref().to_path_buf())?;
         self.download_request(req)
+            .await
             .map_err(TaskFailure::into_download_error)
     }
 
-    /// 同步执行完整的 [`DownloadRequest`]（使用默认空操作钩子）。
-    pub fn download_request(&self, req: DownloadRequest) -> Result<DownloadReport, TaskFailure> {
-        let mut hook = NoopErrorHook;
-        let mut progress = NoopProgressHook;
-        self.download_request_with_hooks(req, &mut hook, &mut progress)
+    /// 异步执行完整的 [`DownloadRequest`]（使用默认空操作钩子）。
+    pub async fn download_request(
+        &self,
+        req: DownloadRequest,
+    ) -> Result<DownloadReport, TaskFailure> {
+        let hook = UnsafeCell::new(NoopErrorHook);
+        let prog = UnsafeCell::new(NoopProgressHook);
+        self.download_request_with_shared_hooks(req, &hook, &prog)
+            .await
     }
 
-    /// 同步执行 [`DownloadRequest`] 并通过自定义 `hook` 收集内部非致命事件（如嗅探回退、单段重试）。
-    pub fn download_request_with_hook<E>(
+    /// 异步执行 [`DownloadRequest`] 并通过自定义 `hook` 收集内部非致命事件（如嗅探回退、单段重试）。
+    pub async fn download_request_with_hook<E>(
         &self,
         req: DownloadRequest,
         hook: &mut E,
@@ -350,10 +330,11 @@ where
     {
         let mut progress = NoopProgressHook;
         self.download_request_with_hooks(req, hook, &mut progress)
+            .await
     }
 
-    /// 同步执行 [`DownloadRequest`] 并实时回调 `error_hook`（内部非致命错误）与 `progress_hook`（下载进度）。
-    pub fn download_request_with_hooks<E, P>(
+    /// 异步执行 [`DownloadRequest`] 并实时回调 `error_hook`（内部非致命错误）与 `progress_hook`（下载进度）。
+    pub async fn download_request_with_hooks<E, P>(
         &self,
         req: DownloadRequest,
         error_hook: &mut E,
@@ -365,41 +346,12 @@ where
     {
         let err_cell = UnsafeCell::new(MutErrorHook(error_hook));
         let prog_cell = UnsafeCell::new(MutProgressHook(progress_hook));
-        self.runtime.block_on(
-            self.download_request_async_with_hooks(req, &err_cell, &prog_cell),
-        )
-    }
-
-    /// 异步执行 [`DownloadRequest`]（兼容客户端内置 Runtime 及同线程外部独立 `compio` Runtime）。
-    pub async fn download_request_async(
-        &self,
-        req: DownloadRequest,
-    ) -> Result<DownloadReport, TaskFailure> {
-        let hook = UnsafeCell::new(NoopErrorHook);
-        let prog = UnsafeCell::new(NoopProgressHook);
-        self.download_request_async_with_hooks(req, &hook, &prog)
+        self.download_request_with_shared_hooks(req, &err_cell, &prog_cell)
             .await
     }
 
-    /// 异步执行 [`DownloadRequest`] 并注入共享 `ErrorHook`。
-    pub async fn download_request_async_with_hook<E>(
-        &self,
-        req: DownloadRequest,
-        error_hook: &UnsafeCell<E>,
-    ) -> Result<DownloadReport, TaskFailure>
-    where
-        E: ErrorHook<DownloadError>,
-    {
-        let prog = UnsafeCell::new(NoopProgressHook);
-        self.download_request_async_with_hooks(req, error_hook, &prog)
-            .await
-    }
-
-    /// 异步执行 [`DownloadRequest`] 并注入共享 `ErrorHook` 与 `ProgressHook`。
-    ///
-    /// 若调用方位于外部独立的 `compio::runtime::Runtime` 中而非 `self.runtime`，
-    /// 将自动在当前活跃 Runtime 上启动局部后台写入协程并在任务结束时优雅回收，避免跨 Runtime 死锁。
-    pub async fn download_request_async_with_hooks<E, P>(
+    /// 异步执行 [`DownloadRequest`] 并注入可在多任务间共享的栈借用 `ErrorHook` 与 `ProgressHook`。
+    pub async fn download_request_with_shared_hooks<E, P>(
         &self,
         req: DownloadRequest,
         error_hook: &UnsafeCell<E>,
@@ -429,31 +381,11 @@ where
         }
         let cfg = cfg.normalized();
 
-        let same_runtime = Runtime::try_with_current(|cur| {
-            cur.as_raw_fd() == self.runtime.as_raw_fd()
-        })
-        .unwrap_or(false);
-
-        let mut local_writer_core: Option<Rc<WriterCore>> = None;
-        let mut local_writer_jh: Option<JoinHandle<()>> = None;
-        if !same_runtime {
-            let lw = Rc::new(WriterCore::new(cfg.suggest_flush_size));
-            let jh = compio::runtime::spawn(execute_forever(
-                Rc::clone(&lw),
-                Rc::clone(&self.mem_pool),
-            ));
-            local_writer_core = Some(lw);
-            local_writer_jh = Some(jh);
-        }
-
-        let writer_ref: &WriterCore = local_writer_core.as_deref().unwrap_or(&self.writer);
-        let mut shutdown_guard =
-            (!same_runtime).then(|| LocalWriterShutdownGuard::new(&writer_ref.channel));
         let dns_cache = UnsafeCell::new(Vec::new());
 
         let shared = SharedRuntime {
             mem_pool: &self.mem_pool,
-            writer: writer_ref,
+            writer: &self.writer,
             cookie_jar: &self.cookie_jar,
             dns: &self.dns,
             connector: &self.connector,
@@ -463,36 +395,47 @@ where
             config: &cfg,
         };
 
-        let res = execute_download_task(shared, &self.task_client, req.packed, req.output).await;
-
-        if let Some(mut guard) = shutdown_guard.take() {
-            guard.disarm();
-        }
-        if let Some(jh) = local_writer_jh.take() {
-            // SAFETY: 单线程通知局部写入协程退出并等待其清理完毕。
-            unsafe { (&mut *writer_ref.channel.get()).request_shutdown() };
-            let _ = jh.await;
-        }
-
-        res
+        execute_download_task(shared, &self.task_client, req.packed, req.output).await
     }
 
-    /// 主动优雅关闭后台写入执行协程。
-    pub fn shutdown(&mut self) {
-        if let Some(jh) = self.writer_handle.take() {
-            // SAFETY: 单线程通知写入协程退出，随后 `block_on` 回收协程句柄。
-            unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
-            let _ = self.runtime.block_on(jh);
-        }
+    /// 将一组 [`DownloadRequest`] 惰性映射为同构下载任务 `Future` 迭代器（零 `spawn`）。
+    pub fn download_futures<'a, I>(
+        &'a self,
+        requests: I,
+    ) -> impl Iterator<Item = impl Future<Output = Result<DownloadReport, TaskFailure>> + 'a> + 'a
+    where
+        I: IntoIterator<Item = DownloadRequest>,
+        I::IntoIter: 'a,
+    {
+        requests
+            .into_iter()
+            .map(move |req| self.download_request(req))
+    }
+
+    /// 将后台写入协程与一组 [`DownloadRequest`] 组合为同构 `Future` 迭代器
+    /// （元素为 [`EitherFuture`] 枚举，零 `dyn Future`、零 `spawn`）。
+    ///
+    /// 迭代器首项为 [`EitherFuture::First`]（集中式写入协程），后续各项为 [`EitherFuture::Second`]（下载任务）。
+    /// 调用方可将此迭代器收集到 `FuturesUnordered` 并发执行，并在全部下载任务完成后调用 [`Self::shutdown`]。
+    pub fn download_futures_with_writer<'a, W, I>(
+        &'a self,
+        writer_fut: W,
+        requests: I,
+    ) -> impl Iterator<
+        Item = EitherFuture<W, impl Future<Output = Result<DownloadReport, TaskFailure>> + 'a>,
+    > + 'a
+    where
+        W: Future<Output = ()> + 'a,
+        I: IntoIterator<Item = DownloadRequest>,
+        I::IntoIter: 'a,
+    {
+        merge_writer_and_futures(writer_fut, self.download_futures(requests))
     }
 }
 
 impl<C, D, H> Drop for Client<C, D, H> {
     fn drop(&mut self) {
-        if let Some(jh) = self.writer_handle.take() {
-            // SAFETY: 客户端销毁时通知后台写入协程退出并等待其清理完毕。
-            unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
-            let _ = self.runtime.block_on(jh);
-        }
+        // SAFETY: 客户端销毁时同步通知集中式写入协程退出，避免外部持有的写入 Future 永久挂起。
+        unsafe { (&mut *self.writer.channel.get()).request_shutdown() };
     }
 }

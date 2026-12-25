@@ -197,6 +197,19 @@ where
 
 // ───────────────────────── 响应头读取 ─────────────────────────
 
+/// 同步探测缓冲区中是否已包含完整 HTTP 响应头，避免将 `[EMPTY_HEADER; MAX_HEADERS]`
+/// 纳入 `read_head` 异步状态机帧。
+#[inline(never)]
+fn try_parse_head_len(buf: &[u8]) -> Result<Option<usize>, H1Error> {
+    let mut probe = [EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = RawResponse::new(&mut probe);
+    match resp.parse(buf)? {
+        Status::Complete(head_len) => Ok(Some(head_len)),
+        Status::Partial if buf.len() > MAX_HEAD_SIZE => Err(H1Error::HeadTooLarge),
+        Status::Partial => Ok(None),
+    }
+}
+
 /// 持续向 `buf` 末尾追加读取直到响应头完整，返回头部长度（`\r\n\r\n` 之后的位置）。
 /// 多读到的响应体前缀字节留在 `buf[head_len..]`。
 ///
@@ -208,14 +221,10 @@ where
 {
     loop {
         // 先探测缓冲区内已有字节（兼容 `1xx` 临时响应与正式响应头合并在同一 TCP 包中到达的场景）
-        if !buf.is_empty() {
-            let mut probe = [EMPTY_HEADER; MAX_HEADERS];
-            let mut resp = RawResponse::new(&mut probe);
-            match resp.parse(buf)? {
-                Status::Complete(head_len) => return Ok(head_len),
-                Status::Partial if buf.len() > MAX_HEAD_SIZE => return Err(H1Error::HeadTooLarge),
-                Status::Partial => {}
-            }
+        if !buf.is_empty()
+            && let Some(head_len) = try_parse_head_len(buf)?
+        {
+            return Ok(head_len);
         }
 
         if buf.capacity() - buf.len() < 1024 {
@@ -274,6 +283,61 @@ pub(crate) fn resolve_location(base: &Uri, value: &[u8]) -> Result<Uri, H1Error>
             .map_err(|_| H1Error::BadResponse("相对 Location 路径非法"))?,
     );
     Uri::from_parts(parts).map_err(|_| H1Error::BadResponse("无法拼接重定向 URL"))
+}
+
+enum RedirectProbe {
+    Skip1xx,
+    Done(Option<(Uri, bool)>),
+}
+
+/// 同步解析阶段一响应头（提取 Cookie 并判断是否重定向），避免将 `[EMPTY_HEADER; MAX_HEADERS]`
+/// 纳入 `redirect_loop_with_cookies` 异步状态机帧。
+#[inline(never)]
+fn inspect_redirect_head<C: CookieJar>(
+    url: &Uri,
+    head_bytes: &[u8],
+    cookie_jar: &UnsafeCell<C>,
+) -> Result<RedirectProbe, H1Error> {
+    let mut probe = [EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = RawResponse::new(&mut probe);
+
+    if let Status::Partial = resp.parse(head_bytes)? {
+        return Err(H1Error::BadResponse("已完整读取的响应头再次解析为 Partial"));
+    }
+
+    let code = resp
+        .code
+        .ok_or(H1Error::BadResponse("响应缺少状态码"))?;
+
+    if (100..200).contains(&code) && code != 101 {
+        return Ok(RedirectProbe::Skip1xx);
+    }
+
+    // 同步保存当前响应下发的所有 Set-Cookie（单条畸形或跨域 Cookie 忽略以免阻塞正常下载）
+    {
+        // SAFETY: 单线程同步写入 CookieJar，不跨越 `.await`。
+        let jar = unsafe { &mut *cookie_jar.get() };
+        for h in resp.headers.iter() {
+            if h.name.eq_ignore_ascii_case("set-cookie") {
+                let _ = jar.set_cookie(url, h.value);
+            }
+        }
+    }
+
+    // 301 / 308 为永久重定向，302 / 303 / 307 为临时重定向
+    let next_hop = if matches!(code, 301 | 302 | 303 | 307 | 308) {
+        let loc = resp
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("location"))
+            .ok_or(H1Error::BadResponse("重定向响应缺少 Location 头"))?;
+        let next_uri = resolve_location(url, loc.value)?;
+        Some((next_uri, matches!(code, 301 | 308)))
+    } else {
+        None
+    };
+
+    Ok(RedirectProbe::Done(next_hop))
 }
 
 /// 两阶段重定向循环，返回 `(最终会话 URL, 最后永久重定向 URL, 最终流, 解析好的响应, 响应体起始偏移)`。
@@ -337,47 +401,13 @@ where
         // 跳过 100 Continue / 103 Early Hints 等 1xx 临时响应头（101 除外）
         let (head_len, next) = loop {
             let head_len = read_head(&mut stream, buffer).await.map_err(Ok)?;
-
-            let mut probe = [EMPTY_HEADER; MAX_HEADERS];
-            let mut resp = RawResponse::new(&mut probe);
-
-            if let Status::Partial = resp.parse(&buffer[..head_len]).map_err(|e| Ok(e.into()))? {
-                return Err(Ok(H1Error::BadResponse("已完整读取的响应头再次解析为 Partial")));
-            }
-
-            let code = resp
-                .code
-                .ok_or(Ok(H1Error::BadResponse("响应缺少状态码")))?;
-
-            if (100..200).contains(&code) && code != 101 {
-                buffer.drain(..head_len);
-                continue;
-            }
-
-            // 同步保存当前响应下发的所有 Set-Cookie（单条畸形或跨域 Cookie 忽略以免阻塞正常下载）
-            {
-                // SAFETY: 单线程同步写入 CookieJar，不跨越 `.await`。
-                let jar = unsafe { &mut *cookie_jar.get() };
-                for h in resp.headers.iter() {
-                    if h.name.eq_ignore_ascii_case("set-cookie") {
-                        let _ = jar.set_cookie(&url, h.value);
-                    }
+            match inspect_redirect_head(&url, &buffer[..head_len], cookie_jar).map_err(Ok)? {
+                RedirectProbe::Skip1xx => {
+                    buffer.drain(..head_len);
+                    continue;
                 }
+                RedirectProbe::Done(next_hop) => break (head_len, next_hop),
             }
-
-            // 301 / 308 为永久重定向，302 / 303 / 307 为临时重定向
-            let next_hop = if matches!(code, 301 | 302 | 303 | 307 | 308) {
-                let loc = resp
-                    .headers
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case("location"))
-                    .ok_or(Ok(H1Error::BadResponse("重定向响应缺少 Location 头")))?;
-                let next_uri = resolve_location(&url, loc.value).map_err(Ok)?;
-                Some((next_uri, matches!(code, 301 | 308)))
-            } else {
-                None
-            };
-            break (head_len, next_hop);
         };
 
         match next {
