@@ -58,7 +58,7 @@ src/
 │   ├── client.rs               # Client<C, D, H>（外提单 Rc<ClientInner<C, D, H>>，无内置 Runtime/spawn，返回写入 Future）、DownloadConfig、DownloadRequest
 │   ├── task.rs                 # Task 元数据与连接状态机（Sniffing -> MutiConnect / SingleConnect）
 │   ├── schedule.rs             # SegmentEnds 与 plan_aligned_segments：按 4KB (4096B) 向下对齐切分分段边界
-│   ├── manager.rs              # DownloadTasks、RangeKey（代数校验防 Slab 复用 ABA）与 SliceRange：区间剩余量推进与 4KB 对齐动态二分窃取
+│   ├── manager.rs              # DownloadTasks（仅维护活跃下载中区间）、RangeKey（代数校验防 Slab 复用 ABA）与 SliceRange：区间剩余量推进与 4KB 对齐动态二分窃取
 │   ├── download_stream.rs      # 多流下载核心引擎：握手 -> 两阶段嗅探 -> 双缓冲向量化接收 -> 重试与窃取 -> 落盘同步
 │   ├── result.rs               # 分层结果与错误建模（DownloadReport、ConnectionMode、TaskUninitedError / TaskInitedError）
 │   ├── interface.rs            # 外部观测钩子：ErrorHook<E>、NoopErrorHook、ErrorLog<E>
@@ -127,7 +127,7 @@ tests/
    - 顶层协调协程与冷建连路径（如 `execute_download_task_inner`、`exchange_with_redirects`、`send_over_h3`、`connect_tcp_or_tls`）通过静态分发的 `Box::pin(...)`（具体 `Pin<Box<F>>`，零 `dyn Future`）控制单 Future 体积与递归展开栈深，`download_request` / `run_cli` Future 体积受单元测试 `debug_future_sizes_stay_bounded` 门禁保护，避免在 Windows 默认 1 MiB 主线程栈的 debug 构建下发生栈溢出。
 
 ### 4.3 4KB（4096 字节）对齐与集中落盘不变量
-1. **区间表示约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。
+1. **区间表示与活跃/空闲分离约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。`DownloadTasks` 仅存放已分配给活跃工作协程、正在下载中的区间（`RangeKey` 通过 `generation` 防止嗅探 `shrink_end` 移除并立即复用 `Slab` 槽位导致的 ABA 误操作）；超出并发上限的未认领空洞以纯 `(u64, u64)` 暂存于 `SharedTaskRanges::pending_ranges`，由协程整块认领后才注册进 `DownloadTasks`，确保 `try_split_largest_aligned` 仅对活跃下载区间执行二分窃取，且任务状态同步与失败断点汇总均联合覆盖活跃区间与空闲队列。
 2. **首包裁剪与双缓冲向量化接收**：HTTP 响应头长度不固定，首包残余响应体（`head_buf[head_len..]`）须搬移至池化 4KB 倍数缓冲区并回收 `head_buf`；后续通过 `stream.read_vectored((work_buf.uninit(), (next_buf,)))` 持续填满 4KB 倍数缓冲块后提交。
 3. **集中式边缘触发落盘、批次上限与取消安全**：下载流通过 `WriteHandleGuard` 托管写入句柄并经 `push_buffer_and_maybe_wake` 推入缓冲区，单句柄积压达 `suggest_flush_size` 或块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 时在 `HandleState::Idle` / `Writing { requeued: false }` 态入队 `flush_quene` 并唤醒 `execute_forever` 分批执行 `write_vectored_all_at` 后归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `HandleState::Aborted` 闭环安全回收槽位与缓冲。
 4. **安全与协议加固约定**：`MemPool::recycle_buffer` 仅接纳 4KB 对齐且在合理容量范围内的缓冲区，防止小 `Vec` 污染池；`redirect_loop_with_cookies` 自动跳过 `1xx` 临时响应并在跨域重定向时剥离 `Authorization`/`Proxy-Authorization`/`Cookie`/`Host`；`MemoryCookieJar` 拦截跨域 Cookie Tossing、禁用 IP 后缀匹配、支持 `Expires` 与长 Path 优先排序；`sanitize_filename` 额外规避 Windows 保留设备名。

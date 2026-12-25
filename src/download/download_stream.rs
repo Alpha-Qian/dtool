@@ -119,9 +119,11 @@ impl<'a, C, D, T: TransportProvider, E, P> SharedRuntime<'a, C, D, T, E, P> {
 
 /// 单任务执行期间的区间与进度状态容器（供同一任务的多个分段协程同步协作）。
 struct SharedTaskRanges {
+    /// 当前已分配给活跃工作协程、正在下载中的区间集合（100% 为活跃区间，供二分窃取与进度推进）
     ranges: DownloadTasks,
-    /// 超出 `max_connections` 上限暂存的待领取空洞分段队列（由完成当前分段的工作协程优先认领）
-    pending_ranges: VecDeque<RangeKey>,
+    /// 超出 `max_connections` 上限暂存的纯空闲待领半开区间 `[start, end)`（不提前占用 `DownloadTasks` 槽位，
+    /// 由完成当前分段的工作协程整块认领后才注册进 `ranges` 转为活跃区间）
+    pending_ranges: VecDeque<(u64, u64)>,
     /// 记录发生磁盘写入或刷盘失败的区间 `[start, end)`，在汇总失败断点时并入未完成区间，
     /// 彻底杜绝写盘失败却因已 `advance_range` 导致断点虚报 100% 完成的数据损坏
     dirty_ranges: Vec<(u64, u64)>,
@@ -202,14 +204,19 @@ impl<'a> TaskSlotGuard<'a> {
         }
     }
 
-    fn sync_muti_connect(&self, ranges: &DownloadTasks) {
+    fn sync_muti_connect(&self, state: &SharedTaskRanges) {
         if let Some(idx) = self.index {
-            let mut segs = Slab::with_capacity(ranges.len());
-            for r in ranges.iter_ranges() {
+            let mut segs = Slab::with_capacity(state.ranges.len() + state.pending_ranges.len());
+            for r in state.ranges.iter_ranges() {
                 segs.insert(Segment {
                     remain: r.remain,
                     end: r.end,
                 });
+            }
+            for &(s, e) in &state.pending_ranges {
+                if let Some(remain) = e.checked_sub(s).and_then(std::num::NonZero::new) {
+                    segs.insert(Segment { remain, end: e });
+                }
             }
             // SAFETY: 单线程同步更新任务状态机至多连接模式。
             let slab = unsafe { &mut *self.tasks.get() };
@@ -386,11 +393,17 @@ where
     }
 }
 
-/// 从 `DownloadTasks` 与写入失败脏区间集合收集所有未完成半开区间，按起点升序排列并合并相邻/重叠区间。
-fn collect_unfinished_ranges(tasks: &DownloadTasks, dirty: &[(u64, u64)]) -> Vec<(u64, u64)> {
+/// 从活跃 `DownloadTasks`、尚未认领的空闲区间 `pending` 与写入失败脏区间集合 `dirty`
+/// 收集所有未完成半开区间，按起点升序排列并合并相邻/重叠区间。
+fn collect_unfinished_ranges(
+    tasks: &DownloadTasks,
+    pending: impl IntoIterator<Item = (u64, u64)>,
+    dirty: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
     let mut raw: Vec<(u64, u64)> = tasks
         .iter_ranges()
         .map(|r| (r.process(), r.end))
+        .chain(pending)
         .chain(dirty.iter().copied())
         .filter(|&(s, e)| s < e)
         .collect();
@@ -838,12 +851,15 @@ where
                         rt.config.min_segment_size,
                     );
                     for (ss, se) in sub_segs {
-                        if let Some(idx) = st.ranges.insert_range(ss, se) {
-                            if direct.len() < max_extra_workers {
+                        if ss >= se {
+                            continue;
+                        }
+                        if direct.len() < max_extra_workers {
+                            if let Some(idx) = st.ranges.insert_range(ss, se) {
                                 direct.push(idx);
-                            } else {
-                                st.pending_ranges.push_back(idx);
                             }
+                        } else {
+                            st.pending_ranges.push_back((ss, se));
                         }
                     }
                 }
@@ -863,7 +879,7 @@ where
         {
             // SAFETY: 单线程同步刷新 `Slab<Task>` 状态。
             let st = unsafe { &*task_state.get() };
-            task_slot.sync_muti_connect(&st.ranges);
+            task_slot.sync_muti_connect(st);
         }
 
         let workers = FuturesUnordered::new();
@@ -1021,7 +1037,7 @@ where
                                         let used = 2 + extras.len();
                                         st.multi_enabled = true;
                                         st.mode = ConnectionMode::MutiConnect(used);
-                                        task_slot.sync_muti_connect(&st.ranges);
+                                        task_slot.sync_muti_connect(st);
                                         (idx1, extras)
                                     };
 
@@ -1079,7 +1095,7 @@ where
                                             }
                                             st.multi_enabled = true;
                                             st.mode = ConnectionMode::MutiConnect(1 + jobs.len());
-                                            task_slot.sync_muti_connect(&st.ranges);
+                                            task_slot.sync_muti_connect(st);
                                             jobs
                                         };
 
@@ -1163,7 +1179,11 @@ where
             }
             let mut checkpoint = strategy.into_data();
             let st = task_state.into_inner();
-            let unfinished = collect_unfinished_ranges(&st.ranges, &st.dirty_ranges);
+            let unfinished = collect_unfinished_ranges(
+                &st.ranges,
+                st.pending_ranges.iter().copied(),
+                &st.dirty_ranges,
+            );
             let safe_prefix = if unfinished.is_empty() && matches!(err, DownloadError::Io(_)) {
                 // 兜底防御：若发生磁盘 I/O 错误但未收集到脏区间，保守回退至本次任务起点，绝不虚报 100% 完成
                 start_offset.min(file_size)
@@ -1550,12 +1570,14 @@ where
                         return Ok(());
                     }
                     let mut picked: Option<RangeKey> = None;
-                    while let Some(k) = st.pending_ranges.pop_front() {
-                        if st.ranges.remaining(k) > 0 {
+                    // 1. 优先整块认领空闲待领队列中的未分配区间，认领后才注册进活跃 `DownloadTasks`
+                    while let Some((s, e)) = st.pending_ranges.pop_front() {
+                        if let Some(k) = st.ranges.insert_range(s, e) {
                             picked = Some(k);
                             break;
                         }
                     }
+                    // 2. 空闲队列耗尽后，再从活跃 `DownloadTasks` 中二分窃取剩余量最大区间的后半段
                     if picked.is_none()
                         && let Some((split_key, _, _)) = st
                             .ranges
@@ -2758,10 +2780,27 @@ mod tests {
 
     #[test]
     fn collect_unfinished_ranges_merges_dirty_ranges_and_computes_resume_len() {
-        let tasks = DownloadTasks::new(0);
-        // 即使 DownloadTasks 中所有分段都已 advance 完毕，写盘失败的脏区间也必须保留在未完成区间中
-        let merged = collect_unfinished_ranges(&tasks, &[(8192, 16384), (0, 8192), (32768, 40960)]);
-        assert_eq!(merged, vec![(0, 16384), (32768, 40960)]);
+        let mut tasks = DownloadTasks::new(0);
+        // 活跃下载中区间 [16384, 24576)
+        let _ = tasks.insert_range(16384, 24576);
+        // 未认领空闲区间 [24576, 32768) 与 [49152, 65536)
+        let pending = [(24576, 32768), (49152, 65536)];
+        // 即使部分分段已 advance 完毕，写盘失败的脏区间与未认领空闲区间都必须保留并正确合并
+        let merged = collect_unfinished_ranges(
+            &tasks,
+            pending,
+            &[(8192, 16384), (0, 8192), (32768, 40960)],
+        );
+        assert_eq!(merged, vec![(0, 40960), (49152, 65536)]);
+
+        // 空活跃表 + 纯脏区间场景同样正确合并
+        let empty_tasks = DownloadTasks::new(0);
+        let dirty_only = collect_unfinished_ranges(
+            &empty_tasks,
+            [],
+            &[(8192, 16384), (0, 8192), (32768, 40960)],
+        );
+        assert_eq!(dirty_only, vec![(0, 16384), (32768, 40960)]);
 
         // 单偏移续传至少要求本地文件长度 >= downloaded_offset
         assert_eq!(required_resume_file_len(65536, &[], Some(131072)), 65536);

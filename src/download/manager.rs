@@ -20,7 +20,8 @@ impl RangeKey {
     }
 }
 
-/// 同一任务下所有活跃下载区间的集合。
+/// 同一任务下所有**正在下载中**的活跃区间集合（未认领的空闲空洞不进入本集合，
+/// 确保 [`Self::try_split_largest_aligned`] 仅对运行中的活跃区间执行二分窃取）。
 #[derive(Debug, Default)]
 #[allow(dead_code)]
 pub(crate) struct DownloadTasks {
