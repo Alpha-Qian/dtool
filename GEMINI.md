@@ -20,7 +20,7 @@
 - **核心依赖（`Cargo.toml`）**：
   - `compio` (`0.19`, features: `fs`, `bytes`, `net`, `time`；`macros` 仅在 `cli` feature 与 `dev-dependencies` 中启用)：完成式异步 I/O 与定时器原语（库本身不持有 `compio::runtime::Runtime`，也不调用 `spawn`）。
   - `httparse` (`1.10`) + `http` (`1.5`)：零拷贝 HTTP/1.1 响应头解析与 `Uri`/`HeaderName`/`HeaderValue` 类型。
-  - `quiche` (`0.30`) + `boring` (`5`) + Windows `schannel` (`0.1`)：HTTP/3 (QUIC) 协议引擎、与 `quiche` 共用的内置 BoringSSL TLS 层（支持 ALPN、SNI/IP SAN 校验、自定义 PEM CA、`SSL_CERT_FILE` 及系统根证书加载）。
+  - `quiche` (`0.30`) + `boring` (`5`) + Windows `schannel` (`0.1`) / `windows-sys` (`0.61`)：HTTP/3 (QUIC) 协议引擎、与 `quiche` 共用的内置 BoringSSL TLS 层（支持 ALPN、SNI/IP SAN 校验、自定义 PEM CA、`SSL_CERT_FILE` 及系统根证书加载），以及 Windows Direct I/O 原生 `WriteFileGather` IOCP 绑定。
   - `slab` (`0.4`)：固定索引对象池（替代引用计数指针，在单线程协程间用 `usize` 索引共享状态）。
   - `cookie` (`0.18`)、`smallvec` (`1.16`)、`futures` (`0.3`)、`thiserror` (`2.0`)，以及置于默认开启 `cli` feature 下的可选 `clap` (`4.6`, `derive`)——纯库调用方可使用 `default-features = false` 零 `clap` 依赖引入。
 - **版本控制**：仓库同时启用 **Jujutsu (`.jj`)** 与 **Git (`.git`)**（colocated 模式）。检查状态优先使用只读命令或 `jj status` / `jj diff`，避免执行破坏 `.jj` 快照的强制 `git reset`/`rebase`。
@@ -106,8 +106,9 @@ src/
 │   ├── freeze_vec.rs           # PinMem / PinData / PinVec：基于 std::alloc 4096 字节地址对齐的固定容量页缓冲区
 │   └── io_vector.rs            # IoVector：实现 compio::buf::IoVectoredBuf 的 O(1) 长度聚合包装
 └── write_client/               # [集中写入层] 异步聚合落盘协程
-    ├── handle_client.rs        # WriterCore、WriteHandle（持有 TaskId 与 HandleState 状态机）、HandleClient、WriteChannel、WriteHandleGuard、flush_and_close_handle
-    └── write_executer.rs       # execute_forever(Rc<ClientInner>) / execute_until_shutdown：经 TaskId 访问 Task.file 集中向量化落盘并批量归还 MemPool
+    ├── handle_client.rs        # WriterCore、WriteHandle（持有 TaskId 与 HandleState 状态机）、HandleClient、WriteChannel、WriteHandleGuard、GatherScratch 与 write_batches_and_recycle
+    ├── windows_gather.rs       # [仅 Windows] 基于 compio::driver::OpCode 的原生 WriteFileGather IOCP 分散/聚集 Direct I/O 写入（含 4 MiB 分批、FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 与 CancelIoEx 取消安全）
+    └── write_executer.rs       # execute_forever(Rc<ClientInner>) / execute_until_shutdown：经 TaskId 访问 Task.file / Task.direct_file 复用 GatherScratch 集中落盘并批量归还 MemPool
 tests/
 ├── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
 └── h2_h3_integration_test.rs   # 本地自签名 CA 端到端集成测试（BoringSSL HTTPS H1、H2 单连多流/RST/WINDOW_UPDATE/扩容、h2c、跨协议重定向、H3 QUIC、H3 回退与 CLI）
@@ -145,7 +146,7 @@ tests/
 ### 4.3 4KB（4096 字节）对齐与集中落盘不变量
 1. **区间表示与活跃/空闲分离约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。`DownloadTasks` 仅存放已分配给活跃工作协程、正在下载中的区间（`RangeKey` 通过 `generation` 防止嗅探 `shrink_end` 移除并立即复用 `Slab` 槽位导致的 ABA 误操作）；超出并发上限的未认领空洞以纯 `(u64, u64)` 暂存于 `SharedTaskRanges::pending_ranges`，由协程整块认领后才注册进 `DownloadTasks`，确保 `try_split_largest_aligned` 仅对活跃下载区间执行二分窃取，且任务状态同步与失败断点汇总均联合覆盖活跃区间与空闲队列。
 2. **首包裁剪与双缓冲向量化接收**：HTTP 响应头长度不固定，首包残余响应体（`head_buf[head_len..]`）须搬移至池化 4KB 倍数缓冲区并回收 `head_buf`；后续通过 `stream.read_vectored((work_buf.uninit(), (next_buf,)))` 持续填满 4KB 倍数缓冲块后提交。
-3. **集中式边缘触发落盘、批次上限与取消安全**：下载流通过 `WriteHandleGuard` 托管写入句柄并经 `push_buffer_and_maybe_wake` 推入缓冲区，单句柄积压达 `suggest_flush_size` 或块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 时在 `HandleState::Idle` / `Writing { requeued: false }` 态入队 `flush_quene` 并唤醒 `execute_forever` 分批执行 `write_vectored_all_at` 后归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `HandleState::Aborted` 闭环安全回收槽位与缓冲。
+3. **集中式边缘触发落盘、批次上限与取消安全**：下载流通过 `WriteHandleGuard` 托管写入句柄并经 `push_buffer_and_maybe_wake` 推入缓冲区，单句柄积压达 `suggest_flush_size` 或块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 时在 `HandleState::Idle` / `Writing { requeued: false }` 态入队 `flush_quene` 并唤醒 `execute_forever` 分批落盘并归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；其中连续 4KB 对齐页优先走 Direct I/O（Windows 下通过 `windows_gather::WriteFileGatherAt` 原生 `OpCode` 合并为单次 IOCP `WriteFileGather` 提交，单次上限 `MAX_GATHER_BYTES = 4 MiB` 并复用 `GatherScratch`，正确处理 `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` 与 `CancelIoEx`，文件系统/驱动不支持时自动降级至普通缓冲 `write_vectored_all_at`）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `HandleState::Aborted` 闭环安全回收槽位与缓冲。
 4. **安全与协议加固约定**：`MemPool::recycle_buffer` 仅接纳 4KB 对齐且在合理容量范围内的缓冲区，防止小 `Vec` 污染池；`redirect_loop_with_cookies` 自动跳过 `1xx` 临时响应并在跨域重定向时剥离 `Authorization`/`Proxy-Authorization`/`Cookie`/`Host`；`MemoryCookieJar` 拦截跨域 Cookie Tossing、禁用 IP 后缀匹配、支持 `Expires` 与长 Path 优先排序；`sanitize_filename` 额外规避 Windows 保留设备名；H1/H2/H3 与 `DefaultHeaderStrategy` 统一执行内置头强制覆盖（`Host`/`:authority`、`Connection`/逐跳头、`Range`、`If-Range` 始终强制覆盖；`CookieJar` 非空时强制覆盖 `Cookie`；显式配置 `user_agent` 时强制覆盖 `User-Agent`，未配置时允许自定义 UA）。
 
 ### 4.4 协议与状态机设计哲学

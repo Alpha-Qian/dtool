@@ -12,7 +12,7 @@ use crate::download::client::ClientInner;
 use crate::download::task::Task;
 use crate::page_alloc::MemPool;
 use crate::write_client::handle_client::{
-    HandleClient, HandleState, WriteChannel, write_batches_and_recycle,
+    GatherScratch, HandleClient, HandleState, WriteChannel, write_batches_and_recycle,
 };
 
 /// 持续运行的后台写入协程，通过持有的 `Rc<ClientInner<C, D, H>>` 与写入句柄的 `task_id`
@@ -40,6 +40,7 @@ pub(crate) async unsafe fn execute_until_shutdown(
     tasks: &UnsafeCell<Slab<Task>>,
     mem_pool: &UnsafeCell<MemPool>,
 ) {
+    let mut gather_scratch = GatherScratch::new();
     loop {
         let (mut write_quene, shutdown) = {
             // SAFETY: 单线程同步取出待刷盘队列与关闭标志，块结束即释放借用。
@@ -106,8 +107,15 @@ pub(crate) async unsafe fn execute_until_shutdown(
             // 跨越 `.await` 执行分批定位向量化写入（优先 Direct I/O）并立即归还所有缓冲区，期间不持有任何 `UnsafeCell` 引用
             // SAFETY: 单线程运行时分批落盘并回收池化缓冲。
             let res = unsafe {
-                write_batches_and_recycle(&mut file, direct_file.as_mut(), pos, bufs, mem_pool)
-                    .await
+                write_batches_and_recycle(
+                    &mut file,
+                    direct_file.as_mut(),
+                    pos,
+                    bufs,
+                    mem_pool,
+                    &mut gather_scratch,
+                )
+                .await
             };
             // 落盘完成后立刻释放局部 `File` 克隆引用，确保唤醒收尾协程前不延长文件句柄生命周期
             drop(direct_file);

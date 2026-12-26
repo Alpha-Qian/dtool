@@ -24,6 +24,55 @@ pub const DEFAULT_SUGGEST_FLUSH_SIZE: usize = 1024 * 1024;
 /// 单次定位向量化写入（`write_vectored_all_at`）允许提交的最大缓冲区数量（低于 Linux `UIO_MAXIOV = 1024`）
 pub const MAX_IOV_BUFFERS_PER_BATCH: usize = 512;
 
+/// 跨批次复用的分散/聚集写入暂存缓冲（Windows 下复用 `FILE_SEGMENT_ELEMENT` 数组，非 Windows 为零大小类型）。
+#[cfg(windows)]
+pub(crate) struct GatherScratch(
+    Vec<windows_sys::Win32::Storage::FileSystem::FILE_SEGMENT_ELEMENT>,
+);
+
+/// 跨批次复用的分散/聚集写入暂存缓冲（非 Windows 占位零大小类型）。
+#[cfg(not(windows))]
+pub(crate) struct GatherScratch;
+
+impl GatherScratch {
+    /// 创建空的暂存缓冲（零初始堆分配）。
+    #[inline]
+    pub(crate) fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self(Vec::new())
+        }
+        #[cfg(not(windows))]
+        {
+            Self
+        }
+    }
+}
+
+/// 判断 Direct I/O 落盘错误是否属于底层文件系统、虚拟盘或过滤驱动不支持场景，
+/// 命中后关闭当前批次的 Direct I/O 路由并无损重放至普通缓冲句柄。
+#[inline]
+fn is_direct_io_fallback_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        };
+        if let Some(code) = err.raw_os_error() {
+            return code == ERROR_INVALID_FUNCTION as i32
+                || code == ERROR_NOT_SUPPORTED as i32
+                || code == ERROR_INVALID_PARAMETER as i32;
+        }
+    }
+    false
+}
+
 type HandleSlab = Slab<WriteHandle>;
 
 /// 写入句柄生命周期与并发协作状态机。
@@ -359,7 +408,8 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
 ///
 /// 落盘路由策略：
 /// - 若存在 `direct_file` 且当前偏移与缓冲区均满足 4096 字节地址、偏移与长度对齐条件，
-///   优先走 Direct I/O 批量向量化写入；若底层文件系统返回 `InvalidInput`（如不支持 4KB Direct I/O），自动无缝降级至普通缓冲 `file`；
+///   优先走 Direct I/O 批量写入（Windows 上通过原生 `WriteFileGather` IOCP 合并提交，非 Windows 走 `write_vectored_all_at`）；
+///   若底层文件系统或过滤驱动不支持（如 `InvalidInput` / `Unsupported` / `ERROR_INVALID_FUNCTION`），自动无缝降级至普通缓冲 `file`；
 /// - 若单个 4KB 对齐页同时包含整页前缀与不满 4KB 的文件尾块，自动拆分为前缀 Direct I/O + 尾块普通缓冲写入（零额外拷贝，且两区间页边界严格不相交）；
 /// - 其余常规 `Vec<u8>` 或非对齐小块走普通缓冲 `file.write_vectored_all_at`。
 ///
@@ -371,6 +421,7 @@ pub(crate) async unsafe fn write_batches_and_recycle(
     start_pos: u64,
     bufs: Vec<WriteBuf>,
     mem_pool: &UnsafeCell<MemPool>,
+    #[cfg_attr(not(windows), allow(unused_variables))] gather_scratch: &mut GatherScratch,
 ) -> io::Result<()> {
     let mut cur_pos = start_pos;
     let mut direct_enabled = direct_file.is_some();
@@ -389,34 +440,70 @@ pub(crate) async unsafe fn write_batches_and_recycle(
         // 分支 A：连续 4KB 对齐整页，优先批量走 Direct I/O
         if direct_enabled && pos_aligned && peek.is_direct_io_ready() {
             let mut batch = Vec::new();
+            let mut batch_len = 0u64;
             while batch.len() < MAX_IOV_BUFFERS_PER_BATCH
                 && iter.peek().is_some_and(WriteBuf::is_direct_io_ready)
             {
-                batch.push(iter.next().unwrap());
+                let b = iter.next().unwrap();
+                batch_len += b.len() as u64;
+                batch.push(b);
             }
-            let io_vec = IoVector::new(batch);
-            let batch_len = io_vec.len() as u64;
 
-            let BufResult(res, io_vec) = direct_file
-                .as_deref_mut()
-                .expect("direct_enabled 仅在 direct_file 为 Some 时置位")
-                .write_vectored_all_at(io_vec, cur_pos)
-                .await;
+            #[cfg(windows)]
+            let (final_res, recycled_batch) = {
+                let scratch = std::mem::take(&mut gather_scratch.0);
+                let (res, batch, scratch) =
+                    crate::write_client::windows_gather::write_gather_all_at_with_scratch(
+                        direct_file
+                            .as_deref()
+                            .expect("direct_enabled 仅在 direct_file 为 Some 时置位"),
+                        batch,
+                        cur_pos,
+                        scratch,
+                    )
+                    .await;
+                gather_scratch.0 = scratch;
 
-            let (final_res, io_vec) = match res {
-                Ok(()) => (Ok(()), io_vec),
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                    // 文件系统或物理扇区不支持 4KB Direct I/O：优雅降级至普通缓冲句柄重放本批
-                    direct_enabled = false;
-                    let BufResult(fb_res, fb_vec) =
-                        file.write_vectored_all_at(io_vec, cur_pos).await;
-                    (fb_res, fb_vec)
+                match res {
+                    Ok(()) => (Ok(()), batch),
+                    Err(e) if is_direct_io_fallback_error(&e) => {
+                        // 文件系统、物理扇区或过滤驱动不支持 4KB Direct I/O / WriteFileGather：
+                        // 优雅降级至普通缓冲句柄无损重放本批
+                        direct_enabled = false;
+                        let io_vec = IoVector::with_len(batch, batch_len as usize);
+                        let BufResult(fb_res, fb_vec) =
+                            file.write_vectored_all_at(io_vec, cur_pos).await;
+                        (fb_res, fb_vec.into_buffers())
+                    }
+                    Err(e) => (Err(e), batch),
                 }
-                Err(e) => (Err(e), io_vec),
+            };
+
+            #[cfg(not(windows))]
+            let (final_res, recycled_batch) = {
+                let io_vec = IoVector::with_len(batch, batch_len as usize);
+                let BufResult(res, io_vec) = direct_file
+                    .as_deref_mut()
+                    .expect("direct_enabled 仅在 direct_file 为 Some 时置位")
+                    .write_vectored_all_at(io_vec, cur_pos)
+                    .await;
+
+                let (final_res, io_vec) = match res {
+                    Ok(()) => (Ok(()), io_vec),
+                    Err(e) if is_direct_io_fallback_error(&e) => {
+                        // 文件系统或物理扇区不支持 4KB Direct I/O：优雅降级至普通缓冲句柄重放本批
+                        direct_enabled = false;
+                        let BufResult(fb_res, fb_vec) =
+                            file.write_vectored_all_at(io_vec, cur_pos).await;
+                        (fb_res, fb_vec)
+                    }
+                    Err(e) => (Err(e), io_vec),
+                };
+                (final_res, io_vec.into_buffers())
             };
 
             // SAFETY: 无论写盘成败，先归还本批缓冲区。
-            unsafe { (&mut *mem_pool.get()).extend_write_bufs(io_vec.into_buffers()) };
+            unsafe { (&mut *mem_pool.get()).extend_write_bufs(recycled_batch) };
             if let Err(e) = final_res {
                 // SAFETY: 归还剩余未写入批次，杜绝内存池泄漏。
                 unsafe { (&mut *mem_pool.get()).extend_write_bufs(iter) };
@@ -461,7 +548,7 @@ pub(crate) async unsafe fn write_batches_and_recycle(
                     unsafe { (&mut *mem_pool.get()).recycle_aligned_page(pin) };
                     res_tail
                 }
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                Err(e) if is_direct_io_fallback_error(&e) => {
                     direct_enabled = false;
                     let BufResult(fb_res, pin) = file.write_all_at(pin, cur_pos).await;
                     // SAFETY: 单线程同步归还 4KB 对齐页。
@@ -734,6 +821,7 @@ async unsafe fn finish_flush_removed_handle(
 
     // 在不持有任何 UnsafeCell 借用的状态下执行剩余尾块的分批向量化落盘并归还缓冲
     let pos = handle.position;
+    let mut gather_scratch = GatherScratch::new();
     // SAFETY: 单线程协程分批落盘并归还缓冲区。
     unsafe {
         write_batches_and_recycle(
@@ -742,6 +830,7 @@ async unsafe fn finish_flush_removed_handle(
             pos,
             handle.vector_iobuf,
             mem_pool,
+            &mut gather_scratch,
         )
         .await
     }
