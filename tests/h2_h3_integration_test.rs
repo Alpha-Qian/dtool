@@ -1243,6 +1243,10 @@ async fn test_https_http11_tls_verification_and_multi_range() {
     assert!(matches!(report.mode, ConnectionMode::MutiConnect(n) if n >= 2));
     assert_eq!(std::fs::read(out_ok.path()).unwrap(), *payload);
     assert!(client_ok.pool_idle_buffers() >= 8);
+    assert!(
+        client_ok.pool_aligned_idle_pages() >= 1,
+        "HTTPS HTTP/1.1 多流下载应直写 MemPool 4KB 对齐页走 Direct I/O 并归还"
+    );
 
     // 3. 开启 danger_accept_invalid_certs（无需 CA）访问 localhost 成功
     let out_insecure = TempFileGuard::new("https_h1_insecure.bin");
@@ -1260,6 +1264,10 @@ async fn test_https_http11_tls_verification_and_multi_range() {
         .unwrap();
     assert_eq!(rep_ins.http_version, HttpVersion::Http11);
     assert_eq!(std::fs::read(out_insecure.path()).unwrap(), *payload);
+    assert!(
+        client_ins.pool_aligned_idle_pages() >= 1,
+        "HTTPS HTTP/1.1 下载应使用并归还 MemPool 4KB 对齐页"
+    );
 }
 
 #[compio::test]

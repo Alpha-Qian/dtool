@@ -4,6 +4,7 @@ use std::cell::UnsafeCell;
 use std::io::{self, Write as _};
 
 use compio::BufResult;
+use compio::buf::{IntoInner, IoBufMut};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http::{HeaderValue, Uri};
 use httparse::{EMPTY_HEADER, Header, Response as RawResponse, Status};
@@ -12,6 +13,7 @@ use thiserror::Error;
 use crate::headers_dsl::compiler::{DownloadCompileInput, compile_download_headers};
 use crate::headers_dsl::{CompiledHeaders, HeaderDslError, RequestHeaders, TargetProto};
 use crate::page_alloc::MemPool;
+use crate::page_alloc::io_vector::WriteBuf;
 use crate::transport::cookie_interface::CookieJar;
 use crate::write_client::handle_client::{HandleClient, WriteChannel, push_buffer_and_maybe_wake};
 
@@ -471,7 +473,7 @@ pub fn align_body_stream(
     delete_response_head(mem_pool, body_start, part_response)
 }
 
-/// 持续从流中读取满块缓冲区并推送至集中写入句柄，直至流结束（EOF）。
+/// 持续从流中直接向 `MemPool` 获取的 4KB 地址对齐内存页读取满页数据并推送至集中写入句柄（优先 Direct I/O），直至流结束（EOF）。
 ///
 /// # Safety
 /// 调用方必须保证在单线程 `compio` 运行时中调用，且无其他跨 `.await` 持有的 `UnsafeCell` 可变借用。
@@ -487,19 +489,19 @@ where
 {
     let mut total_read = 0u64;
     loop {
-        let mut buf = {
-            // SAFETY: 单线程同步从池中取出空缓冲区。
-            unsafe { (&mut *mem_pool.get()).new_buffer() }
+        let mut page = {
+            // SAFETY: 单线程同步从池中取出 4KB 地址对齐空页。
+            unsafe { (&mut *mem_pool.get()).new_aligned_page() }
         };
 
-        // 持续追加直至填满单个池化页（4KB 整数倍）或到达 EOF
-        while buf.len() < buf.capacity() {
-            let BufResult(res, b) = stream.append(buf).await;
-            buf = b;
+        // 持续直写直至填满单个 4KB 对齐页或到达 EOF
+        while !page.is_full() {
+            let BufResult(res, uninit_page) = stream.read(page.uninit()).await;
+            page = uninit_page.into_inner();
             match res {
                 Ok(0) => {
-                    total_read += buf.len() as u64;
-                    if !buf.is_empty() {
+                    total_read += page.len() as u64;
+                    if !page.is_empty() {
                         // SAFETY: 单线程同步推入尾块并释放借用。
                         unsafe {
                             push_buffer_and_maybe_wake(
@@ -507,29 +509,35 @@ where
                                 write_channel,
                                 mem_pool,
                                 handle_index,
-                                buf,
+                                WriteBuf::Aligned(page),
                             )?;
                         }
                     } else {
-                        // SAFETY: 单线程同步归还空缓冲。
-                        unsafe { (&mut *mem_pool.get()).recycle_buffer(buf) };
+                        // SAFETY: 单线程同步归还空对齐页。
+                        unsafe { (&mut *mem_pool.get()).recycle_aligned_page(page) };
                     }
                     return Ok(total_read);
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    // 错误路径先归还缓冲区再返回错误
+                    // 错误路径先归还对齐页再返回错误
                     // SAFETY: 单线程同步归还。
-                    unsafe { (&mut *mem_pool.get()).recycle_buffer(buf) };
+                    unsafe { (&mut *mem_pool.get()).recycle_aligned_page(page) };
                     return Err(e);
                 }
             }
         }
 
-        total_read += buf.len() as u64;
-        // SAFETY: 单线程同步将满页缓冲区推入写入句柄并在超阈值时唤醒写盘协程。
+        total_read += page.len() as u64;
+        // SAFETY: 单线程同步将满页 4KB 对齐缓冲推入写入句柄并在超阈值时唤醒写盘协程。
         unsafe {
-            push_buffer_and_maybe_wake(handle_client, write_channel, mem_pool, handle_index, buf)?;
+            push_buffer_and_maybe_wake(
+                handle_client,
+                write_channel,
+                mem_pool,
+                handle_index,
+                WriteBuf::Aligned(page),
+            )?;
         }
     }
 }

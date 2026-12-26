@@ -307,6 +307,10 @@ async fn test_multi_connection_4k_aligned_range_download() {
     let on_disk = std::fs::read(out.path()).unwrap();
     assert_eq!(on_disk, *payload, "多连接分段落盘文件与原始载荷必须逐字节一致");
     assert!(client.pool_idle_buffers() >= 8, "内存池缓冲区应全部归还");
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/1.1 多流下载应使用 MemPool 4KB 对齐页走 Direct I/O 并在完成后归还"
+    );
 }
 
 #[compio::test]
@@ -360,6 +364,10 @@ async fn test_sniffing_fallback_to_single_connect_on_range_rejection() {
 
     let on_disk = std::fs::read(out.path()).unwrap();
     assert_eq!(on_disk, *payload);
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/1.1 单连接回退路径应使用 MemPool 4KB 对齐页并归还"
+    );
 }
 
 #[compio::test]
@@ -414,6 +422,10 @@ async fn test_chunked_transfer_encoding_download() {
 
     let on_disk = std::fs::read(out.path()).unwrap();
     assert_eq!(on_disk, *payload);
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/1.1 chunked 路径应直接写入 MemPool 4KB 对齐页走 Direct I/O 并归还"
+    );
 }
 
 #[compio::test]
@@ -1510,6 +1522,52 @@ async fn test_custom_headers_dsl_order_case_and_builtin_force_override() {
     assert_eq!(
         captured2[0].get("cookie").map(String::as_str),
         Some("token=custom-ok")
+    );
+}
+
+#[compio::test]
+async fn test_h11_eof_unknown_length_uses_aligned_pages_and_direct_io() {
+    let payload = Arc::new(make_payload(128 * 1024 + 555, 909));
+    let p_srv = Arc::clone(&payload);
+
+    let srv = TestServer::start(move |mut stream, _req| {
+        // 无 Content-Length 且非 chunked，靠服务端关闭连接（EOF）界定响应体；
+        // 同时将前 10KB 响应体直接与响应头合并发送，覆盖首包超出单个 4KB 对齐页的场景
+        let mut first_packet = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        first_packet.extend_from_slice(&p_srv[..10 * 1024]);
+        if stream.write_all(&first_packet).is_err() {
+            return;
+        }
+        for chunk in p_srv[10 * 1024..].chunks(7000) {
+            if stream.write_all(chunk).is_err() {
+                return;
+            }
+        }
+    });
+
+    let out = TempFileGuard::new("h11_eof_direct_io.bin");
+    let (client, writer_fut) = Client::with_config(DownloadConfig {
+        max_connections: 4,
+        buffer_size: 4 * 1024,
+        pool_initial_buffers: 8,
+        suggest_flush_size: 16 * 1024,
+        ..Default::default()
+    });
+
+    let report = client
+        .run_with_writer(
+            writer_fut,
+            client.download_to_path(&srv.url("/eof.bin"), out.path()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.mode, ConnectionMode::SingleConnect);
+    assert_eq!(report.total_bytes, payload.len() as u64);
+    assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+    assert!(client.pool_idle_buffers() >= 8, "常规缓冲池应无泄漏");
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/1.1 EOF 未知长度路径应直写 MemPool 4KB 对齐页走 Direct I/O 并归还"
     );
 }
 

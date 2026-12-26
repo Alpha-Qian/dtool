@@ -7,11 +7,12 @@
 
 use std::io;
 
-use compio::buf::BufResult;
+use compio::buf::{BufResult, IntoInner, IoBufMut};
 use compio::io::{AsyncRead, AsyncReadExt};
 use smallvec::SmallVec;
 
 use crate::page_alloc::MemPool;
+use crate::page_alloc::freeze_vec::PinData;
 
 const MAX_SIZE_LINE: usize = 4 * 1024;
 const MAX_TRAILER: usize = 16 * 1024;
@@ -33,6 +34,7 @@ fn invalid(msg: &'static str) -> io::Error {
 pub struct ChunkedDecoder<R> {
     reader: R,
     buf: Vec<u8>,              // 工作缓冲区，解码前只含未解析的原始字节
+    buf_pos: usize,            // `buf` 中尚未消费的起始游标（对齐页路径避免频繁 `drain`）
     carry: SmallVec<[u8; 32]>, // 上一个块尾部残留的不完整帧字节（通常仅数字节，栈上存放零堆分配）
     state: State,
     trailers: Vec<u8>,
@@ -48,10 +50,25 @@ impl<R: AsyncRead> ChunkedDecoder<R> {
         Ok(Self {
             reader,
             buf,
+            buf_pos: 0,
             carry: SmallVec::new(),
             state: State::Size,
             trailers: Vec::new(),
         })
+    }
+
+    #[inline]
+    fn compact_buf_prefix(&mut self) {
+        if self.buf_pos > 0 {
+            if self.buf_pos >= self.buf.len() {
+                self.buf.clear();
+            } else {
+                let remain = self.buf.len() - self.buf_pos;
+                self.buf.copy_within(self.buf_pos.., 0);
+                self.buf.truncate(remain);
+            }
+            self.buf_pos = 0;
+        }
     }
 
     /// 返回一个解码后的数据块（通过同步回调 `alloc_buf` 从池中按需获取工作缓冲区，避免跨 `.await` 借用 `MemPool`）。
@@ -61,6 +78,7 @@ impl<R: AsyncRead> ChunkedDecoder<R> {
         &mut self,
         mut alloc_buf: impl FnMut() -> Vec<u8>,
     ) -> io::Result<Option<Vec<u8>>> {
+        self.compact_buf_prefix();
         loop {
             let w = self.decode_in_place()?;
             if w > 0 {
@@ -79,6 +97,277 @@ impl<R: AsyncRead> ChunkedDecoder<R> {
     /// 便捷版本：直接传入 `&mut MemPool`（适合单协程独占池场景）。
     pub async fn next_block(&mut self, pool: &mut MemPool) -> io::Result<Option<Vec<u8>>> {
         self.next_block_with(|| pool.new_buffer()).await
+    }
+
+    /// 将 chunked 响应体直接解码写入 `MemPool` 分配的 4KB 地址对齐 [`PinData`] 内存页，
+    /// 优先让底层 `AsyncRead` 直写对齐页并在页内原地剥离 chunk 帧头，尽量填满整页以供 Direct I/O 落盘。
+    ///
+    /// - 遵循 `compio` 所有权归还契约：无论成功、EOF 或出错，均通过 [`BufResult`] 原样归还 `page`；
+    /// - 返回 `Ok(0)` 表示整个 chunked 响应体（含结尾 trailer）已完整结束（或 `max_bytes == Some(0)`）。
+    pub async fn read_into_aligned_page(
+        &mut self,
+        mut page: PinData,
+        max_bytes: Option<usize>,
+    ) -> BufResult<usize, PinData> {
+        let start_len = page.len();
+        let target_len = max_bytes
+            .map_or(page.capacity(), |m| start_len.saturating_add(m).min(page.capacity()));
+        if matches!(self.state, State::Done) || page.len() >= target_len {
+            return BufResult(Ok(0), page);
+        }
+
+        if !self.carry.is_empty() {
+            self.compact_buf_prefix();
+            if self.buf.is_empty() {
+                self.buf.extend_from_slice(&self.carry);
+            } else {
+                let mut combined = Vec::with_capacity(self.carry.len() + self.buf.len());
+                combined.extend_from_slice(&self.carry);
+                combined.extend_from_slice(&self.buf);
+                self.buf = combined;
+            }
+            self.carry.clear();
+        }
+
+        loop {
+            // 1. 优先消费 `self.buf[self.buf_pos..]` 中的既有原始帧字节
+            if self.buf_pos < self.buf.len() {
+                if let Err(e) = self.decode_raw_buf_into_page(&mut page, target_len) {
+                    return BufResult(Err(e), page);
+                }
+                if self.buf_pos >= self.buf.len() {
+                    self.buf.clear();
+                    self.buf_pos = 0;
+                }
+                if page.len() >= target_len || matches!(self.state, State::Done) {
+                    break;
+                }
+            }
+
+            // 2. 热路径：无残余帧字节、允许填满整页，且处于载荷态或页尾尚有足够帧头空间时，
+            //    直接让底层 socket/TLS 写入 4KB 地址对齐 `PinData`，并在页内原地解码
+            let can_direct_read = self.buf_pos >= self.buf.len()
+                && target_len == page.capacity()
+                && (matches!(self.state, State::Data { .. }) || page.remaining_capacity() >= 128);
+
+            if can_direct_read {
+                let decoded_before = page.len();
+                let BufResult(res, uninit_page) = self.reader.read(page.uninit()).await;
+                page = uninit_page.into_inner();
+                match res {
+                    Ok(0) => {
+                        return BufResult(Err(io::ErrorKind::UnexpectedEof.into()), page);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return BufResult(Err(e), page);
+                    }
+                }
+                if let Err(e) = self.decode_page_tail_in_place(&mut page, decoded_before) {
+                    return BufResult(Err(e), page);
+                }
+                if page.len() >= target_len || matches!(self.state, State::Done) {
+                    break;
+                }
+                continue;
+            }
+
+            // 3. 帧头/Trailer 回退路径（不完整帧行或页尾仅剩极少字节需跨帧补齐对齐边界）：
+            //    向 `self.buf` 追加读取并回到步骤 1 消费
+            self.compact_buf_prefix();
+            if self.buf.capacity() == 0 {
+                self.buf.reserve(4096);
+            }
+            if self.buf.len() == self.buf.capacity() {
+                if self.buf.len() <= MAX_TRAILER {
+                    self.buf.reserve(4096);
+                } else {
+                    return BufResult(Err(invalid("buffer too small to hold chunk framing")), page);
+                }
+            }
+            let buf = std::mem::take(&mut self.buf);
+            let BufResult(res, buf) = self.reader.append(buf).await;
+            self.buf = buf;
+            match res {
+                Ok(0) => {
+                    return BufResult(Err(io::ErrorKind::UnexpectedEof.into()), page);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return BufResult(Err(e), page);
+                }
+            }
+        }
+
+        BufResult(Ok(page.len() - start_len), page)
+    }
+
+    /// 从 `self.buf[self.buf_pos..]` 解析 chunk 帧并将载荷追加写入 `page`（至多到 `target_len`）。
+    fn decode_raw_buf_into_page(&mut self, page: &mut PinData, target_len: usize) -> io::Result<()> {
+        let len = self.buf.len();
+        loop {
+            match self.state {
+                State::Done => break,
+
+                State::Size => {
+                    let Some(i) = find(&self.buf[self.buf_pos..len], b"\r\n") else {
+                        if len - self.buf_pos > MAX_SIZE_LINE {
+                            return Err(invalid("chunk size line too long"));
+                        }
+                        break;
+                    };
+                    let size = parse_chunk_size(&self.buf[self.buf_pos..self.buf_pos + i])?;
+                    self.buf_pos += i + 2;
+                    self.state = if size == 0 {
+                        State::Trailer
+                    } else {
+                        State::Data { remaining: size }
+                    };
+                }
+
+                State::Data { remaining } => {
+                    let space = target_len.saturating_sub(page.len());
+                    if space == 0 {
+                        break;
+                    }
+                    let avail = len - self.buf_pos;
+                    let n = ((avail as u64).min(remaining) as usize).min(space);
+                    if n == 0 {
+                        break;
+                    }
+                    let copied =
+                        page.try_extend_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+                    debug_assert!(copied, "载荷拷贝绝不应超出 PinData 剩余容量");
+                    self.buf_pos += n;
+                    let left = remaining - n as u64;
+                    self.state = if left == 0 {
+                        State::DataCrlf
+                    } else {
+                        State::Data { remaining: left }
+                    };
+                    if page.len() >= target_len {
+                        break;
+                    }
+                }
+
+                State::DataCrlf => {
+                    if len - self.buf_pos < 2 {
+                        break;
+                    }
+                    if &self.buf[self.buf_pos..self.buf_pos + 2] != b"\r\n" {
+                        return Err(invalid("missing CRLF after chunk data"));
+                    }
+                    self.buf_pos += 2;
+                    self.state = State::Size;
+                }
+
+                State::Trailer => {
+                    let data = &self.buf[self.buf_pos..len];
+                    if data.starts_with(b"\r\n") {
+                        self.buf_pos += 2;
+                        self.state = State::Done;
+                    } else if let Some(i) = find(data, b"\r\n\r\n") {
+                        self.trailers = data[..i + 2].to_vec();
+                        self.buf_pos += i + 4;
+                        self.state = State::Done;
+                    } else {
+                        if data.len() > MAX_TRAILER {
+                            return Err(invalid("trailer too large"));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 在 `page[decoded_before..page.len()]` 上执行原地 chunk 解码：
+    /// 载荷紧凑写回 `w`（`r == w` 时完全零拷贝），未能完整解析或位于 `Done` 之后的尾部字节转存至 `self.buf`。
+    fn decode_page_tail_in_place(
+        &mut self,
+        page: &mut PinData,
+        decoded_before: usize,
+    ) -> io::Result<()> {
+        let end = page.len();
+        let buf = page.as_mut();
+        let (mut r, mut w) = (decoded_before, decoded_before);
+
+        loop {
+            match self.state {
+                State::Done => break,
+
+                State::Size => {
+                    let Some(i) = find(&buf[r..end], b"\r\n") else {
+                        if end - r > MAX_SIZE_LINE {
+                            return Err(invalid("chunk size line too long"));
+                        }
+                        break;
+                    };
+                    let size = parse_chunk_size(&buf[r..r + i])?;
+                    r += i + 2;
+                    self.state = if size == 0 {
+                        State::Trailer
+                    } else {
+                        State::Data { remaining: size }
+                    };
+                }
+
+                State::Data { remaining } => {
+                    let n = ((end - r) as u64).min(remaining) as usize;
+                    if n == 0 {
+                        break;
+                    }
+                    if r != w {
+                        buf.copy_within(r..r + n, w);
+                    }
+                    r += n;
+                    w += n;
+                    let left = remaining - n as u64;
+                    self.state = if left == 0 {
+                        State::DataCrlf
+                    } else {
+                        State::Data { remaining: left }
+                    };
+                }
+
+                State::DataCrlf => {
+                    if end - r < 2 {
+                        break;
+                    }
+                    if &buf[r..r + 2] != b"\r\n" {
+                        return Err(invalid("missing CRLF after chunk data"));
+                    }
+                    r += 2;
+                    self.state = State::Size;
+                }
+
+                State::Trailer => {
+                    let data = &buf[r..end];
+                    if data.starts_with(b"\r\n") {
+                        r += 2;
+                        self.state = State::Done;
+                    } else if let Some(i) = find(data, b"\r\n\r\n") {
+                        self.trailers = data[..i + 2].to_vec();
+                        r += i + 4;
+                        self.state = State::Done;
+                    } else {
+                        if data.len() > MAX_TRAILER {
+                            return Err(invalid("trailer too large"));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if r < end {
+            self.buf.clear();
+            self.buf_pos = 0;
+            self.buf.extend_from_slice(&buf[r..end]);
+        }
+        page.truncate(w);
+        Ok(())
     }
 
     /// 在 `self.buf` 上原地解析。返回值 `w`：`buf[..w]` 是解码后的纯载荷数据，
@@ -208,6 +497,7 @@ impl<R: AsyncRead> ChunkedDecoder<R> {
     /// 当 `buf` 与 `carry` 均为空时直接返回原 `buf`（保留池化大容量或空 `Vec`），
     /// 避免将小容量的栈上 `carry` 转为堆上小 `Vec` 污染 `MemPool`。
     pub fn into_parts(mut self) -> (R, Vec<u8>) {
+        self.compact_buf_prefix();
         let leftover = if !self.buf.is_empty() {
             self.buf
         } else if !self.carry.is_empty() {
@@ -308,6 +598,127 @@ mod tests {
                 }
             }
             assert_eq!(leftover, b"NEXT");
+        });
+    }
+
+    /// 每次最多返回固定块大小的模拟流，覆盖大块直写与跨页帧边界拼接。
+    struct ChunkStepReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+
+    impl AsyncRead for ChunkStepReader {
+        async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
+            let cap = buf.buf_capacity();
+            if self.pos >= self.data.len() || cap == 0 {
+                return BufResult(Ok(0), buf);
+            }
+            let n = (self.data.len() - self.pos).min(cap).min(self.step);
+            let slice = buf.as_uninit();
+            for (dst, &src) in slice[..n].iter_mut().zip(&self.data[self.pos..self.pos + n]) {
+                dst.write(src);
+            }
+            self.pos += n;
+            // SAFETY: 已初始化前 `n` 字节
+            unsafe { buf.set_len(n) };
+            BufResult(Ok(n), buf)
+        }
+    }
+
+    #[test]
+    fn chunked_decoder_read_into_aligned_page_handles_trickle_boundaries_and_recycles() {
+        futures::executor::block_on(async {
+            // 1. 1 字节细流 + 扩展 + Trailer + 管线化残余 NEXT
+            let wire = b"5;ext=1\r\nHello\r\n7\r\n, World\r\n0\r\nX-Checksum: ok\r\n\r\nNEXT";
+            let reader = OneByteReader {
+                data: wire.to_vec(),
+                pos: 0,
+            };
+            let mut pool = MemPool::new_with_capacity(2, 4096);
+            let mut head_buf = pool.new_buffer();
+            head_buf.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
+            let head_len = head_buf.len();
+
+            let mut decoder = ChunkedDecoder::new(reader, head_buf, head_len).unwrap();
+            let mut out = Vec::new();
+            loop {
+                let page = pool.aligned_page_with_capacity(4096);
+                let BufResult(res, page) = decoder.read_into_aligned_page(page, None).await;
+                let n = res.unwrap();
+                if n == 0 {
+                    pool.recycle_aligned_page(page);
+                    break;
+                }
+                assert_eq!(page.as_ptr() as usize % 4096, 0);
+                out.extend_from_slice(page.as_ref());
+                pool.recycle_aligned_page(page);
+            }
+            assert_eq!(out, b"Hello, World");
+            assert_eq!(decoder.trailers(), b"X-Checksum: ok\r\n");
+            let (mut r, mut leftover) = decoder.into_parts();
+            leftover.reserve(16);
+            while r.pos < r.data.len() {
+                let BufResult(res, b) = r.append(leftover).await;
+                leftover = b;
+                if res.unwrap() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(leftover, b"NEXT");
+            assert_eq!(pool.aligned_idle_count(), 1);
+
+            // 2. 多整页 + 非对齐尾块 + 紧贴 4KB 页尾边界的混合分块直写对齐页
+            let payload: Vec<u8> = (0..(3 * 4096 + 777))
+                .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+                .collect();
+            let mut encoded = Vec::new();
+            let chunk_sizes = [4093usize, 3, 1, 2, 4096, 3000, 1200, 5000];
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            while off < payload.len() {
+                let n = chunk_sizes[idx % chunk_sizes.len()].min(payload.len() - off);
+                idx += 1;
+                encoded.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                encoded.extend_from_slice(&payload[off..off + n]);
+                encoded.extend_from_slice(b"\r\n");
+                off += n;
+            }
+            encoded.extend_from_slice(b"0\r\n\r\n");
+
+            let reader2 = ChunkStepReader {
+                data: encoded,
+                pos: 0,
+                step: 1500,
+            };
+            let mut head2 = pool.new_buffer();
+            head2.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let hlen2 = head2.len();
+            let mut decoder2 = ChunkedDecoder::new(reader2, head2, hlen2).unwrap();
+
+            let mut decoded = Vec::new();
+            let mut full_4k_pages = 0usize;
+            loop {
+                let page = pool.aligned_page_with_capacity(4096);
+                let BufResult(res, page) = decoder2.read_into_aligned_page(page, None).await;
+                let n = res.unwrap();
+                if n == 0 {
+                    pool.recycle_aligned_page(page);
+                    break;
+                }
+                assert_eq!(page.len(), n);
+                if page.is_4k_aligned_len() {
+                    full_4k_pages += 1;
+                }
+                decoded.extend_from_slice(page.as_ref());
+                pool.recycle_aligned_page(page);
+            }
+            let (_r2, leftover2) = decoder2.into_parts();
+            pool.recycle_buffer(leftover2);
+
+            assert_eq!(decoded, payload);
+            assert_eq!(full_4k_pages, 3, "前 3 块必须填满 4KB 对齐整页以走 Direct I/O");
+            assert_eq!(pool.aligned_idle_count(), 1);
         });
     }
 }

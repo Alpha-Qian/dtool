@@ -2,14 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use compio::buf::BufResult;
-use compio::io::{AsyncRead, AsyncReadExt};
+use compio::buf::{BufResult, IntoInner, IoBufMut};
+use compio::io::AsyncRead;
 
 use crate::download::error::{DownloadError, TransportError};
 use crate::download::interface::ProgressHook;
 use crate::download::result::{ConnectionMode, DownloadReport, TaskFailure, TaskInitedError};
 use crate::download::schedule::ALIGN;
 use crate::page_alloc::align_up_4k;
+use crate::page_alloc::freeze_vec::PinData;
 use crate::page_alloc::io_vector::WriteBuf;
 use crate::transport::chunk_transport::ChunkedDecoder;
 use crate::transport::client_session::ExchangeBody;
@@ -94,7 +95,8 @@ pub(super) async fn finalize_unknown_length_download(
     }
 }
 
-/// 单连接 HTTP/1.1 `Transfer-Encoding: chunked` 流式原地解码下载路径（带 4KB 聚合缓冲）。
+/// 单连接 HTTP/1.1 `Transfer-Encoding: chunked` 流式原地解码下载路径：
+/// 直接向 `MemPool` 获取的 4KB 地址对齐 [`PinData`] 内存页解码写入，优先走 Direct I/O 落盘。
 pub(super) async fn run_chunked_single_stream<C, D, T, E, P, St>(
     rt: &SharedRuntime<'_, C, D, T, E, P>,
     stream: St,
@@ -121,147 +123,94 @@ where
     let handle_index = handle_guard.index();
     let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
 
-    let mut work_buf = {
-        // SAFETY: 单线程同步取聚合写盘缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
+    let mut first_align_remain: usize = if !start_pos.is_multiple_of(ALIGN) {
+        ((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size)
+    } else {
+        0
     };
     let mut total_written = 0u64;
-    let pool_ref = &rt.client.mem_pool;
 
     loop {
-        let block_res = with_opt_timeout(
+        let page = {
+            // SAFETY: 单线程同步从池取 4KB 地址对齐内存页。
+            unsafe { (&mut *rt.client.mem_pool.get()).aligned_page_with_capacity(buf_size) }
+        };
+        let max_bytes = if first_align_remain > 0 {
+            Some(first_align_remain)
+        } else {
+            None
+        };
+
+        let read_out = with_opt_timeout(
             rt.config.read_timeout,
             "分块响应体读取",
-            decoder.next_block_with(|| {
-                // SAFETY: 仅在同步回调瞬间借用 `MemPool` 取缓冲，绝不跨越 `.await`。
-                unsafe { (&mut *pool_ref.get()).new_buffer() }
-            }),
+            decoder.read_into_aligned_page(page, max_bytes),
         )
         .await;
 
-        let next_block = match block_res {
-            Ok(Ok(opt)) => opt,
-            Ok(Err(e)) => {
-                let (_r, leftover) = decoder.into_parts();
-                {
-                    // SAFETY: 错误路径归还残余缓冲。
-                    let pool = unsafe { &mut *rt.client.mem_pool.get() };
-                    pool.recycle_buffer(leftover);
-                    pool.recycle_buffer(work_buf);
-                }
-                handle_guard.abort_and_close().await;
-                return Err(DownloadError::Transport(TransportError::Chunked(e)));
-            }
+        let BufResult(res, page) = match read_out {
+            Ok(v) => v,
             Err(timeout_err) => {
-                // SAFETY: 超时路径归还聚合缓冲并清理句柄。
-                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+                let (_r, leftover) = decoder.into_parts();
+                // SAFETY: 超时路径归还残余缓冲并清理句柄。
+                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(leftover) };
                 handle_guard.abort_and_close().await;
                 return Err(timeout_err);
             }
         };
 
-        let Some(block) = next_block else {
-            let (_r, leftover) = decoder.into_parts();
-            // SAFETY: 归还多余缓冲。
-            unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(leftover) };
-            break;
-        };
-
-        if work_buf.is_empty()
-            && block.len() >= buf_size
-            && block.len().is_multiple_of(ALIGN as usize)
-        {
-            let n = block.len() as u64;
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    block,
-                )
-            } {
+        let n = match res {
+            Ok(0) => {
                 let (_r, leftover) = decoder.into_parts();
                 {
-                    // SAFETY: 归还缓冲。
+                    // SAFETY: 归还空 4KB 对齐页与多余缓冲。
                     let pool = unsafe { &mut *rt.client.mem_pool.get() };
+                    pool.recycle_aligned_page(page);
                     pool.recycle_buffer(leftover);
-                    pool.recycle_buffer(work_buf);
+                }
+                break;
+            }
+            Ok(n) => n as u64,
+            Err(e) => {
+                let (_r, leftover) = decoder.into_parts();
+                {
+                    // SAFETY: 错误路径归还 4KB 对齐页与残余缓冲。
+                    let pool = unsafe { &mut *rt.client.mem_pool.get() };
+                    pool.recycle_aligned_page(page);
+                    pool.recycle_buffer(leftover);
                 }
                 handle_guard.abort_and_close().await;
-                return Err(DownloadError::Io(e));
+                return Err(DownloadError::Transport(TransportError::Chunked(e)));
             }
-            total_written += n;
-            report_direct_progress(rt, start_pos + total_written, None, 1);
-            continue;
-        }
+        };
 
-        let mut slice = block.as_slice();
-        while !slice.is_empty() {
-            let space = buf_size.saturating_sub(work_buf.len());
-            let take = space.min(slice.len());
-            work_buf.extend_from_slice(&slice[..take]);
-            slice = &slice[take..];
-
-            if work_buf.len() >= buf_size {
-                let to_push = std::mem::take(&mut work_buf);
-                let n = to_push.len() as u64;
-                if let Err(e) = unsafe {
-                    push_buffer_and_maybe_wake(
-                        &rt.client.writer.handles,
-                        &rt.client.writer.channel,
-                        &rt.client.mem_pool,
-                        handle_index,
-                        to_push,
-                    )
-                } {
-                    let (_r, leftover) = decoder.into_parts();
-                    {
-                        // SAFETY: 归还缓冲。
-                        let pool = unsafe { &mut *rt.client.mem_pool.get() };
-                        pool.recycle_buffer(block);
-                        pool.recycle_buffer(leftover);
-                    }
-                    handle_guard.abort_and_close().await;
-                    return Err(DownloadError::Io(e));
-                }
-                total_written += n;
-                report_direct_progress(rt, start_pos + total_written, None, 1);
-                // SAFETY: 单线程同步申请下一块聚合缓冲。
-                work_buf =
-                    unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
-            }
-        }
-        // SAFETY: 单线程同步归还解码块。
-        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(block) };
-    }
-
-    if !work_buf.is_empty() {
-        let n = work_buf.len() as u64;
         if let Err(e) = unsafe {
             push_buffer_and_maybe_wake(
                 &rt.client.writer.handles,
                 &rt.client.writer.channel,
                 &rt.client.mem_pool,
                 handle_index,
-                work_buf,
+                WriteBuf::Aligned(page),
             )
         } {
+            let (_r, leftover) = decoder.into_parts();
+            // SAFETY: 归还残余缓冲。
+            unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(leftover) };
             handle_guard.abort_and_close().await;
             return Err(DownloadError::Io(e));
         }
+        if first_align_remain > 0 {
+            first_align_remain = first_align_remain.saturating_sub(n as usize);
+        }
         total_written += n;
         report_direct_progress(rt, start_pos + total_written, None, 1);
-    } else {
-        // SAFETY: 归还空聚合缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
     }
 
     handle_guard.flush_and_close().await?;
     Ok(total_written)
 }
 
-/// 未知长度响应体下载路径（支持 H1 EOF、H2 `END_STREAM` 与 H3 `FIN`）。
+/// 未知长度响应体下载路径（支持 H1 EOF、H2 `END_STREAM` 与 H3 `FIN`，统一写入 4KB 对齐页优先走 Direct I/O）。
 pub(super) async fn run_eof_single_stream<C, D, T, E, P>(
     rt: &SharedRuntime<'_, C, D, T, E, P>,
     body: ExchangeBody<T::H1Stream>,
@@ -290,28 +239,122 @@ where
             ..
         } => {
             let mut total_written = 0u64;
-            let mut work_buf = {
-                // SAFETY: 单线程同步取缓冲并裁剪首包响应体前缀。
-                let pool = unsafe { &mut *rt.client.mem_pool.get() };
-                let mut b = pool.buffer_with_capacity_exact(buf_size);
-                if head_len < head_buf.len() {
-                    b.extend_from_slice(&head_buf[head_len..]);
-                }
-                pool.recycle_buffer(head_buf);
-                b
+            let mut first_align_target: Option<usize> = if !start_pos.is_multiple_of(ALIGN) {
+                Some(((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size))
+            } else {
+                None
             };
 
-            loop {
-                if work_buf.len() == work_buf.capacity() && !work_buf.is_empty() {
-                    let n = work_buf.len() as u64;
-                    let to_push = std::mem::take(&mut work_buf);
+            let mut work_buf: Option<PinData> = None;
+            let mut initial_slice = if head_len <= head_buf.len() {
+                &head_buf[head_len..]
+            } else {
+                &[]
+            };
+            let mut init_err: Option<DownloadError> = None;
+
+            while !initial_slice.is_empty() {
+                let wb = work_buf.get_or_insert_with(|| {
+                    // SAFETY: 单线程同步从池取 4KB 地址对齐页。
+                    unsafe { (&mut *rt.client.mem_pool.get()).aligned_page_with_capacity(buf_size) }
+                });
+                let target_cap = first_align_target.unwrap_or_else(|| wb.capacity());
+                let space = target_cap.saturating_sub(wb.len());
+                let take = space.min(initial_slice.len());
+                if take > 0 {
+                    let copied = wb.try_extend_from_slice(&initial_slice[..take]);
+                    debug_assert!(copied, "首包拷贝长度绝不应超出 PinData 剩余容量");
+                    initial_slice = &initial_slice[take..];
+                }
+                if wb.len() >= target_cap {
+                    let to_push = work_buf.take().expect("work_buf 已初始化");
+                    let n = to_push.len() as u64;
                     if let Err(e) = unsafe {
                         push_buffer_and_maybe_wake(
                             &rt.client.writer.handles,
                             &rt.client.writer.channel,
                             &rt.client.mem_pool,
                             handle_index,
-                            to_push,
+                            WriteBuf::Aligned(to_push),
+                        )
+                    } {
+                        init_err = Some(DownloadError::Io(e));
+                        break;
+                    }
+                    first_align_target = None;
+                    total_written += n;
+                    report_direct_progress(rt, start_pos + total_written, None, 1);
+                }
+            }
+
+            // SAFETY: 单线程同步归还 `head_buf`。
+            unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(head_buf) };
+
+            if let Some(e) = init_err {
+                if let Some(wb) = work_buf {
+                    // SAFETY: 归还 4KB 对齐页。
+                    unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(wb) };
+                }
+                handle_guard.abort_and_close().await;
+                return Err(e);
+            }
+
+            loop {
+                if let Some(align_target) = first_align_target
+                    && work_buf
+                        .as_ref()
+                        .is_some_and(|wb| wb.len() >= align_target)
+                {
+                    let mut to_push = work_buf.take().expect("work_buf 非空");
+                    let carry = if to_push.len() > align_target {
+                        let mut c = {
+                            // SAFETY: 单线程同步申请 4KB 对齐页承载溢出数据。
+                            unsafe {
+                                (&mut *rt.client.mem_pool.get())
+                                    .aligned_page_with_capacity(buf_size)
+                            }
+                        };
+                        let copied = c.try_extend_from_slice(&to_push.as_ref()[align_target..]);
+                        debug_assert!(copied, "溢出数据绝不应超出 PinData 容量");
+                        Some(c)
+                    } else {
+                        None
+                    };
+                    to_push.truncate(align_target);
+                    let n = to_push.len() as u64;
+                    if let Err(e) = unsafe {
+                        push_buffer_and_maybe_wake(
+                            &rt.client.writer.handles,
+                            &rt.client.writer.channel,
+                            &rt.client.mem_pool,
+                            handle_index,
+                            WriteBuf::Aligned(to_push),
+                        )
+                    } {
+                        if let Some(c) = carry {
+                            // SAFETY: 归还临时 4KB 对齐页。
+                            unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(c) };
+                        }
+                        handle_guard.abort_and_close().await;
+                        return Err(DownloadError::Io(e));
+                    }
+                    first_align_target = None;
+                    total_written += n;
+                    report_direct_progress(rt, start_pos + total_written, None, 1);
+                    work_buf = carry;
+                    continue;
+                }
+
+                if work_buf.as_ref().is_some_and(PinData::is_full) {
+                    let to_push = work_buf.take().expect("work_buf 非空");
+                    let n = to_push.len() as u64;
+                    if let Err(e) = unsafe {
+                        push_buffer_and_maybe_wake(
+                            &rt.client.writer.handles,
+                            &rt.client.writer.channel,
+                            &rt.client.mem_pool,
+                            handle_index,
+                            WriteBuf::Aligned(to_push),
                         )
                     } {
                         handle_guard.abort_and_close().await;
@@ -319,58 +362,67 @@ where
                     }
                     total_written += n;
                     report_direct_progress(rt, start_pos + total_written, None, 1);
-                    // SAFETY: 单线程同步取新缓冲。
-                    work_buf = unsafe {
-                        (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size)
-                    };
+                    continue;
                 }
+
+                let wb = work_buf.take().unwrap_or_else(|| {
+                    // SAFETY: 单线程同步取 4KB 对齐页。
+                    unsafe { (&mut *rt.client.mem_pool.get()).aligned_page_with_capacity(buf_size) }
+                });
 
                 let read_out = with_opt_timeout(
                     rt.config.read_timeout,
                     "EOF 响应体读取",
-                    stream.append(work_buf),
+                    stream.read(wb.uninit()),
                 )
                 .await;
 
-                let BufResult(res, b) = match read_out {
+                let BufResult(res, uninit_b) = match read_out {
                     Ok(v) => v,
                     Err(timeout_err) => {
                         handle_guard.abort_and_close().await;
                         return Err(timeout_err);
                     }
                 };
-                work_buf = b;
+                let wb = uninit_b.into_inner();
                 match res {
-                    Ok(0) => break,
-                    Ok(_) => {}
+                    Ok(0) => {
+                        work_buf = Some(wb);
+                        break;
+                    }
+                    Ok(_) => {
+                        work_buf = Some(wb);
+                    }
                     Err(e) => {
-                        // SAFETY: 失败前归还缓冲。
-                        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+                        // SAFETY: 失败前归还 4KB 对齐页。
+                        unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(wb) };
                         handle_guard.abort_and_close().await;
                         return Err(DownloadError::Transport(TransportError::H1(H1Error::Io(e))));
                     }
                 }
             }
 
-            if !work_buf.is_empty() {
-                let n = work_buf.len() as u64;
-                if let Err(e) = unsafe {
-                    push_buffer_and_maybe_wake(
-                        &rt.client.writer.handles,
-                        &rt.client.writer.channel,
-                        &rt.client.mem_pool,
-                        handle_index,
-                        work_buf,
-                    )
-                } {
-                    handle_guard.abort_and_close().await;
-                    return Err(DownloadError::Io(e));
+            if let Some(wb) = work_buf {
+                if !wb.is_empty() {
+                    let n = wb.len() as u64;
+                    if let Err(e) = unsafe {
+                        push_buffer_and_maybe_wake(
+                            &rt.client.writer.handles,
+                            &rt.client.writer.channel,
+                            &rt.client.mem_pool,
+                            handle_index,
+                            WriteBuf::Aligned(wb),
+                        )
+                    } {
+                        handle_guard.abort_and_close().await;
+                        return Err(DownloadError::Io(e));
+                    }
+                    total_written += n;
+                    report_direct_progress(rt, start_pos + total_written, None, 1);
+                } else {
+                    // SAFETY: 归还空 4KB 对齐页。
+                    unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(wb) };
                 }
-                total_written += n;
-                report_direct_progress(rt, start_pos + total_written, None, 1);
-            } else {
-                // SAFETY: 归还空缓冲。
-                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
             }
 
             handle_guard.flush_and_close().await?;
