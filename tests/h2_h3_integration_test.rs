@@ -1354,6 +1354,95 @@ async fn test_h2_scales_multiple_connections_on_max_concurrent_streams_limit() {
 }
 
 #[compio::test]
+async fn test_h2_max_tcp_connections_spreads_and_strictly_caps_tcp_connections() {
+    let pki = TestPki::generate();
+    let payload = Arc::new(make_payload(768 * 1024 + 513, 2006));
+
+    // 场景 1：服务端单连允许 100 并发流，客户端开启 6 流并配置 h2_max_tcp_connections = Some(3)
+    // 应主动铺开至 3 条独立 TCP+H2 连接，并将超出流复用在已有连接上，严格不超过 3 条 TCP 连接
+    let srv_spread = TestH2Server::start(
+        Some(&pki),
+        Arc::clone(&payload),
+        H2ServerOptions {
+            max_concurrent_streams: 100,
+            pace_full_stream_ms: 4,
+            ..Default::default()
+        },
+    );
+    let out_spread = TempFileGuard::new("h2_max_tcp_spread.bin");
+    let (client_spread, writer_spread) = Client::with_config(DownloadConfig {
+        max_connections: 6,
+        buffer_size: 16 * 1024,
+        pool_initial_buffers: 12,
+        suggest_flush_size: 32 * 1024,
+        min_segment_size: 64 * 1024,
+        http_version: HttpVersionPref::Http2,
+        h2_max_tcp_connections: Some(3),
+        tls: pki.tls_config(),
+        ..Default::default()
+    });
+    let rep_spread = client_spread
+        .run_with_writer(
+            writer_spread,
+            client_spread.download_to_path(
+                &format!("https://{}/spread.bin", srv_spread.addr),
+                out_spread.path(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_spread.http_version, HttpVersion::Http2);
+    assert!(matches!(rep_spread.mode, ConnectionMode::MutiConnect(n) if n >= 3));
+    assert_eq!(
+        srv_spread.stats.tcp_accepts.load(Ordering::SeqCst),
+        3,
+        "配置 h2_max_tcp_connections=Some(3) 且并发 6 流时，应精确建立 3 条 TCP 连接"
+    );
+    assert_eq!(std::fs::read(out_spread.path()).unwrap(), *payload);
+    assert!(client_spread.pool_idle_buffers() >= 12, "内存池缓冲区应无泄漏");
+
+    // 场景 2：硬上限验证——服务端单连仅允许 2 并发流，客户端并发 4 流但显式通过请求级覆盖限制为 1 条 TCP 连接
+    // 绝不新建第 2 条 TCP 连接，而是等待流槽释放平滑完成全部 4 段下载
+    let srv_cap = TestH2Server::start(
+        Some(&pki),
+        Arc::clone(&payload),
+        H2ServerOptions {
+            max_concurrent_streams: 2,
+            pace_full_stream_ms: 4,
+            ..Default::default()
+        },
+    );
+    let out_cap = TempFileGuard::new("h2_max_tcp_cap1.bin");
+    let (client_cap, writer_cap) = Client::with_config(DownloadConfig {
+        max_connections: 4,
+        buffer_size: 16 * 1024,
+        pool_initial_buffers: 8,
+        min_segment_size: 64 * 1024,
+        http_version: HttpVersionPref::Http2,
+        tls: pki.tls_config(),
+        ..Default::default()
+    });
+    let req_cap = DownloadRequest::to_file(
+        &format!("https://{}/capped.bin", srv_cap.addr),
+        out_cap.path(),
+    )
+    .unwrap()
+    .with_h2_max_tcp_connections(1);
+    let rep_cap = client_cap
+        .run_with_writer(writer_cap, client_cap.download_request(req_cap))
+        .await
+        .unwrap();
+    assert_eq!(rep_cap.http_version, HttpVersion::Http2);
+    assert_eq!(
+        srv_cap.stats.tcp_accepts.load(Ordering::SeqCst),
+        1,
+        "显式限制 h2_max_tcp_connections=1 时，即使对端并发流上限为 2 也绝不得新建第 2 条 TCP 连接"
+    );
+    assert_eq!(std::fs::read(out_cap.path()).unwrap(), *payload);
+    assert!(client_cap.pool_idle_buffers() >= 8, "内存池缓冲区应无泄漏");
+}
+
+#[compio::test]
 async fn test_h2c_prior_knowledge_103_ping_continuation_and_eof_stream() {
     let payload = Arc::new(make_payload(180 * 1024 + 555, 2004));
     let srv = TestH2Server::start(
@@ -1631,6 +1720,8 @@ async fn test_cli_binary_http2_http3_cacert_and_insecure() {
             "-n",
             "4",
             "--http2",
+            "--h2-max-tcp-connections",
+            "2",
             "--cacert",
             pki.ca_file.path().to_str().unwrap(),
             "-q",

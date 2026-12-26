@@ -97,6 +97,10 @@ pub struct CliArgs {
     )]
     pub http2: bool,
 
+    /// HTTP/2 同源最大并发 TCP 连接数（未指定时默认单连接多路复用并按对端并发流上限自动扩容）
+    #[arg(long = "h2-max-tcp-connections")]
+    pub h2_max_tcp_connections: Option<usize>,
+
     /// 优先尝试 HTTP/3（QUIC），失败时自动回退至 TCP/TLS（H2 / HTTP/1.1）
     #[arg(
         long = "http3",
@@ -192,6 +196,7 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
         read_timeout,
         use_part_file: args.resume,
         http_version: args.http_version_pref(),
+        h2_max_tcp_connections: args.h2_max_tcp_connections.map(|n| n.max(1)),
         tls: args.tls_config(),
         ..Default::default()
     };
@@ -389,6 +394,8 @@ mod tests {
             "--read-timeout",
             "20",
             "--http2",
+            "--h2-max-tcp-connections",
+            "3",
             "-k",
             "--cacert",
             "ca.pem",
@@ -401,6 +408,7 @@ mod tests {
         assert_eq!(args.connections, 4);
         assert_eq!(args.headers.len(), 2);
         assert_eq!(args.http_version_pref(), HttpVersionPref::Http2);
+        assert_eq!(args.h2_max_tcp_connections, Some(3));
         assert!(args.insecure);
         assert_eq!(args.cacert, Some(PathBuf::from("ca.pem")));
         assert!(args.quiet);

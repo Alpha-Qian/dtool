@@ -32,6 +32,8 @@ const TLS_PLAIN_CHUNK_SIZE: usize = 32 * 1024;
 pub(crate) struct H2Shared {
     proto: Box<H2Proto>,
     stream_wakers: HashMap<u32, Waker>,
+    /// 等待该连接释放并发流槽位、调整对端流上限或退出的外部调度器 Waker 列表
+    slot_waiters: Vec<Waker>,
     /// 复用的帧唤醒事件缓冲，避免每次网络收包重复分配 `Vec<ProtoWake>`
     wakes_scratch: Vec<ProtoWake>,
     driver_waker: Option<Waker>,
@@ -54,6 +56,18 @@ impl H2Shared {
 
     fn wake_all_streams(&mut self) {
         for (_, w) in self.stream_wakers.drain() {
+            w.wake();
+        }
+    }
+
+    fn register_slot_waiter(&mut self, waker: &Waker) {
+        if !self.slot_waiters.iter().any(|w| w.will_wake(waker)) {
+            self.slot_waiters.push(waker.clone());
+        }
+    }
+
+    fn wake_slot_waiters(&mut self) {
+        for w in self.slot_waiters.drain(..) {
             w.wake();
         }
     }
@@ -97,6 +111,7 @@ impl H2ClientHandle {
         let shared = Rc::new(UnsafeCell::new(H2Shared {
             proto: Box::new(H2Proto::new(config)),
             stream_wakers: HashMap::new(),
+            slot_waiters: Vec::new(),
             wakes_scratch: Vec::with_capacity(8),
             driver_waker: None,
             shutdown: false,
@@ -143,10 +158,17 @@ impl H2ClientHandle {
 
     /// 通知底层 HTTP/2 驱动协程在排空活跃流后优雅发送 `GOAWAY(NO_ERROR)` 并退出。
     pub fn request_shutdown(&self) {
-        // SAFETY: 单线程同步置位关闭标志并唤醒驱动协程。
+        // SAFETY: 单线程同步置位关闭标志并唤醒驱动与槽位等待者。
         let st = unsafe { &mut *self.shared.get() };
         st.shutdown = true;
         st.wake_driver();
+        st.wake_slot_waiters();
+    }
+
+    /// 登记一个并发流槽位等待者，在流关闭、对端调大流上限或连接退出时自动唤醒。
+    pub(crate) fn register_slot_waiter(&self, waker: &Waker) {
+        // SAFETY: 单线程同步登记 Waker，块结束释放借用。
+        unsafe { (&mut *self.shared.get()).register_slot_waiter(waker) };
     }
 
     /// 在本连接上发起一次 HTTP/2 GET 请求并返回对应的响应流句柄。
@@ -332,6 +354,7 @@ impl H2ResponseStream {
             let st = unsafe { &mut *self.shared.get() };
             st.stream_wakers.remove(&self.stream_id);
             st.proto.close_or_cancel_stream(self.stream_id);
+            st.wake_slot_waiters();
             if st.proto.has_pending_tx()
                 || ((st.shutdown || st.proto.is_closed_or_draining())
                     && st.proto.active_stream_count() == 0)
@@ -542,10 +565,17 @@ fn drain_tls_into_proto(
 fn feed_plaintext_to_proto(shared: &UnsafeCell<H2Shared>, bytes: &[u8]) -> Result<(), H2Error> {
     // SAFETY: 单线程同步喂入明文字节至 H2Proto 并复用 `wakes_scratch` 唤醒受影响的响应流，块结束即释放借用。
     let st = unsafe { &mut *shared.get() };
+    let prev_can_open = st.proto.can_open_stream();
+    let prev_draining = st.proto.is_closed_or_draining();
     let mut wakes = std::mem::take(&mut st.wakes_scratch);
     let res = st.proto.receive_bytes_into(bytes, &mut wakes);
     if res.is_ok() {
         st.apply_wakes(&wakes);
+        if st.proto.can_open_stream() != prev_can_open
+            || st.proto.is_closed_or_draining() != prev_draining
+        {
+            st.wake_slot_waiters();
+        }
     }
     wakes.clear();
     st.wakes_scratch = wakes;
@@ -553,18 +583,20 @@ fn feed_plaintext_to_proto(shared: &UnsafeCell<H2Shared>, bytes: &[u8]) -> Resul
 }
 
 fn finish_driver_with_error(shared: &UnsafeCell<H2Shared>, err: H2Error) {
-    // SAFETY: 单线程同步标记退出并通知所有等待流。
+    // SAFETY: 单线程同步标记退出并通知所有等待流与槽位等待者。
     let st = unsafe { &mut *shared.get() };
     st.proto.on_transport_closed(err);
     st.driver_exited = true;
     st.wake_all_streams();
+    st.wake_slot_waiters();
 }
 
 fn mark_driver_exited(shared: &UnsafeCell<H2Shared>) {
-    // SAFETY: 单线程同步标记正常退出并唤醒可能残留的等待流。
+    // SAFETY: 单线程同步标记正常退出并唤醒可能残留的等待流与槽位等待者。
     let st = unsafe { &mut *shared.get() };
     st.driver_exited = true;
     st.wake_all_streams();
+    st.wake_slot_waiters();
 }
 
 #[cfg(test)]
@@ -592,6 +624,7 @@ mod tests {
         let shared = UnsafeCell::new(H2Shared {
             proto: Box::new(proto),
             stream_wakers: HashMap::new(),
+            slot_waiters: Vec::new(),
             wakes_scratch: Vec::with_capacity(8),
             driver_waker: None,
             shutdown: false,

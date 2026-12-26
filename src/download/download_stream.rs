@@ -105,6 +105,7 @@ impl<'a, C, D, T: TransportProvider, E, P> SharedRuntime<'a, C, D, T, E, P> {
             drivers: self.drivers,
             error_hook: self.error_hook,
             http_version: self.config.http_version,
+            h2_max_tcp_connections: self.config.h2_max_tcp_connections,
             tls_config: &self.config.tls,
             h2_config: H2Config::default(),
             h3_config: H3Config {

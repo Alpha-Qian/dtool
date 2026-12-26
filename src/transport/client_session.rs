@@ -188,9 +188,25 @@ where
     }
 }
 
+/// 单次 HTTP/2 请求在同源连接池中的调度决策。
+pub(crate) enum H2AcquireDecision {
+    /// 复用已有健康且可开流的 H2 连接（0-RTT）
+    Reuse(H2ClientHandle),
+    /// 允许建立一条新的 H2 TCP 连接（调用方已通过 `h2_connecting` 占位）
+    DialNew,
+    /// 已达用户配置的最大 H2 TCP 连接数上限，且当前无立即可用流槽，需挂起等待
+    WaitForSlot,
+}
+
 /// 单任务级多协议连接复用池（维护同源 H2/H3 多路复用会话与 H1 Keep-Alive 空闲流）。
 pub(crate) struct TaskSessions<H1St> {
     h2_pool: Vec<(OriginKey, H2ClientHandle)>,
+    /// 各 Origin 当前正在异步建连中的 H2 TCP 连接计数（防并发分段穿透最大 TCP 连接数上限）
+    h2_connecting: Vec<(OriginKey, usize)>,
+    /// 等待 H2 建连完成或连接释放的 Waker 列表
+    h2_waiters: Vec<Waker>,
+    /// 在 `HttpVersionPref::Auto` 模式下已确认协商为 HTTP/1.1 的 Origin，避免被 H2 连接数上限约束
+    h1_confirmed_origins: Vec<OriginKey>,
     h3_pool: Vec<(OriginKey, H3ClientHandle)>,
     h1_idle: Vec<(OriginKey, H1St)>,
     /// 若本任务在某 Origin 上尝试 HTTP/3 失败并已回退，记住之以避免后续每个分段重复尝试无响应的 UDP 端口
@@ -207,24 +223,121 @@ impl<H1St> TaskSessions<H1St> {
     pub(crate) fn new() -> Self {
         Self {
             h2_pool: Vec::new(),
+            h2_connecting: Vec::new(),
+            h2_waiters: Vec::new(),
+            h1_confirmed_origins: Vec::new(),
             h3_pool: Vec::new(),
             h1_idle: Vec::new(),
             h3_fallback_origins: Vec::new(),
         }
     }
 
-    pub(crate) fn find_h2(&mut self, origin: &OriginKey) -> Option<H2ClientHandle> {
+    fn h2_connecting_count(&self, origin: &OriginKey) -> usize {
+        self.h2_connecting
+            .iter()
+            .find(|(o, _)| o == origin)
+            .map_or(0, |&(_, n)| n)
+    }
+
+    fn inc_h2_connecting(&mut self, origin: &OriginKey) {
+        if let Some((_, n)) = self.h2_connecting.iter_mut().find(|(o, _)| o == origin) {
+            *n += 1;
+        } else {
+            self.h2_connecting.push((origin.clone(), 1));
+        }
+    }
+
+    fn dec_h2_connecting(&mut self, origin: &OriginKey) {
+        if let Some(pos) = self.h2_connecting.iter().position(|(o, _)| o == origin) {
+            self.h2_connecting[pos].1 = self.h2_connecting[pos].1.saturating_sub(1);
+            if self.h2_connecting[pos].1 == 0 {
+                self.h2_connecting.swap_remove(pos);
+            }
+        }
+    }
+
+    fn register_h2_waiter(&mut self, origin: &OriginKey, waker: &Waker) {
+        if !self.h2_waiters.iter().any(|w| w.will_wake(waker)) {
+            self.h2_waiters.push(waker.clone());
+        }
+        // 同时向同源所有尚未退出的 H2 连接登记 Waker，确保流结束、SETTINGS 扩容或连接退出时即时唤醒
+        for (o, h) in &self.h2_pool {
+            if o == origin {
+                h.register_slot_waiter(waker);
+            }
+        }
+    }
+
+    fn wake_h2_waiters(&mut self) {
+        for w in self.h2_waiters.drain(..) {
+            w.wake();
+        }
+    }
+
+    /// 决定本次同源 HTTP/2 请求应复用现有连接、新建 TCP 连接（并原子占位 `h2_connecting`）还是等待槽位。
+    ///
+    /// - `max_tcp_conns == None`：默认策略，优先按最少活跃流复用健康 H2 连接，仅在全满或无连接时扩容新建；
+    /// - `max_tcp_conns == Some(limit)`（`limit >= 1`）：若存在完全空闲（0 活跃流）的健康连接则直接 0-RTT 复用；
+    ///   否则只要 `活跃连接数 + 正在建连数 < limit` 就新建独立 TCP 连接以铺满多条拥塞窗口；
+    ///   达到上限 `limit` 后按最少活跃流均衡复用已有连接，若全满或均在握手中则返回 `WaitForSlot`。
+    pub(crate) fn try_acquire_h2(
+        &mut self,
+        origin: &OriginKey,
+        max_tcp_conns: Option<usize>,
+    ) -> H2AcquireDecision {
         // 仅清理驱动已真正退出的句柄，保留处于 GOAWAY 排空期的句柄以便 `shutdown_all` 仍能通知其退出
         self.h2_pool.retain(|(_, h)| !h.is_driver_exited());
-        self.h2_pool
+
+        let best_reusable = self
+            .h2_pool
             .iter()
-            .find(|(o, h)| o == origin && h.can_open_stream())
-            .map(|(_, h)| h.clone())
+            .filter(|(o, h)| o == origin && h.can_open_stream())
+            .min_by_key(|(_, h)| h.active_stream_count())
+            .map(|(_, h)| (h.clone(), h.active_stream_count()));
+
+        match max_tcp_conns {
+            None => {
+                if let Some((handle, _)) = best_reusable {
+                    H2AcquireDecision::Reuse(handle)
+                } else {
+                    self.inc_h2_connecting(origin);
+                    H2AcquireDecision::DialNew
+                }
+            }
+            Some(limit) => {
+                let limit = limit.max(1);
+                if let Some((handle, 0)) = best_reusable {
+                    return H2AcquireDecision::Reuse(handle);
+                }
+                let live_count = self.h2_pool.iter().filter(|(o, _)| o == origin).count();
+                let total_conns = live_count.saturating_add(self.h2_connecting_count(origin));
+                if total_conns < limit {
+                    self.inc_h2_connecting(origin);
+                    H2AcquireDecision::DialNew
+                } else if let Some((handle, _)) = best_reusable {
+                    H2AcquireDecision::Reuse(handle)
+                } else {
+                    H2AcquireDecision::WaitForSlot
+                }
+            }
+        }
     }
 
     pub(crate) fn register_h2(&mut self, origin: OriginKey, handle: H2ClientHandle) {
         self.h2_pool.retain(|(_, h)| !h.is_driver_exited());
         self.h2_pool.push((origin, handle));
+        self.wake_h2_waiters();
+    }
+
+    pub(crate) fn mark_h1_confirmed(&mut self, origin: OriginKey) {
+        if !self.h1_confirmed_origins.contains(&origin) {
+            self.h1_confirmed_origins.push(origin);
+        }
+        self.wake_h2_waiters();
+    }
+
+    pub(crate) fn is_h1_confirmed(&self, origin: &OriginKey) -> bool {
+        self.h1_confirmed_origins.contains(origin)
     }
 
     pub(crate) fn find_h3(&mut self, origin: &OriginKey) -> Option<H3ClientHandle> {
@@ -271,7 +384,84 @@ impl<H1St> TaskSessions<H1St> {
             h.request_shutdown();
         }
         self.h1_idle.clear();
+        self.wake_h2_waiters();
     }
+}
+
+/// 维护单次 H2 异步建连槽位计数的取消安全 RAII 守卫。
+///
+/// 若异步建连成功且协商出 HTTP/2，须调用 [`Self::commit_h2`] 原子注册连接并释放占位；
+/// 若建连失败、协商出 HTTP/1.1 或协程被超时/外部取消，[`Drop`] 会自动归还占位并唤醒等待者。
+struct H2ConnectPermit<'a, H1St> {
+    sessions: &'a UnsafeCell<TaskSessions<H1St>>,
+    origin: OriginKey,
+    active: bool,
+}
+
+impl<'a, H1St> H2ConnectPermit<'a, H1St> {
+    fn new(sessions: &'a UnsafeCell<TaskSessions<H1St>>, origin: OriginKey) -> Self {
+        Self {
+            sessions,
+            origin,
+            active: true,
+        }
+    }
+
+    fn commit_h2(mut self, handle: H2ClientHandle) {
+        if self.active {
+            self.active = false;
+            // SAFETY: 单线程同步将新连接注册进池后再扣减在途建连计数并唤醒等待者，保持总连接数视图连续。
+            let s = unsafe { &mut *self.sessions.get() };
+            s.h2_pool.retain(|(_, h)| !h.is_driver_exited());
+            s.h2_pool.push((self.origin.clone(), handle));
+            s.dec_h2_connecting(&self.origin);
+            s.wake_h2_waiters();
+        }
+    }
+}
+
+impl<H1St> Drop for H2ConnectPermit<'_, H1St> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            // SAFETY: 单线程同步释放建连占位并唤醒等待者。
+            let s = unsafe { &mut *self.sessions.get() };
+            s.dec_h2_connecting(&self.origin);
+            s.wake_h2_waiters();
+        }
+    }
+}
+
+enum H2AcquireAction<'a, H1St> {
+    Reuse(H2ClientHandle),
+    DialWithPermit(H2ConnectPermit<'a, H1St>),
+    FallbackToH1,
+}
+
+async fn acquire_h2_or_wait<'a, H1St>(
+    sessions: &'a UnsafeCell<TaskSessions<H1St>>,
+    origin: &OriginKey,
+    max_tcp_conns: Option<usize>,
+    tcp_tls_pref: HttpVersionPref,
+) -> H2AcquireAction<'a, H1St> {
+    std::future::poll_fn(|cx| {
+        // SAFETY: 单线程同步查询/占位 H2 连接池，闭包返回前立即释放借用。
+        let s = unsafe { &mut *sessions.get() };
+        if matches!(tcp_tls_pref, HttpVersionPref::Auto) && s.is_h1_confirmed(origin) {
+            return Poll::Ready(H2AcquireAction::FallbackToH1);
+        }
+        match s.try_acquire_h2(origin, max_tcp_conns) {
+            H2AcquireDecision::Reuse(handle) => Poll::Ready(H2AcquireAction::Reuse(handle)),
+            H2AcquireDecision::DialNew => Poll::Ready(H2AcquireAction::DialWithPermit(
+                H2ConnectPermit::new(sessions, origin.clone()),
+            )),
+            H2AcquireDecision::WaitForSlot => {
+                s.register_h2_waiter(origin, cx.waker());
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 /// 协议无关的拥有式 HTTP 响应头（统一适配 HTTP/1.1、HTTP/2、HTTP/3，复用 [`ResponseMeta`] 与 [`crate::DefaultHeaderStrategy`]）。
@@ -330,6 +520,7 @@ pub(crate) struct SessionContext<'a, C, D, T: TransportProvider, E> {
     pub(crate) drivers: &'a UnsafeCell<DriverChannel<T::H2Read, T::H2Write>>,
     pub(crate) error_hook: &'a RefCell<E>,
     pub(crate) http_version: HttpVersionPref,
+    pub(crate) h2_max_tcp_connections: Option<usize>,
     pub(crate) tls_config: &'a TlsConfig,
     pub(crate) h2_config: H2Config,
     pub(crate) h3_config: H3Config,
@@ -464,41 +655,73 @@ where
         }
     }
 
-    // ---------- 路径 2：优先复用已有健康 H2 多路复用会话（0 RTT 开新流） ----------
+    // ---------- 路径 2：H2 连接池调度（按最大 TCP 连接数策略铺开独立连接或 0-RTT 均衡复用） ----------
     let tcp_tls_pref = match ctx.http_version {
         HttpVersionPref::Http3 => HttpVersionPref::Auto,
         other => other,
     };
 
-    if matches!(tcp_tls_pref, HttpVersionPref::Auto | HttpVersionPref::Http2) {
-        let pooled_h2 = {
-            // SAFETY: 单线程同步查找可开流的同源 H2 会话。
-            unsafe { (&mut *ctx.sessions.get()).find_h2(&origin) }
-        };
-        if let Some(h2_handle) = pooled_h2 {
-            match h2_handle.send_request(url, send_headers, cookie_header.as_deref(), ctx.user_agent)
+    let allow_h2_pool = matches!(tcp_tls_pref, HttpVersionPref::Http2)
+        || (matches!(tcp_tls_pref, HttpVersionPref::Auto)
+            && !unsafe { (&*ctx.sessions.get()).is_h1_confirmed(&origin) });
+
+    let mut h2_connect_permit: Option<H2ConnectPermit<'_, T::H1Stream>> = None;
+
+    if allow_h2_pool {
+        loop {
+            match acquire_h2_or_wait(
+                ctx.sessions,
+                &origin,
+                ctx.h2_max_tcp_connections,
+                tcp_tls_pref,
+            )
+            .await
             {
-                Ok(mut stream) => {
-                    let head = stream.read_headers().await?;
-                    return Ok((
-                        OwnedResponseHead {
-                            version: HttpVersion::Http2,
-                            status: head.status,
-                            headers: head.headers,
-                        },
-                        ExchangeBody::H2(stream),
-                    ));
+                H2AcquireAction::Reuse(h2_handle) => {
+                    match h2_handle.send_request(
+                        url,
+                        send_headers,
+                        cookie_header.as_deref(),
+                        ctx.user_agent,
+                    ) {
+                        Ok(mut stream) => {
+                            let head = stream.read_headers().await?;
+                            return Ok((
+                                OwnedResponseHead {
+                                    version: HttpVersion::Http2,
+                                    status: head.status,
+                                    headers: head.headers,
+                                },
+                                ExchangeBody::H2(stream),
+                            ));
+                        }
+                        Err(
+                            H2Error::MaxConcurrentStreamsReached
+                            | H2Error::ConnectionClosed
+                            | H2Error::GoAway { .. },
+                        ) => {
+                            // 竞态下该连接已满或刚收到 GOAWAY：回到调度器重新决策，严禁绕过最大连接数上限
+                            continue;
+                        }
+                        Err(e) => return Err(DownloadError::from(e)),
+                    }
                 }
-                Err(H2Error::MaxConcurrentStreamsReached | H2Error::ConnectionClosed | H2Error::GoAway { .. }) => {
-                    // 竞态下该连接已满或刚收到 GOAWAY：回落建立新 H2 连接扩容
+                H2AcquireAction::DialWithPermit(permit) => {
+                    h2_connect_permit = Some(permit);
+                    break;
                 }
-                Err(e) => return Err(DownloadError::from(e)),
+                H2AcquireAction::FallbackToH1 => {
+                    break;
+                }
             }
         }
     }
 
     // ---------- 路径 3：若允许 H1 Keep-Alive 复用且存在同源空闲 H1 流，先尝试零握手复用 ----------
-    if allow_idle_h1_reuse && tcp_tls_pref != HttpVersionPref::Http2 {
+    if h2_connect_permit.is_none()
+        && allow_idle_h1_reuse
+        && tcp_tls_pref != HttpVersionPref::Http2
+    {
         let idle_h1 = {
             // SAFETY: 单线程同步取出空闲 H1 流。
             unsafe { (&mut *ctx.sessions.get()).take_idle_h1(&origin) }
@@ -534,19 +757,25 @@ where
 
     match negotiated {
         NegotiatedTransport::H1(stream) => {
+            drop(h2_connect_permit);
+            // SAFETY: 单线程同步标记该 Origin 为 HTTP/1.1，后续并发流不再受 H2 最大 TCP 连接数约束。
+            unsafe { (&mut *ctx.sessions.get()).mark_h1_confirmed(origin.clone()) };
             Box::pin(send_over_h1_stream(ctx, url, &origin, stream, send_headers)).await
         }
         NegotiatedTransport::H2 { rx, tx, tls } => {
             let (h2_handle, h2_init) = H2ClientHandle::from_parts(rx, tx, tls, ctx.h2_config);
-            {
-                // SAFETY: 单线程同步注册新 H2 连接并提交后台驱动初始化包。
-                unsafe {
-                    (&mut *ctx.sessions.get()).register_h2(origin, h2_handle.clone());
-                    (&mut *ctx.drivers.get()).push(DriverSpawn::H2(h2_init));
-                }
-            }
             let mut stream =
                 h2_handle.send_request(url, send_headers, cookie_header.as_deref(), ctx.user_agent)?;
+            {
+                // SAFETY: 单线程同步提交后台驱动初始化包。
+                unsafe { (&mut *ctx.drivers.get()).push(DriverSpawn::H2(h2_init)) };
+            }
+            if let Some(permit) = h2_connect_permit.take() {
+                permit.commit_h2(h2_handle);
+            } else {
+                // SAFETY: 单线程同步注册新 H2 连接。
+                unsafe { (&mut *ctx.sessions.get()).register_h2(origin, h2_handle) };
+            }
             let head = stream.read_headers().await?;
             Ok((
                 OwnedResponseHead {
@@ -817,5 +1046,123 @@ pub(crate) fn recycle_exchange_body_on_discard<H1St>(
         }
         ExchangeBody::H2(stream) => drop(stream),
         ExchangeBody::H3(stream) => drop(stream),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compio::buf::{BufResult, IoBuf, IoBufMut};
+
+    struct DummyIo;
+
+    impl AsyncRead for DummyIo {
+        async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+            BufResult(Ok(0), buf)
+        }
+    }
+
+    impl AsyncWrite for DummyIo {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let len = buf.buf_len();
+            BufResult(Ok(len), buf)
+        }
+
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn dummy_h2_handle() -> H2ClientHandle {
+        let (handle, _init) = H2ClientHandle::from_parts(DummyIo, DummyIo, None, H2Config::default());
+        handle
+    }
+
+    fn test_origin() -> OriginKey {
+        OriginKey {
+            scheme: "https".to_string(),
+            host_lower: "example.com".to_string(),
+            port: 443,
+        }
+    }
+
+    #[test]
+    fn h2_pool_spreads_up_to_max_tcp_connections_and_reuses_least_loaded() {
+        let sessions = UnsafeCell::new(TaskSessions::<DummyIo>::new());
+        let origin = test_origin();
+        let uri: Uri = "https://example.com/file.bin".parse().unwrap();
+
+        // 1. 首连接建连（limit = 2）
+        let d1 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(2)) };
+        assert!(matches!(d1, H2AcquireDecision::DialNew));
+        let p1 = H2ConnectPermit::new(&sessions, origin.clone());
+        let h1 = dummy_h2_handle();
+        let s1 = h1.send_request(&uri, &[], None, None).unwrap();
+        p1.commit_h2(h1.clone());
+
+        // 2. h1 已有 1 条活跃流且总数 1 < 2 -> 应主动建第 2 条 TCP 连接
+        let d2 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(2)) };
+        assert!(matches!(d2, H2AcquireDecision::DialNew));
+        let p2 = H2ConnectPermit::new(&sessions, origin.clone());
+
+        // 3. 在第 2 条连接仍在握手中（live=1 + connecting=1 == 2）时，新流绝不突破上限，直接复用 h1
+        let d3 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(2)) };
+        let H2AcquireDecision::Reuse(h_reused) = d3 else {
+            panic!("达到上限且 h1 可开流时应复用 h1");
+        };
+        let s2 = h_reused.send_request(&uri, &[], None, None).unwrap();
+        assert_eq!(h1.active_stream_count(), 2);
+
+        // 4. 提交第 2 条连接（活跃流为 1）
+        let h2 = dummy_h2_handle();
+        let s3 = h2.send_request(&uri, &[], None, None).unwrap();
+        p2.commit_h2(h2.clone());
+        assert_eq!(h2.active_stream_count(), 1);
+
+        // 5. 此时 h1(2 流) vs h2(1 流)，且已达上限 2 -> 应按最少活跃流均衡选择 h2
+        let d4 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(2)) };
+        let H2AcquireDecision::Reuse(h_balanced) = d4 else {
+            panic!("应复用最少活跃流的连接");
+        };
+        assert_eq!(h_balanced.active_stream_count(), 1);
+        let s4 = h_balanced.send_request(&uri, &[], None, None).unwrap();
+        assert_eq!(h2.active_stream_count(), 2);
+
+        // 6. 释放 h2 的两条流使其变为空闲（0 活跃流）；即使上限放宽到 4，也应优先 0-RTT 复用空闲连接
+        drop(s3);
+        drop(s4);
+        assert_eq!(h2.active_stream_count(), 0);
+        let d5 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(4)) };
+        let H2AcquireDecision::Reuse(h_idle) = d5 else {
+            panic!("存在 0 活跃流空闲连接时应优先复用");
+        };
+        assert_eq!(h_idle.active_stream_count(), 0);
+
+        drop(s1);
+        drop(s2);
+    }
+
+    #[test]
+    fn h2_pool_waits_when_limit_reached_during_in_flight_connect_and_permit_drop_releases() {
+        let sessions = UnsafeCell::new(TaskSessions::<DummyIo>::new());
+        let origin = test_origin();
+
+        // 1. 上限为 1，首个请求拿到建连许可
+        let d1 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(1)) };
+        assert!(matches!(d1, H2AcquireDecision::DialNew));
+        let p1 = H2ConnectPermit::new(&sessions, origin.clone());
+
+        // 2. 在首个连接尚未建成时，第二个请求看到 live(0)+connecting(1) == 1，必须进入 WaitForSlot
+        let d2 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(1)) };
+        assert!(matches!(d2, H2AcquireDecision::WaitForSlot));
+
+        // 3. 若首个建连失败/取消触发 Permit Drop，计数归零，后续请求立刻重新获得 DialNew
+        drop(p1);
+        let d3 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(1)) };
+        assert!(matches!(d3, H2AcquireDecision::DialNew));
     }
 }

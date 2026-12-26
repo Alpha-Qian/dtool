@@ -62,6 +62,12 @@ pub struct DownloadConfig {
     pub use_part_file: bool,
     /// HTTP 协议版本协商偏好（默认 `Auto`：`https://` 优先 ALPN 协商 `h2`，不支持则回退 `http/1.1`）
     pub http_version: HttpVersionPref,
+    /// 单任务 HTTP/2 同源最大并发 TCP 连接数
+    ///
+    /// - `None`（默认）：单连接多路复用，仅在触达对端 `SETTINGS_MAX_CONCURRENT_STREAMS` 时按需自动扩容；
+    /// - `Some(n)`（自动下限为 `1`）：最多建立 `n` 条同源 HTTP/2 TCP 连接；当活跃连接均有在途流且总数未达 `n` 时
+    ///   主动新建 TCP 连接以获取多条独立拥塞窗口，达到上限后按最少活跃流均衡复用（全满时等待流槽释放，绝不突破上限）。
+    pub h2_max_tcp_connections: Option<usize>,
     /// TLS 安全验证与根证书配置（默认基于 `quiche` 内置 BoringSSL 与系统根证书库）
     pub tls: TlsConfig,
 }
@@ -82,6 +88,7 @@ impl Default for DownloadConfig {
             retry_initial_backoff: Duration::from_millis(200),
             use_part_file: false,
             http_version: HttpVersionPref::Auto,
+            h2_max_tcp_connections: None,
             tls: TlsConfig::default(),
         }
     }
@@ -104,6 +111,7 @@ impl DownloadConfig {
             retry_initial_backoff: self.retry_initial_backoff,
             use_part_file: self.use_part_file,
             http_version: self.http_version,
+            h2_max_tcp_connections: self.h2_max_tcp_connections.map(|n| n.max(1)),
             tls: self.tls.clone(),
         }
     }
@@ -124,6 +132,8 @@ pub struct DownloadRequest {
     pub use_part_file_override: Option<bool>,
     /// 可选覆盖 HTTP 协议版本偏好（`Auto` / `Http11` / `Http2` / `Http3` / `Http3Only`）
     pub http_version_override: Option<HttpVersionPref>,
+    /// 可选覆盖单任务 HTTP/2 同源最大并发 TCP 连接数
+    pub h2_max_tcp_connections_override: Option<usize>,
     /// 可选覆盖本次请求的 TLS 配置
     pub tls_override: Option<TlsConfig>,
 }
@@ -141,6 +151,7 @@ impl DownloadRequest {
             min_segment_size_override: None,
             use_part_file_override: None,
             http_version_override: None,
+            h2_max_tcp_connections_override: None,
             tls_override: None,
         })
     }
@@ -157,6 +168,7 @@ impl DownloadRequest {
             min_segment_size_override: None,
             use_part_file_override: None,
             http_version_override: None,
+            h2_max_tcp_connections_override: None,
             tls_override: None,
         })
     }
@@ -170,6 +182,7 @@ impl DownloadRequest {
             min_segment_size_override: None,
             use_part_file_override: None,
             http_version_override: None,
+            h2_max_tcp_connections_override: None,
             tls_override: None,
         }
     }
@@ -207,6 +220,12 @@ impl DownloadRequest {
     /// 覆盖本次任务偏好的 HTTP 协议版本（H1 / H2 / H3 / Auto）。
     pub fn with_http_version(mut self, pref: HttpVersionPref) -> Self {
         self.http_version_override = Some(pref);
+        self
+    }
+
+    /// 覆盖本次任务 HTTP/2 同源最大并发 TCP 连接数（自动下限为 `1`）。
+    pub fn with_h2_max_tcp_connections(mut self, n: usize) -> Self {
+        self.h2_max_tcp_connections_override = Some(n.max(1));
         self
     }
 
@@ -431,6 +450,9 @@ where
         }
         if let Some(pref) = req.http_version_override {
             cfg.http_version = pref;
+        }
+        if let Some(h2_max) = req.h2_max_tcp_connections_override {
+            cfg.h2_max_tcp_connections = Some(h2_max.max(1));
         }
         if let Some(tls) = req.tls_override {
             cfg.tls = tls;
