@@ -5,11 +5,12 @@ use std::io::{self, Write as _};
 
 use compio::BufResult;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use http::{HeaderName, HeaderValue, Uri};
+use http::{HeaderValue, Uri};
 use httparse::{EMPTY_HEADER, Header, Response as RawResponse, Status};
-use smallvec::SmallVec;
 use thiserror::Error;
 
+use crate::headers_dsl::compiler::{DownloadCompileInput, compile_download_headers};
+use crate::headers_dsl::{CompiledHeaders, HeaderDslError, RequestHeaders, TargetProto};
 use crate::page_alloc::MemPool;
 use crate::transport::cookie_interface::CookieJar;
 use crate::write_client::handle_client::{HandleClient, WriteChannel, push_buffer_and_maybe_wake};
@@ -38,6 +39,8 @@ pub enum H1Error {
     HeadTooLarge,
     #[error("超过最大重定向次数限制 ({0})")]
     MaxRedirect(usize),
+    #[error("请求头 DSL 编译错误: {0}")]
+    HeaderDsl(#[from] HeaderDslError),
 }
 
 /// 提取 URL 中的主机名与端口（http 默认 80，https 默认 443）。
@@ -69,26 +72,26 @@ pub(crate) fn is_same_origin(a: &Uri, b: &Uri) -> bool {
 
 // ───────────────────────── 请求 ─────────────────────────
 
-/// 向请求缓冲区追加一行 `name: value\r\n`。
-pub(crate) fn put_header(buf: &mut Vec<u8>, name: &HeaderName, value: &HeaderValue) {
-    let n = name.as_str().as_bytes();
+/// 向请求缓冲区追加一行保留原始大小写的 `name: value\r\n`。
+pub(crate) fn put_raw_header(buf: &mut Vec<u8>, name: &[u8], value: &HeaderValue) {
     let v = value.as_bytes();
 
-    buf.reserve(n.len() + v.len() + 4);
-    buf.extend_from_slice(n);
+    buf.reserve(name.len() + v.len() + 4);
+    buf.extend_from_slice(name);
     buf.extend_from_slice(b": ");
     buf.extend_from_slice(v);
     buf.extend_from_slice(b"\r\n");
 }
 
-/// 构造 HTTP/1.1 GET 请求报文（内置协议头强制覆盖：`Host`、`Connection`/逐跳头、非空 `CookieJar` 的 `Cookie` 及显式配置的 `default_user_agent`）。
+/// 构造 HTTP/1.1 GET 请求报文（基于 [`RequestHeaders`] 编译为精确线序与原始大小写；
+/// 内置协议头强制覆盖：`Host`、`Connection`/逐跳头、`Range`、`If-Range`、非空 `CookieJar` 的 `Cookie` 及显式配置的 `default_user_agent`）。
 pub(crate) fn build_request_with_cookies<C: CookieJar>(
     url: &Uri,
-    extra_headers: &[(HeaderName, HeaderValue)],
+    req_headers: &RequestHeaders,
     cookie_jar: Option<&C>,
     default_user_agent: Option<&str>,
 ) -> Result<Vec<u8>, H1Error> {
-    let authority = url.authority().ok_or(H1Error::InvalidUrl)?;
+    let _authority = url.authority().ok_or(H1Error::InvalidUrl)?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
 
     if let Some(ua) = default_user_agent
@@ -115,67 +118,33 @@ pub(crate) fn build_request_with_cookies<C: CookieJar>(
         None
     };
 
+    let compiled = compile_download_headers(DownloadCompileInput {
+        target: TargetProto::H11,
+        url,
+        req_headers,
+        jar_cookie: jar_cookie.as_deref(),
+        default_user_agent,
+        fallback_user_agent: DEFAULT_USER_AGENT,
+    })?;
+
+    let CompiledHeaders::H11 { headers } = compiled else {
+        unreachable!("TargetProto::H11 必返回 CompiledHeaders::H11");
+    };
+
     let mut req = Vec::with_capacity(256);
-    // `Host` 与 `Connection: keep-alive` 为协议内置头，始终强制覆盖自定义头
-    write!(
-        req,
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
-        authority.as_str()
-    )?;
-
-    let has_explicit_ua = default_user_agent.is_some();
-    let has_jar_cookie = jar_cookie.is_some();
-    let mut has_custom_ua = false;
-
-    for (name, value) in extra_headers {
-        let n = name.as_str();
-        // 强制覆盖并剥离 `Host` 与逐跳连接头，避免重复或破坏 HTTP/1.1 连接语义
-        if n.eq_ignore_ascii_case("host")
-            || n.eq_ignore_ascii_case("connection")
-            || n.eq_ignore_ascii_case("keep-alive")
-            || n.eq_ignore_ascii_case("proxy-connection")
-            || n.eq_ignore_ascii_case("transfer-encoding")
-            || n.eq_ignore_ascii_case("upgrade")
-            || n.eq_ignore_ascii_case("te")
-        {
-            continue;
-        }
-        if *name == http::header::USER_AGENT {
-            if has_explicit_ua {
-                continue;
-            }
-            has_custom_ua = true;
-        }
-        if *name == http::header::COOKIE && has_jar_cookie {
-            continue;
-        }
-        put_header(&mut req, name, value);
+    write!(req, "GET {path} HTTP/1.1\r\n")?;
+    for (name, value) in &headers {
+        put_raw_header(&mut req, name.as_ref(), value);
     }
-
-    if let Some(ua) = default_user_agent {
-        write!(req, "User-Agent: {ua}\r\n")?;
-    } else if !has_custom_ua {
-        write!(req, "User-Agent: {DEFAULT_USER_AGENT}\r\n")?;
-    }
-
-    if let Some(cookie_buf) = jar_cookie {
-        req.extend_from_slice(b"Cookie: ");
-        req.extend_from_slice(&cookie_buf);
-        req.extend_from_slice(b"\r\n");
-    }
-
     req.extend_from_slice(b"\r\n");
     Ok(req)
 }
 
 /// 构造不带 Cookie 注入的简易 HTTP/1.1 GET 请求报文。
-pub fn build_request(
-    url: &Uri,
-    extra_headers: &[(HeaderName, HeaderValue)],
-) -> Result<Vec<u8>, H1Error> {
+pub fn build_request(url: &Uri, req_headers: &RequestHeaders) -> Result<Vec<u8>, H1Error> {
     build_request_with_cookies::<crate::transport::cookie_interface::NoopCookie>(
         url,
-        extra_headers,
+        req_headers,
         None,
         None,
     )
@@ -185,7 +154,7 @@ pub fn build_request(
 pub async fn send_request_with_cookies<St, C>(
     stream: &mut St,
     url: &Uri,
-    extra: &[(HeaderName, HeaderValue)],
+    extra: &RequestHeaders,
     cookie_jar: Option<&C>,
     default_user_agent: Option<&str>,
 ) -> Result<(), H1Error>
@@ -203,7 +172,7 @@ where
 pub async fn send_request<St>(
     stream: &mut St,
     url: &Uri,
-    extra: &[(HeaderName, HeaderValue)],
+    extra: &RequestHeaders,
 ) -> Result<(), H1Error>
 where
     St: AsyncWrite + Unpin,
@@ -369,7 +338,7 @@ fn inspect_redirect_head<C: CookieJar>(
 pub async fn redirect_loop_with_cookies<'head, 'buf, St, C, E>(
     mut url: Uri,
     mut dial: impl AsyncFnMut(Uri) -> Result<St, E>,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
     cookie_jar: &UnsafeCell<C>,
     default_user_agent: Option<&str>,
     headers: &'head mut [Header<'buf>],
@@ -392,18 +361,9 @@ where
         // 同步从 CookieJar 构造请求报文，确保绝不跨越 `.await` 持有 `UnsafeCell` 借用；
         // 发生跨域重定向后自动剥离敏感鉴权头（Authorization / Proxy-Authorization / Cookie / Host）
         let req = {
-            let filtered: SmallVec<[(HeaderName, HeaderValue); 8]>;
-            let effective_headers: &[(HeaderName, HeaderValue)] = if crossed_origin {
-                filtered = send_headers
-                    .iter()
-                    .filter(|(name, _)| {
-                        *name != http::header::AUTHORIZATION
-                            && *name != http::header::PROXY_AUTHORIZATION
-                            && *name != http::header::COOKIE
-                            && *name != http::header::HOST
-                    })
-                    .cloned()
-                    .collect();
+            let filtered;
+            let effective_headers: &RequestHeaders = if crossed_origin {
+                filtered = send_headers.without_cross_origin_sensitive_headers();
                 &filtered
             } else {
                 send_headers
@@ -459,7 +419,7 @@ where
 pub async fn redirect_loop<'head, 'buf, St>(
     url: Uri,
     dns_socket: impl AsyncFnMut(Uri) -> Result<St, io::Error>,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
     headers: &'head mut [Header<'buf>],
     buffer: &'buf mut Vec<u8>,
     max_redirect: usize,
@@ -607,6 +567,9 @@ mod tests {
 
     #[test]
     fn build_request_enforces_builtin_overrides_and_rejects_control_chars() {
+        use crate::headers_dsl::dsl::{custom, inner};
+        use crate::headers_dsl::{HeaderPlan, InnerHeader};
+
         let u1: Uri = "http://example.com:8080/a".parse().unwrap();
         let u2: Uri = "http://EXAMPLE.COM:8080/b".parse().unwrap();
         let u3: Uri = "http://cdn.example.com/b".parse().unwrap();
@@ -614,16 +577,22 @@ mod tests {
         assert!(!is_same_origin(&u1, &u3));
 
         // 1. 内置 Host 与 Connection/逐跳头必须强制覆盖自定义头；未配置 default_user_agent 时允许自定义 UA；
-        //    无 CookieJar 值时保留自定义 Cookie
-        let custom = vec![
-            (http::header::HOST, HeaderValue::from_static("evil.example.com")),
-            (http::header::CONNECTION, HeaderValue::from_static("close")),
-            (http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked")),
-            (http::header::USER_AGENT, HeaderValue::from_static("CustomUA/1.0")),
-            (http::header::COOKIE, HeaderValue::from_static("custom=1")),
-            (HeaderName::from_static("x-custom"), HeaderValue::from_static("ok")),
-        ];
-        let raw = build_request(&u1, &custom).unwrap();
+        //    无 CookieJar 值时保留自定义 Cookie，且 H11 保留自定义头原始大小写与线序
+        let plan = HeaderPlan::builder()
+            .slots([
+                inner(InnerHeader::Host),
+                inner(InnerHeader::Connection),
+                custom("Host", "evil.example.com"),
+                custom("Connection", "close"),
+                custom("Transfer-Encoding", "chunked"),
+                custom("User-Agent", "CustomUA/1.0"),
+                custom("Cookie", "custom=1"),
+                custom("X-Custom-Case", "ok"),
+                inner(InnerHeader::RemainingInner),
+            ])
+            .build();
+        let req_headers = RequestHeaders::from_plan(plan);
+        let raw = build_request(&u1, &req_headers).unwrap();
         let text = String::from_utf8(raw).unwrap();
         let host_lines: Vec<&str> = text
             .lines()
@@ -636,15 +605,16 @@ mod tests {
             .collect();
         assert_eq!(conn_lines, vec!["Connection: keep-alive"]);
         assert!(!text.to_ascii_lowercase().contains("transfer-encoding:"));
-        assert!(text.contains("user-agent: CustomUA/1.0\r\n"));
-        assert!(text.contains("cookie: custom=1\r\n"));
-        assert!(text.contains("x-custom: ok\r\n"));
+        assert!(text.contains("User-Agent: CustomUA/1.0\r\n"));
+        assert!(text.contains("Cookie: custom=1\r\n"));
+        assert!(text.contains("X-Custom-Case: ok\r\n"));
 
         // 2. 显式配置 default_user_agent 且 CookieJar 有值时，必须强制覆盖自定义 UA 与 Cookie
         let mut jar = crate::transport::cookie_interface::MemoryCookieJar::new();
         jar.set_cookie(&u1, b"session=from-jar; Path=/").unwrap();
         let raw_override =
-            build_request_with_cookies(&u1, &custom, Some(&jar), Some("ExplicitUA/2.0")).unwrap();
+            build_request_with_cookies(&u1, &req_headers, Some(&jar), Some("ExplicitUA/2.0"))
+                .unwrap();
         let text_override = String::from_utf8(raw_override).unwrap();
         let ua_lines: Vec<&str> = text_override
             .lines()
@@ -658,9 +628,10 @@ mod tests {
         assert_eq!(cookie_lines, vec!["Cookie: session=from-jar"]);
 
         // 3. 含 CRLF 或 NUL 的 User-Agent 必须拒绝以防止请求头注入
+        let empty_req = RequestHeaders::default();
         let err = build_request_with_cookies::<crate::transport::cookie_interface::NoopCookie>(
             &u1,
-            &[],
+            &empty_req,
             None,
             Some("evil\r\nX-Injected: 1"),
         )

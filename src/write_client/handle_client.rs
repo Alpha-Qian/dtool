@@ -8,14 +8,14 @@ use std::cell::UnsafeCell;
 use std::io;
 use std::task::{Poll, Waker};
 
-use compio::buf::BufResult;
+use compio::buf::{BufResult, IntoInner, IoBuf};
 use compio::fs::File;
 use compio::io::AsyncWriteAtExt;
 use slab::Slab;
 
 use crate::download::task::Task;
-use crate::page_alloc::MemPool;
-use crate::page_alloc::io_vector::IoVector;
+use crate::page_alloc::io_vector::{IoVector, WriteBuf};
+use crate::page_alloc::{MemPool, PAGE_SIZE};
 use crate::utils::type_alias::{HandleIndex, TaskId};
 
 /// 默认单句柄建议刷盘阈值（1MB）
@@ -58,8 +58,8 @@ pub struct WriteHandle {
     pub(crate) position: u64,
     /// 当前 `vector_iobuf` 中累计待写入字节数
     pub(crate) total_len: usize,
-    /// 可直接用于向量化写入的缓冲区队列
-    pub(crate) vector_iobuf: Vec<Vec<u8>>,
+    /// 可直接用于向量化写入的缓冲区队列（支持普通 `Vec<u8>` 与 4KB 对齐 `PinData`）
+    pub(crate) vector_iobuf: Vec<WriteBuf>,
     /// 句柄生命周期与并发协作状态机
     pub(crate) state: HandleState,
 }
@@ -127,8 +127,17 @@ impl HandleClient {
         self.handlers.insert(val)
     }
 
-    /// 向指定写入句柄追加一个缓冲区，并更新全局积压统计。
+    /// 向指定写入句柄追加一个常规缓冲区，并更新全局积压统计。
     pub fn push_buffer(&mut self, handle_index: HandleIndex, buffer: Vec<u8>) -> io::Result<usize> {
+        self.push_write_buf(handle_index, WriteBuf::Vec(buffer))
+    }
+
+    /// 向指定写入句柄追加一个统一写入缓冲区（支持普通 `Vec<u8>` 与 4KB 地址对齐 `PinData`）。
+    pub(crate) fn push_write_buf(
+        &mut self,
+        handle_index: HandleIndex,
+        buffer: WriteBuf,
+    ) -> io::Result<usize> {
         let handle = &mut self.handlers[handle_index];
         if matches!(handle.state, HandleState::Poisoned) {
             return Err(io::Error::new(
@@ -152,7 +161,11 @@ impl HandleClient {
     }
 
     /// 取出指定句柄当前所有待写入缓冲区，同时推进偏移与统计。
-    pub fn take_vec_iobuf(&mut self, handle_index: HandleIndex) -> (u64, Vec<Vec<u8>>, usize) {
+    #[allow(dead_code)]
+    pub(crate) fn take_vec_iobuf(
+        &mut self,
+        handle_index: HandleIndex,
+    ) -> (u64, Vec<WriteBuf>, usize) {
         let handle = &mut self.handlers[handle_index];
         let pos = handle.position;
         let len = handle.total_len;
@@ -239,13 +252,13 @@ impl WriteHandle {
     }
 
     /// 推入一个非空缓冲区。
-    pub(crate) fn push_buffer(&mut self, buf: Vec<u8>) {
+    pub(crate) fn push_buffer(&mut self, buf: WriteBuf) {
         self.total_len += buf.len();
         self.vector_iobuf.push(buf);
     }
 
     /// 原子推进文件偏移并取出当前累积的缓冲区列表。
-    pub(crate) fn write_advance(&mut self) -> Vec<Vec<u8>> {
+    pub(crate) fn write_advance(&mut self) -> Vec<WriteBuf> {
         self.position += self.total_len as u64;
         self.total_len = 0;
         std::mem::take(&mut self.vector_iobuf)
@@ -275,11 +288,12 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     channel: &UnsafeCell<WriteChannel>,
     mem_pool: &UnsafeCell<MemPool>,
     handle_index: HandleIndex,
-    buf: Vec<u8>,
+    buf: impl Into<WriteBuf>,
 ) -> io::Result<()> {
+    let buf = buf.into();
     if buf.is_empty() {
         // SAFETY: 单线程同步归还空缓冲区。
-        unsafe { (&mut *mem_pool.get()).recycle_buffer(buf) };
+        unsafe { (&mut *mem_pool.get()).recycle_write_buf(buf) };
         return Ok(());
     }
 
@@ -290,7 +304,7 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     let handle = &mut hc.handlers[handle_index];
     if matches!(handle.state, HandleState::Poisoned) {
         // SAFETY: `mem_pool` 与 `handles`/`channel` 指向不同对象。
-        unsafe { (&mut *mem_pool.get()).recycle_buffer(buf) };
+        unsafe { (&mut *mem_pool.get()).recycle_write_buf(buf) };
         return Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "写入句柄已处于不可恢复的错误状态",
@@ -305,8 +319,8 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
         hc.total_len = hc.total_len.saturating_sub(stale_len);
         // SAFETY: `mem_pool` 与 `handles`/`channel` 指向不同对象。
         let pool = unsafe { &mut *mem_pool.get() };
-        pool.extend(stale_bufs);
-        pool.recycle_buffer(buf);
+        pool.extend_write_bufs(stale_bufs);
+        pool.recycle_write_buf(buf);
         return Err(err);
     }
 
@@ -343,42 +357,173 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
 
 /// 将缓冲区列表按 [`MAX_IOV_BUFFERS_PER_BATCH`] 分批执行定位向量化落盘，并在每批完成或失败后立即归还 [`MemPool`]。
 ///
+/// 落盘路由策略：
+/// - 若存在 `direct_file` 且当前偏移与缓冲区均满足 4096 字节地址、偏移与长度对齐条件，
+///   优先走 Direct I/O 批量向量化写入；若底层文件系统返回 `InvalidInput`（如不支持 4KB Direct I/O），自动无缝降级至普通缓冲 `file`；
+/// - 若单个 4KB 对齐页同时包含整页前缀与不满 4KB 的文件尾块，自动拆分为前缀 Direct I/O + 尾块普通缓冲写入（零额外拷贝，且两区间页边界严格不相交）；
+/// - 其余常规 `Vec<u8>` 或非对齐小块走普通缓冲 `file.write_vectored_all_at`。
+///
 /// # Safety
 /// 调用方必须保证在单线程 `compio` 协程中执行，且跨 `.await` 期间不持有对 `mem_pool` 的借用。
 pub(crate) async unsafe fn write_batches_and_recycle(
     file: &mut File,
+    mut direct_file: Option<&mut File>,
     start_pos: u64,
-    mut bufs: Vec<Vec<u8>>,
+    bufs: Vec<WriteBuf>,
     mem_pool: &UnsafeCell<MemPool>,
 ) -> io::Result<()> {
     let mut cur_pos = start_pos;
-    while !bufs.is_empty() {
-        let rest = if bufs.len() > MAX_IOV_BUFFERS_PER_BATCH {
-            bufs.split_off(MAX_IOV_BUFFERS_PER_BATCH)
-        } else {
-            Vec::new()
-        };
-        let io_vec = IoVector::new(bufs);
-        let batch_len = io_vec.len() as u64;
-        if batch_len == 0 {
+    let mut direct_enabled = direct_file.is_some();
+    let mut iter = bufs.into_iter().peekable();
+
+    while let Some(peek) = iter.peek() {
+        if peek.is_empty() {
+            let empty = iter.next().unwrap();
             // SAFETY: 单线程同步归还空缓冲区。
-            unsafe { (&mut *mem_pool.get()).extend(io_vec.into_buffers()) };
-            bufs = rest;
+            unsafe { (&mut *mem_pool.get()).recycle_write_buf(empty) };
             continue;
         }
+
+        let pos_aligned = cur_pos.is_multiple_of(PAGE_SIZE as u64);
+
+        // 分支 A：连续 4KB 对齐整页，优先批量走 Direct I/O
+        if direct_enabled && pos_aligned && peek.is_direct_io_ready() {
+            let mut batch = Vec::new();
+            while batch.len() < MAX_IOV_BUFFERS_PER_BATCH
+                && iter.peek().is_some_and(WriteBuf::is_direct_io_ready)
+            {
+                batch.push(iter.next().unwrap());
+            }
+            let io_vec = IoVector::new(batch);
+            let batch_len = io_vec.len() as u64;
+
+            let BufResult(res, io_vec) = direct_file
+                .as_deref_mut()
+                .expect("direct_enabled 仅在 direct_file 为 Some 时置位")
+                .write_vectored_all_at(io_vec, cur_pos)
+                .await;
+
+            let (final_res, io_vec) = match res {
+                Ok(()) => (Ok(()), io_vec),
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    // 文件系统或物理扇区不支持 4KB Direct I/O：优雅降级至普通缓冲句柄重放本批
+                    direct_enabled = false;
+                    let BufResult(fb_res, fb_vec) =
+                        file.write_vectored_all_at(io_vec, cur_pos).await;
+                    (fb_res, fb_vec)
+                }
+                Err(e) => (Err(e), io_vec),
+            };
+
+            // SAFETY: 无论写盘成败，先归还本批缓冲区。
+            unsafe { (&mut *mem_pool.get()).extend_write_bufs(io_vec.into_buffers()) };
+            if let Err(e) = final_res {
+                // SAFETY: 归还剩余未写入批次，杜绝内存池泄漏。
+                unsafe { (&mut *mem_pool.get()).extend_write_bufs(iter) };
+                return Err(e);
+            }
+            cur_pos += batch_len;
+            continue;
+        }
+
+        // 分支 B：单个 4KB 对齐页包含 `>= 4096` 整页前缀 + 非 4KB 尾块，拆分为前缀 Direct I/O + 尾块普通写入（零拷贝）
+        if direct_enabled
+            && pos_aligned
+            && matches!(
+                peek,
+                WriteBuf::Aligned(p)
+                    if p.len() > PAGE_SIZE && !p.len().is_multiple_of(PAGE_SIZE)
+            )
+        {
+            let WriteBuf::Aligned(pin) = iter.next().unwrap() else {
+                unreachable!()
+            };
+            let total_len = pin.len();
+            let aligned_len = total_len & !(PAGE_SIZE - 1);
+
+            let BufResult(res_head, slice_head) = direct_file
+                .as_deref_mut()
+                .expect("direct_enabled 仅在 direct_file 为 Some 时置位")
+                .write_all_at(pin.slice(..aligned_len), cur_pos)
+                .await;
+            let pin = slice_head.into_inner();
+
+            let final_res = match res_head {
+                Ok(()) => {
+                    let BufResult(res_tail, slice_tail) = file
+                        .write_all_at(
+                            pin.slice(aligned_len..total_len),
+                            cur_pos + aligned_len as u64,
+                        )
+                        .await;
+                    let pin = slice_tail.into_inner();
+                    // SAFETY: 单线程同步归还 4KB 对齐页。
+                    unsafe { (&mut *mem_pool.get()).recycle_aligned_page(pin) };
+                    res_tail
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    direct_enabled = false;
+                    let BufResult(fb_res, pin) = file.write_all_at(pin, cur_pos).await;
+                    // SAFETY: 单线程同步归还 4KB 对齐页。
+                    unsafe { (&mut *mem_pool.get()).recycle_aligned_page(pin) };
+                    fb_res
+                }
+                Err(e) => {
+                    // SAFETY: 单线程同步归还 4KB 对齐页。
+                    unsafe { (&mut *mem_pool.get()).recycle_aligned_page(pin) };
+                    Err(e)
+                }
+            };
+
+            if let Err(e) = final_res {
+                // SAFETY: 归还剩余未写入批次。
+                unsafe { (&mut *mem_pool.get()).extend_write_bufs(iter) };
+                return Err(e);
+            }
+            cur_pos += total_len as u64;
+            continue;
+        }
+
+        // 分支 C：普通缓冲向量化写入（一旦下一偏移回到 4KB 对齐且下一块可走 Direct I/O，立即切回）
+        let mut batch = Vec::new();
+        let mut batch_len = 0u64;
+        while batch.len() < MAX_IOV_BUFFERS_PER_BATCH {
+            let Some(next) = iter.peek() else {
+                break;
+            };
+            if next.is_empty() {
+                let empty = iter.next().unwrap();
+                // SAFETY: 单线程同步归还空缓冲。
+                unsafe { (&mut *mem_pool.get()).recycle_write_buf(empty) };
+                continue;
+            }
+            if !batch.is_empty()
+                && direct_enabled
+                && (cur_pos + batch_len).is_multiple_of(PAGE_SIZE as u64)
+                && matches!(next, WriteBuf::Aligned(p) if p.len() >= PAGE_SIZE)
+            {
+                break;
+            }
+            let b = iter.next().unwrap();
+            batch_len += b.len() as u64;
+            batch.push(b);
+        }
+
+        if batch.is_empty() {
+            continue;
+        }
+        let io_vec = IoVector::with_len(batch, batch_len as usize);
         let BufResult(res, io_vec) = file.write_vectored_all_at(io_vec, cur_pos).await;
-        // 无论写盘成败，先归还本批缓冲区
-        // SAFETY: 单线程同步归还缓冲区到内存池。
-        unsafe { (&mut *mem_pool.get()).extend(io_vec.into_buffers()) };
+        // SAFETY: 无论写盘成败，先归还本批缓冲区。
+        unsafe { (&mut *mem_pool.get()).extend_write_bufs(io_vec.into_buffers()) };
         if let Err(e) = res {
-            // 若发生写盘错误，同样将剩余未写入的批次全部归还内存池，杜绝池泄漏
-            // SAFETY: 单线程同步归还剩余缓冲区。
-            unsafe { (&mut *mem_pool.get()).extend(rest) };
+            // SAFETY: 归还剩余未写入批次，杜绝内存池泄漏。
+            unsafe { (&mut *mem_pool.get()).extend_write_bufs(iter) };
             return Err(e);
         }
         cur_pos += batch_len;
-        bufs = rest;
     }
+
     Ok(())
 }
 
@@ -452,7 +597,7 @@ impl<'a> WriteHandleGuard<'a> {
 
         if let Some(handle) = removed {
             // SAFETY: 单线程同步归还缓冲区。
-            unsafe { (&mut *self.mem_pool.get()).extend(handle.vector_iobuf) };
+            unsafe { (&mut *self.mem_pool.get()).extend_write_bufs(handle.vector_iobuf) };
         }
     }
 }
@@ -475,7 +620,7 @@ impl Drop for WriteHandleGuard<'_> {
                 let dead = hc.handlers.remove(self.handle_index);
                 hc.total_len = hc.total_len.saturating_sub(dead.total_len);
                 // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还缓冲区。
-                unsafe { (&mut *self.mem_pool.get()).extend(dead.vector_iobuf) };
+                unsafe { (&mut *self.mem_pool.get()).extend_write_bufs(dead.vector_iobuf) };
             }
             HandleState::Writing { .. } | HandleState::Closing(_) | HandleState::Aborted => {
                 // 后台协程正在对该句柄执行在途写入：转为 `Aborted` 交由后台写完后移除并回收缓冲
@@ -553,12 +698,12 @@ async unsafe fn finish_flush_removed_handle(
     match handle.state {
         HandleState::Failed(err) => {
             // SAFETY: 单线程同步归还残留缓冲区。
-            unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+            unsafe { (&mut *mem_pool.get()).extend_write_bufs(handle.vector_iobuf) };
             return Err(err);
         }
         HandleState::Poisoned => {
             // SAFETY: 单线程同步归还残留缓冲区。
-            unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+            unsafe { (&mut *mem_pool.get()).extend_write_bufs(handle.vector_iobuf) };
             return Ok(());
         }
         _ => {}
@@ -566,19 +711,19 @@ async unsafe fn finish_flush_removed_handle(
 
     if handle.total_len == 0 || handle.vector_iobuf.is_empty() {
         // SAFETY: 单线程同步归还可能存在的空缓冲区。
-        unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+        unsafe { (&mut *mem_pool.get()).extend_write_bufs(handle.vector_iobuf) };
         return Ok(());
     }
 
-    // 同步通过 `task_id` 从 `Slab<Task>` 获取目标 `File` 并立即释放 `UnsafeCell` 借用
-    let mut file = {
+    // 同步通过 `task_id` 从 `Slab<Task>` 获取目标 `File` 与可选 Direct I/O `File`，立即释放 `UnsafeCell` 借用
+    let (mut file, mut direct_file) = {
         // SAFETY: 单线程同步查询任务注册表并克隆 `compio::fs::File`（底层 `SharedFd` 廉价引用计数）。
         let task_slab = unsafe { &*tasks.get() };
         match task_slab.get(handle.task_id) {
-            Some(task) => task.file.clone(),
+            Some(task) => (task.file.clone(), task.direct_file.clone()),
             None => {
                 // SAFETY: 异常路径归还残留缓冲，避免内存池泄漏。
-                unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+                unsafe { (&mut *mem_pool.get()).extend_write_bufs(handle.vector_iobuf) };
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("收尾刷盘时任务槽位 {} 已不存在", handle.task_id),
@@ -590,7 +735,16 @@ async unsafe fn finish_flush_removed_handle(
     // 在不持有任何 UnsafeCell 借用的状态下执行剩余尾块的分批向量化落盘并归还缓冲
     let pos = handle.position;
     // SAFETY: 单线程协程分批落盘并归还缓冲区。
-    unsafe { write_batches_and_recycle(&mut file, pos, handle.vector_iobuf, mem_pool).await }
+    unsafe {
+        write_batches_and_recycle(
+            &mut file,
+            direct_file.as_mut(),
+            pos,
+            handle.vector_iobuf,
+            mem_pool,
+        )
+        .await
+    }
 }
 
 /// 等待后台在途写入完成，将句柄中残留的尾块数据直接向量化落盘，归还缓冲区并移除句柄。
@@ -628,6 +782,6 @@ pub(crate) async unsafe fn abort_and_close_handle(
     // SAFETY: 单线程协程等待在途写入结束并移除句柄。
     if let Some(handle) = unsafe { wait_and_remove_handle(handles, channel, handle_index).await } {
         // SAFETY: 单线程同步归还缓冲区。
-        unsafe { (&mut *mem_pool.get()).extend(handle.vector_iobuf) };
+        unsafe { (&mut *mem_pool.get()).extend_write_bufs(handle.vector_iobuf) };
     }
 }

@@ -4,6 +4,7 @@ use std::io;
 
 use thiserror::Error;
 
+use crate::headers_dsl::HeaderDslError;
 use crate::transport::h2::H2Error;
 use crate::transport::h3::H3Error;
 use crate::transport::header_praser::HeaderError;
@@ -28,6 +29,9 @@ pub enum TransportError {
     /// 头部策略校验错误
     #[error("响应头校验错误: {0}")]
     Header(#[from] HeaderError),
+    /// 声明式请求头 DSL 编译错误
+    #[error("请求头 DSL 编译错误: {0}")]
+    HeaderDsl(#[from] HeaderDslError),
     /// Chunked 流式解码错误
     #[error("分块传输解码错误: {0}")]
     Chunked(io::Error),
@@ -96,5 +100,11 @@ impl From<TlsError> for DownloadError {
 impl From<HeaderError> for DownloadError {
     fn from(e: HeaderError) -> Self {
         Self::Transport(TransportError::Header(e))
+    }
+}
+
+impl From<HeaderDslError> for DownloadError {
+    fn from(e: HeaderDslError) -> Self {
+        Self::Transport(TransportError::HeaderDsl(e))
     }
 }

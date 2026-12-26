@@ -20,7 +20,7 @@ pub struct PinMem {
 }
 
 impl PinMem {
-    /// 分配一块 4096 字节对齐、容量按 4KB 向上取整的内存页。
+    /// 分配一块 4096 字节对齐、容量按 4KB 向上取整的未初始化内存页。
     pub fn new_page(min_size: usize) -> Self {
         let capacity = align_up_4k(min_size.max(PAGE_SIZE));
         let layout = Layout::from_size_align(capacity, PAGE_SIZE)
@@ -31,6 +31,24 @@ impl PinMem {
             handle_alloc_error(layout);
         };
         Self { ptr, capacity }
+    }
+
+    /// 分配一块 4096 字节对齐、容量按 4KB 向上取整且已清零的内存页（可直接暴露 `&mut [u8]` 供 `quiche` 等 API 写入）。
+    pub fn new_zeroed_page(min_size: usize) -> PinData {
+        let capacity = align_up_4k(min_size.max(PAGE_SIZE));
+        let layout = Layout::from_size_align(capacity, PAGE_SIZE)
+            .expect("4KB 对齐内存 Layout 构造失败");
+        // SAFETY: `capacity >= PAGE_SIZE > 0` 且 `PAGE_SIZE` 为 2 的幂。
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            handle_alloc_error(layout);
+        };
+        PinData {
+            ptr,
+            len: 0,
+            init_len: capacity,
+            capacity,
+        }
     }
 
     /// 返回固定容量（4KB 整数倍）。
@@ -55,6 +73,7 @@ impl PinMem {
         PinData {
             ptr: this.ptr,
             len,
+            init_len: len,
             capacity: this.capacity,
         }
     }
@@ -79,16 +98,29 @@ impl Drop for PinMem {
 pub struct PinData {
     ptr: NonNull<u8>,
     len: usize,
+    /// 前 `init_len` 字节已保证初始化（归还池 `clear()` 时不重置，确保整块生命周期最多清零一次）
+    init_len: usize,
     capacity: usize,
 }
 
 impl PinData {
-    /// 分配一个新的 4096 字节对齐空缓冲区。
+    /// 分配一个新的 4096 字节对齐空缓冲区（延迟初始化）。
     pub fn new(min_size: usize) -> Self {
         PinMem::new_page(min_size).into_data()
     }
 
-    /// 已初始化字节长度。
+    /// 分配一个新的 4096 字节对齐且全容量已清零的空缓冲区（适合池化复用给 `&mut [u8]` 写入接口）。
+    pub fn new_zeroed(min_size: usize) -> Self {
+        PinMem::new_zeroed_page(min_size)
+    }
+
+    /// 返回底层 4096 对齐起始指针。
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// 已初始化且有效的字节长度。
     #[inline]
     pub fn len(&self) -> usize {
         self.len
@@ -100,16 +132,70 @@ impl PinData {
         self.len == 0
     }
 
-    /// 固定总容量。
+    /// 固定总容量（4KB 整数倍）。
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// 重置长度为 0（不释放内存）。
+    /// 剩余可写入容量。
+    #[inline]
+    pub fn remaining_capacity(&self) -> usize {
+        self.capacity - self.len
+    }
+
+    /// 缓冲区是否已写满。
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.len == self.capacity
+    }
+
+    /// 当前数据块是否满足 Direct I/O 的地址与长度 4KB 对齐条件。
+    #[inline]
+    pub fn is_4k_aligned_len(&self) -> bool {
+        self.len > 0
+            && self.len.is_multiple_of(PAGE_SIZE)
+            && (self.ptr.as_ptr() as usize).is_multiple_of(PAGE_SIZE)
+    }
+
+    /// 重置有效长度为 0（不释放内存，保留已初始化状态以便池化复用零清零开销）。
     #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+
+    /// 截断有效长度至不超过 `new_len`。
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+        }
+    }
+
+    /// 将尾部剩余容量安全暴露为已初始化 `&mut [u8]` 供同步填充回调（如 `quiche::h3::Connection::recv_body`）直接写入，
+    /// 回调返回实际写入字节数 `n` 后自动推进 `len += n`。
+    pub fn fill_spare<E>(
+        &mut self,
+        f: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        let rem = self.capacity - self.len;
+        if rem == 0 {
+            return Ok(0);
+        }
+        if self.init_len < self.capacity {
+            let uninit_bytes = self.capacity - self.init_len;
+            // SAFETY: `[self.init_len..self.capacity]` 处于已分配内存区间内且持有 `&mut self` 独占访问。
+            unsafe {
+                std::ptr::write_bytes(self.ptr.as_ptr().add(self.init_len), 0, uninit_bytes);
+            }
+            self.init_len = self.capacity;
+        }
+        // SAFETY: `self.init_len == self.capacity`，`[self.len..self.capacity]` 全部已初始化且独占借用。
+        let spare = unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().add(self.len), rem) };
+        let written = f(spare)?;
+        assert!(written <= rem, "PinData::fill_spare 写入字节数超出剩余容量");
+        self.len += written;
+        Ok(written)
     }
 
     /// 尝试追加拷贝数据，若剩余容量不足返回 `false`。
@@ -122,6 +208,9 @@ impl PinData {
             std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr().add(self.len), src.len());
         }
         self.len += src.len();
+        if self.len > self.init_len {
+            self.init_len = self.len;
+        }
         true
     }
 }
@@ -159,6 +248,9 @@ impl SetLen for PinData {
     unsafe fn set_len(&mut self, len: usize) {
         debug_assert!(len <= self.capacity);
         self.len = len;
+        if len > self.init_len {
+            self.init_len = len;
+        }
     }
 }
 

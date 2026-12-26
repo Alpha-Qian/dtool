@@ -7,7 +7,6 @@
 //!   与 `quiche::Config::with_boring_ssl_ctx_builder`（HTTP/3）复用同一份证书验证配置；
 //! - 提供纯内存 Sans-I/O [`BioBuf`] + [`TlsCodec`] 与面向 `compio` 完成式异步原语的 [`TlsStream`] / [`MaybeTlsStream`]。
 
-use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::IpAddr;
@@ -228,9 +227,11 @@ pub fn strip_host_brackets(host: &str) -> &str {
 ///
 /// 彻底将 BoringSSL 加密状态机与底层 `compio` 完成式异步 I/O 解耦：
 /// 底层读操作写入 `rx`，BoringSSL 产生的密文记录写入 `tx`，绝不阻塞线程。
+/// 当 `rx` 无未读残余时可通过 [`Self::push_rx_buf`] 直接与网络读缓冲交换底层指针，实现密文零拷贝移交。
 #[derive(Debug, Default)]
 pub struct BioBuf {
-    rx: VecDeque<u8>,
+    rx: Vec<u8>,
+    rx_pos: usize,
     tx: Vec<u8>,
     rx_eof: bool,
 }
@@ -239,16 +240,46 @@ impl BioBuf {
     /// 创建默认容量的内存 BIO 缓冲。
     pub fn new() -> Self {
         Self {
-            rx: VecDeque::with_capacity(NET_RX_BUF_CAP),
+            rx: Vec::with_capacity(NET_RX_BUF_CAP),
+            rx_pos: 0,
             tx: Vec::with_capacity(4096),
             rx_eof: false,
         }
     }
 
-    /// 喂入从网络收到的密文字节。
+    /// 喂入从网络收到的密文字节（切片拷贝路径）。
     #[inline]
     pub fn push_rx(&mut self, data: &[u8]) {
-        self.rx.extend(data);
+        if data.is_empty() {
+            return;
+        }
+        if self.rx_pos == self.rx.len() {
+            self.rx.clear();
+            self.rx_pos = 0;
+        } else if self.rx_pos >= 32 * 1024 {
+            self.rx.copy_within(self.rx_pos.., 0);
+            let rem = self.rx.len() - self.rx_pos;
+            self.rx.truncate(rem);
+            self.rx_pos = 0;
+        }
+        self.rx.extend_from_slice(data);
+    }
+
+    /// 零拷贝移入从网络读到的密文缓冲区：当内部 `rx` 无未读残余时直接交换底层堆指针，
+    /// 仅在存在未读残余时回退追加拷贝；返回时 `buf` 已清空可直接复用于下一次 `AsyncRead::read`。
+    #[inline]
+    pub fn push_rx_buf(&mut self, buf: &mut Vec<u8>) {
+        if Vec::is_empty(buf) {
+            return;
+        }
+        if self.rx_pos == self.rx.len() {
+            self.rx.clear();
+            self.rx_pos = 0;
+            std::mem::swap(&mut self.rx, buf);
+        } else {
+            self.push_rx(buf);
+            buf.clear();
+        }
     }
 
     /// 标记底层网络读方向已到达 EOF。
@@ -281,13 +312,21 @@ impl BioBuf {
 
 impl Read for BioBuf {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.rx.is_empty() {
+        let avail = self.rx.len() - self.rx_pos;
+        if avail == 0 {
             if self.rx_eof {
                 return Ok(0);
             }
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
-        self.rx.read(out)
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.rx[self.rx_pos..self.rx_pos + n]);
+        self.rx_pos += n;
+        if self.rx_pos == self.rx.len() {
+            self.rx.clear();
+            self.rx_pos = 0;
+        }
+        Ok(n)
     }
 }
 
@@ -330,10 +369,16 @@ impl TlsCodec {
         self.ssl.ssl().selected_alpn_protocol()
     }
 
-    /// 向 TLS 引擎喂入新到达的网络密文。
+    /// 向 TLS 引擎喂入新到达的网络密文（切片拷贝路径）。
     #[inline]
     pub fn push_rx_ciphertext(&mut self, data: &[u8]) {
         self.ssl.get_mut().push_rx(data);
+    }
+
+    /// 零拷贝移入新到达的网络密文缓冲区（内部空时直接交换底层堆指针，调用后 `buf` 已被清空）。
+    #[inline]
+    pub fn push_rx_ciphertext_buf(&mut self, buf: &mut Vec<u8>) {
+        self.ssl.get_mut().push_rx_buf(buf);
     }
 
     /// 通知 TLS 引擎底层网络读流已关闭（EOF）。
@@ -536,7 +581,11 @@ where
                         if n == 0 {
                             next_mid.get_mut().set_rx_eof();
                         } else {
-                            next_mid.get_mut().push_rx(&net_rx_buf[..n]);
+                            net_rx_buf.truncate(n);
+                            next_mid.get_mut().push_rx_buf(&mut net_rx_buf);
+                            if net_rx_buf.capacity() < NET_RX_BUF_CAP {
+                                net_rx_buf.reserve(NET_RX_BUF_CAP);
+                            }
                         }
                     }
                     ErrorCode::WANT_WRITE => {
@@ -604,7 +653,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                     self.net_rx_buf = b;
                     match res {
                         Ok(0) => self.codec.set_rx_eof(),
-                        Ok(n) => self.codec.push_rx_ciphertext(&self.net_rx_buf[..n]),
+                        Ok(n) => {
+                            self.net_rx_buf.truncate(n);
+                            self.codec.push_rx_ciphertext_buf(&mut self.net_rx_buf);
+                            if self.net_rx_buf.capacity() < NET_RX_BUF_CAP {
+                                self.net_rx_buf.reserve(NET_RX_BUF_CAP);
+                            }
+                        }
                         Err(e) => return BufResult(Err(e), buf),
                     }
                 }
@@ -918,5 +973,32 @@ mod tests {
         assert_eq!(&resp3[..], b"pong");
 
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn bio_buf_push_rx_buf_zero_copy_swaps_and_handles_residual() {
+        let mut bio = BioBuf::new();
+        let mut net_buf = Vec::with_capacity(64 * 1024);
+        net_buf.extend_from_slice(b"ciphertext-block-1");
+        let original_ptr = net_buf.as_ptr();
+
+        // 内部为空时，push_rx_buf 必须直接交换底层堆指针实现零拷贝移交
+        bio.push_rx_buf(&mut net_buf);
+        assert!(Vec::is_empty(&net_buf));
+        assert_eq!(bio.rx.as_ptr(), original_ptr);
+
+        // 仅消费前缀后再次喂入，存在未读残余时应安全回退追加而不丢字节
+        let mut part = [0u8; 10];
+        assert_eq!(bio.read(&mut part).unwrap(), 10);
+        assert_eq!(&part, b"ciphertext");
+
+        let mut net_buf2 = b"-block-2".to_vec();
+        bio.push_rx_buf(&mut net_buf2);
+        assert!(Vec::is_empty(&net_buf2));
+
+        let mut rest = Vec::new();
+        bio.set_rx_eof();
+        bio.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"-block-1-block-2");
     }
 }

@@ -9,6 +9,9 @@ use std::ptr;
 
 use compio::buf::{IoBuf, IoBufMut, ReserveError, ReserveExactError, SetLen};
 
+use super::freeze_vec::PinData;
+use super::io_vector::WriteBuf;
+
 /// 操作系统标准页大小（4KB）
 pub const PAGE_SIZE: usize = 4096;
 
@@ -30,11 +33,14 @@ pub const fn align_up_4k(size: usize) -> usize {
 
 /// 空闲的内存缓冲池。
 ///
-/// 池中所有缓冲块均由标准 `Vec<u8>`（全局分配器，`align = 1`）零开销转换而来，
-/// 以确保归还、复用与释放时内存 `Layout` 完全一致。
+/// 内部维护两套严格按内存布局隔离的复用池：
+/// - `inner`：常规 `Vec<u8>`（全局分配器，`align = 1`）零开销转换的 [`Mem`]，供网络读写与普通缓冲复用；
+/// - `aligned_pages`：真实 4096 字节地址对齐的 [`PinData`] 内存页，专供 Direct I/O 与零拷贝流式落盘复用。
 pub struct MemPool {
     pub(crate) inner: Vec<Mem>,
     pub(crate) total_len: usize,
+    pub(crate) aligned_pages: Vec<PinData>,
+    pub(crate) aligned_total_len: usize,
     default_buf_size: usize,
 }
 
@@ -50,6 +56,8 @@ impl MemPool {
         Self {
             inner: Vec::new(),
             total_len: 0,
+            aligned_pages: Vec::new(),
+            aligned_total_len: 0,
             default_buf_size: DEFAULT_BUFFER_SIZE,
         }
     }
@@ -71,26 +79,94 @@ impl MemPool {
         Self {
             inner,
             total_len,
+            aligned_pages: Vec::new(),
+            aligned_total_len: 0,
             default_buf_size: aligned,
         }
     }
 
-    /// 返回当前池中缓存的总字节容量。
+    /// 返回当前池中缓存的常规 `Vec<u8>` 总字节容量。
     #[inline]
     pub fn total_len(&self) -> usize {
         self.total_len
     }
 
-    /// 返回当前池中空闲缓冲区的数量。
+    /// 返回当前池中空闲常规缓冲区的数量。
     #[inline]
     pub fn idle_count(&self) -> usize {
         self.inner.len()
+    }
+
+    /// 返回当前池中空闲 4KB 地址对齐内存页的数量。
+    #[inline]
+    pub fn aligned_idle_count(&self) -> usize {
+        self.aligned_pages.len()
+    }
+
+    /// 返回当前池中缓存的 4KB 地址对齐内存页总字节容量。
+    #[inline]
+    pub fn aligned_total_len(&self) -> usize {
+        self.aligned_total_len
     }
 
     /// 返回当前池的默认缓冲区大小。
     #[inline]
     pub fn default_buf_size(&self) -> usize {
         self.default_buf_size
+    }
+
+    /// 从 4KB 对齐页池获取一块精确容量为 `align_up_4k(cap.max(PAGE_SIZE))` 的空闲页（已清零、地址 4096 对齐）。
+    pub fn aligned_page_with_capacity(&mut self, cap: usize) -> PinData {
+        let target = align_up_4k(cap.max(PAGE_SIZE));
+        if let Some(pos) = self.aligned_pages.iter().rposition(|p| p.capacity() == target) {
+            let mut page = self.aligned_pages.swap_remove(pos);
+            self.aligned_total_len = self.aligned_total_len.saturating_sub(page.capacity());
+            page.clear();
+            return page;
+        }
+        PinData::new_zeroed(target)
+    }
+
+    /// 获取一块默认容量（`default_buf_size`）的 4KB 地址对齐空闲页。
+    pub fn new_aligned_page(&mut self) -> PinData {
+        self.aligned_page_with_capacity(self.default_buf_size)
+    }
+
+    /// 归还单块 4KB 地址对齐内存页到对齐页池（自动过滤异常超大页）。
+    pub fn recycle_aligned_page(&mut self, mut page: PinData) {
+        page.clear();
+        let cap = page.capacity();
+        let max_cap = self
+            .default_buf_size
+            .saturating_mul(4)
+            .max(DEFAULT_BUFFER_SIZE);
+        if cap < PAGE_SIZE || !cap.is_multiple_of(PAGE_SIZE) || cap > max_cap {
+            return;
+        }
+        self.aligned_total_len += cap;
+        self.aligned_pages.push(page);
+    }
+
+    /// 批量归还 4KB 地址对齐内存页。
+    pub fn extend_aligned(&mut self, iter: impl IntoIterator<Item = PinData>) {
+        for page in iter {
+            self.recycle_aligned_page(page);
+        }
+    }
+
+    /// 按底层布局分别归还统一写入缓冲区（绝不混用 `align = 1` 与 `align = 4096`）。
+    pub(crate) fn recycle_write_buf(&mut self, buf: WriteBuf) {
+        match buf {
+            WriteBuf::Vec(v) => self.recycle_buffer(v),
+            WriteBuf::Aligned(p) => self.recycle_aligned_page(p),
+        }
+    }
+
+    /// 批量归还统一写入缓冲区列表。
+    pub(crate) fn extend_write_bufs(&mut self, iter: impl IntoIterator<Item = WriteBuf>) {
+        for buf in iter {
+            self.recycle_write_buf(buf);
+        }
     }
 
     /// 仅尝试从空闲池弹出一个缓冲区，不触发新分配。
@@ -349,5 +425,38 @@ mod tests {
         assert_eq!(pb.0.capacity(), PAGE_SIZE);
         IoBufMut::reserve_exact(&mut pb, 5000).unwrap();
         assert_eq!(pb.0.capacity(), 2 * PAGE_SIZE);
+    }
+
+    #[test]
+    fn mem_pool_aligned_pages_reuse_same_4k_ptr_and_isolate_from_vec_pool() {
+        let mut pool = MemPool::new_with_capacity(2, 8192);
+        assert_eq!(pool.idle_count(), 2);
+        assert_eq!(pool.aligned_idle_count(), 0);
+
+        let mut page = pool.aligned_page_with_capacity(8192);
+        assert_eq!(page.capacity(), 8192);
+        assert_eq!(page.as_ptr() as usize % PAGE_SIZE, 0);
+        let ptr_before = page.as_ptr();
+
+        let written = page
+            .fill_spare::<()>(|spare| {
+                assert_eq!(spare.len(), 8192);
+                spare[..5].copy_from_slice(b"h3dio");
+                Ok(5)
+            })
+            .unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(page.as_ref(), b"h3dio");
+
+        pool.recycle_write_buf(WriteBuf::Aligned(page));
+        assert_eq!(pool.idle_count(), 2, "4KB 对齐页不得混入常规 Vec 池");
+        assert_eq!(pool.aligned_idle_count(), 1);
+        assert_eq!(pool.aligned_total_len(), 8192);
+
+        let reused = pool.aligned_page_with_capacity(8192);
+        assert_eq!(reused.len(), 0);
+        assert_eq!(reused.as_ptr(), ptr_before, "归还后再次申请应零重分配复用同一 4KB 地址");
+        pool.recycle_aligned_page(reused);
+        assert_eq!(pool.aligned_idle_count(), 1);
     }
 }

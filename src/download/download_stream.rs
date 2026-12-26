@@ -25,7 +25,7 @@ use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
-use http::{HeaderName, HeaderValue, Uri};
+use http::Uri;
 use slab::Slab;
 
 use crate::download::client::{ClientInner, DownloadConfig};
@@ -37,7 +37,9 @@ use crate::download::result::{
 };
 use crate::download::schedule::{ALIGN, plan_aligned_segments};
 use crate::download::task::{ConnectType, Segment, Task};
-use crate::page_alloc::align_up_4k;
+use crate::headers_dsl::RequestHeaders;
+use crate::page_alloc::io_vector::WriteBuf;
+use crate::page_alloc::{MemPool, align_up_4k};
 use crate::transport::chunk_transport::ChunkedDecoder;
 use crate::transport::client_session::{
     DnsCache, DriverChannel, ExchangeBody, ExchangeResult, SessionContext, TaskSessions,
@@ -112,6 +114,7 @@ impl<'a, C, D, T: TransportProvider, E, P> SharedRuntime<'a, C, D, T, E, P> {
                 max_idle_timeout_ms: idle_ms,
                 ..H3Config::default()
             },
+            buffer_size: align_up_4k(self.config.buffer_size.max(ALIGN as usize)),
             user_agent: self.config.user_agent.as_deref(),
             max_redirects: self.config.max_redirects,
         }
@@ -349,7 +352,7 @@ fn report_direct_progress<C, D, T, E, P>(
 async fn request_with_redirects<C, D, T, E, P, R>(
     rt: &SharedRuntime<'_, C, D, T, E, P>,
     url: Uri,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
     allow_idle_h1_reuse: bool,
     on_response: impl FnOnce(
         Uri,
@@ -449,6 +452,54 @@ fn required_resume_file_len(
     }
 }
 
+/// 尝试以 Direct I/O 标志打开同路径的辅助写盘句柄（Windows `FILE_FLAG_NO_BUFFERING` / Linux `O_DIRECT`）。
+///
+/// 仅用于 4096 字节地址、偏移与长度均对齐的内存页块；若当前平台或文件系统不支持则静默返回 `None` 回退普通缓冲写入。
+async fn open_direct_io_file(path: &Path) -> Option<File> {
+    #[cfg(windows)]
+    {
+        // Win32 `FILE_FLAG_NO_BUFFERING` (0x2000_0000)，与 `compio` 默认 `FILE_FLAG_OVERLAPPED` 自动组合
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(path)
+            .await
+            .ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        const O_DIRECT: i32 = 0x10000;
+        #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+        const O_DIRECT: i32 = 0x4000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(O_DIRECT)
+            .open(path)
+            .await
+            .ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// 确保任务结束或被外部取消时，将 H2 / H3 会话内空闲的 4KB 地址对齐页全部归还 `MemPool`。
+struct SessionPageReclaimGuard<'a, H1St> {
+    sessions: &'a UnsafeCell<TaskSessions<H1St>>,
+    mem_pool: &'a UnsafeCell<MemPool>,
+}
+
+impl<H1St> Drop for SessionPageReclaimGuard<'_, H1St> {
+    fn drop(&mut self) {
+        // SAFETY: 单线程同步回收 H2 / H3 会话内残留的空闲 4KB 对齐页到 `MemPool`。
+        unsafe { (&mut *self.sessions.get()).drain_session_pages_into(self.mem_pool) };
+    }
+}
+
 /// 顶层单任务下载入口：在单任务作用域内使用 [`JoinWithCleanup`] 并发驱动协议驱动协程与任务主体（零 `spawn`）。
 pub(crate) async fn execute_download_task<C, D, T, E, P>(
     client: &ClientInner<C, D, T>,
@@ -468,6 +519,10 @@ where
     let dns_cache = UnsafeCell::new(Vec::new());
     let sessions = UnsafeCell::new(TaskSessions::new());
     let drivers = UnsafeCell::new(DriverChannel::new());
+    let _reclaim_guard = SessionPageReclaimGuard {
+        sessions: &sessions,
+        mem_pool: &client.mem_pool,
+    };
 
     let rt = SharedRuntime {
         client,
@@ -693,6 +748,9 @@ where
         .into());
     }
 
+    // 尝试打开同路径 Direct I/O 句柄，专供 4KB 地址、偏移与长度均对齐的内存页块使用
+    let direct_file = open_direct_io_file(&working_path).await;
+
     let mut task_slot = TaskSlotGuard::insert(
         &rt.client.task_client,
         Task::new(
@@ -705,7 +763,8 @@ where
             strategy.suggested_filename().map(ToString::to_string),
             file,
             ConnectType::Sniffing(start_offset),
-        ),
+        )
+        .with_direct_file(direct_file),
     );
     let task_id = task_slot.task_id();
 
@@ -1700,19 +1759,24 @@ fn is_fatal_non_retryable(err: &DownloadError) -> bool {
                 (400..500).contains(code) && !matches!(code, 408 | 429)
             }
         },
+        DownloadError::Transport(TransportError::HeaderDsl(_)) => true,
         DownloadError::Transport(TransportError::H1(
-            H1Error::MaxRedirect(_) | H1Error::HeadTooLarge | H1Error::InvalidUrl,
+            H1Error::MaxRedirect(_)
+            | H1Error::HeadTooLarge
+            | H1Error::InvalidUrl
+            | H1Error::HeaderDsl(_),
         )) => true,
         DownloadError::Transport(TransportError::Tls(
             TlsError::AlpnMismatch { .. } | TlsError::CertLoad(_) | TlsError::InvalidHost,
         )) => true,
         DownloadError::Transport(TransportError::H2(
-            H2Error::InvalidUrl | H2Error::InvalidHeader(_),
+            H2Error::InvalidUrl | H2Error::InvalidHeader(_) | H2Error::HeaderDsl(_),
         )) => true,
         DownloadError::Transport(TransportError::H3(
             H3Error::UnsupportedScheme(_)
             | H3Error::InvalidUrl
             | H3Error::InvalidHeader(_)
+            | H3Error::HeaderDsl(_)
             | H3Error::Tls(_),
         )) => true,
         _ => false,
@@ -1762,23 +1826,23 @@ where
             Ok(())
         }
         ExchangeBody::H2(h2_stream) => {
-            stream_range_multiplexed(
+            stream_range_h2(
                 rt,
                 task_state,
                 range_index,
                 start_pos,
-                MultiplexedReader::H2(h2_stream),
+                h2_stream,
                 task_id,
             )
             .await
         }
         ExchangeBody::H3(h3_stream) => {
-            stream_range_multiplexed(
+            stream_range_h3(
                 rt,
                 task_state,
                 range_index,
                 start_pos,
-                MultiplexedReader::H3(h3_stream),
+                h3_stream,
                 task_id,
             )
             .await
@@ -1786,31 +1850,16 @@ where
     }
 }
 
-/// 静态分发的多路复用流读取器（零 `dyn` 装箱）。
-enum MultiplexedReader {
-    H2(H2ResponseStream),
-    H3(H3ResponseStream),
-}
-
-impl MultiplexedReader {
-    async fn read_into_buf(&mut self, dst: &mut Vec<u8>, max_bytes: usize) -> Result<usize, DownloadError> {
-        match self {
-            Self::H2(s) => s.read_into_buf(dst, max_bytes).await.map_err(DownloadError::from),
-            Self::H3(s) => s.read_into_buf(dst, max_bytes).await.map_err(DownloadError::from),
-        }
-    }
-}
-
-/// H2 / H3 多路复用定长分段 4KB 对齐接收循环。
+/// HTTP/3 零多余拷贝定长分段接收循环：
 ///
-/// 当区间因两阶段嗅探被收缩完成或提前退出时，释放 `reader` 会自动发送 `RST_STREAM(CANCEL)`（H2）
-/// 或 `STOP_SENDING(H3_REQUEST_CANCELLED)`（H3）而绝不断开底层共享连接。
-async fn stream_range_multiplexed<C, D, T, E, P>(
+/// 底层 `quiche::h3::Connection::recv_body` 已将响应体直接写入 `MemPool` 的 4KB 地址对齐 [`PinData`] 内存页，
+/// 此处直接零拷贝接管整页所有权并提交给 [`WriteHandle`] 优先走 Direct I/O 落盘，完成后自动归还 `MemPool`。
+async fn stream_range_h3<C, D, T, E, P>(
     rt: &SharedRuntime<'_, C, D, T, E, P>,
     task_state: &UnsafeCell<SharedTaskRanges>,
     range_index: RangeKey,
     start_pos: u64,
-    mut reader: MultiplexedReader,
+    mut h3_stream: H3ResponseStream,
     task_id: TaskId,
 ) -> Result<(), DownloadError>
 where
@@ -1820,10 +1869,10 @@ where
     let _conn_guard = ActiveConnGuard::enter(task_state);
     let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
 
-    let mut first_align_target: Option<usize> = if !start_pos.is_multiple_of(ALIGN) {
-        Some(((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size))
+    let mut first_align_remain: usize = if !start_pos.is_multiple_of(ALIGN) {
+        ((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size)
     } else {
-        None
+        0
     };
 
     let handle_guard = WriteHandleGuard::new(
@@ -1834,11 +1883,6 @@ where
         start_pos,
     );
     let handle_index = handle_guard.index();
-
-    let mut work_buf = {
-        // SAFETY: 单线程同步从内存池取精确 4KB 倍数缓冲区。
-        unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
-    };
     let mut advanced_bytes: u64 = 0;
 
     let loop_res: Result<(), DownloadError> = loop {
@@ -1851,95 +1895,28 @@ where
             break Ok(());
         }
 
-        let target_cap = first_align_target.unwrap_or(buf_size);
+        let (want, is_exact_tail) = if first_align_remain > 0 {
+            let need = remain.min(first_align_remain as u64) as usize;
+            (need, remain <= need as u64)
+        } else {
+            let need = remain.min(buf_size as u64) as usize;
+            (need, remain <= buf_size as u64)
+        };
 
-        // 若 `work_buf` 已经攒满剩余需求或对齐目标页，直接提交落盘
-        if work_buf.len() as u64 >= remain {
-            work_buf.truncate(remain as usize);
-            let mut push_buf = std::mem::take(&mut work_buf);
-            let (accepted, _) = {
-                // SAFETY: 单线程同步推进进度。
-                unsafe {
-                    (&mut *task_state.get())
-                        .ranges
-                        .advance_range(range_index, push_buf.len())
-                }
-            };
-            advanced_bytes = advanced_bytes.saturating_add(accepted);
-            push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    push_buf,
-                )
-            } {
-                break Err(DownloadError::Io(e));
-            }
-            if accepted > 0 {
-                report_progress(rt, task_state, accepted);
-            }
-            break Ok(());
-        }
-
-        if work_buf.len() >= target_cap {
-            let mut push_buf = std::mem::take(&mut work_buf);
-            let (accepted, finished) = {
-                // SAFETY: 单线程同步推进进度。
-                unsafe {
-                    (&mut *task_state.get())
-                        .ranges
-                        .advance_range(range_index, push_buf.len())
-                }
-            };
-            advanced_bytes = advanced_bytes.saturating_add(accepted);
-            push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    push_buf,
-                )
-            } {
-                break Err(DownloadError::Io(e));
-            }
-            if accepted > 0 {
-                first_align_target = None;
-                report_progress(rt, task_state, accepted);
-            }
-            if finished {
-                break Ok(());
-            }
-            // SAFETY: 单线程同步申请下一块池化对齐缓冲区。
-            work_buf =
-                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
-            continue;
-        }
-
-        let space = target_cap.saturating_sub(work_buf.len());
-        let max_need = remain
-            .saturating_sub(work_buf.len() as u64)
-            .min(usize::MAX as u64) as usize;
-        let want = space.min(max_need);
-
-        let read_res = with_opt_timeout(
+        let page_res = with_opt_timeout(
             rt.config.read_timeout,
             "响应体读取",
-            reader.read_into_buf(&mut work_buf, want),
+            h3_stream.read_aligned_page(&rt.client.mem_pool, want, is_exact_tail),
         )
         .await;
 
-        let n = match read_res {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => break Err(e),
+        let page_opt = match page_res {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(e)) => break Err(DownloadError::from(e)),
             Err(timeout_err) => break Err(timeout_err),
         };
 
-        if n == 0 {
+        let Some(mut page) = page_opt else {
             let cur_rem = {
                 // SAFETY: 单线程同步查询剩余量。
                 unsafe { (&*task_state.get()).ranges.remaining(range_index) }
@@ -1947,22 +1924,192 @@ where
             if cur_rem == 0 {
                 break Ok(());
             }
-            if work_buf.len() as u64 >= cur_rem {
-                continue;
-            }
             break Err(DownloadError::UnexpectedEof {
                 expected: cur_rem,
-                actual: work_buf.len() as u64,
+                actual: 0,
             });
+        };
+
+        let (accepted, finished) = {
+            // SAFETY: 单线程同步推进区间进度。
+            unsafe {
+                (&mut *task_state.get())
+                    .ranges
+                    .advance_range(range_index, page.len())
+            }
+        };
+        advanced_bytes = advanced_bytes.saturating_add(accepted);
+        page.truncate(accepted as usize);
+
+        if accepted == 0 {
+            // SAFETY: 单线程同步归还多余对齐页。
+            unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(page) };
+            break Ok(());
+        }
+
+        if let Err(e) = unsafe {
+            push_buffer_and_maybe_wake(
+                &rt.client.writer.handles,
+                &rt.client.writer.channel,
+                &rt.client.mem_pool,
+                handle_index,
+                WriteBuf::Aligned(page),
+            )
+        } {
+            break Err(DownloadError::Io(e));
+        }
+
+        if first_align_remain > 0 {
+            first_align_remain = first_align_remain.saturating_sub(accepted as usize);
+        }
+        report_progress(rt, task_state, accepted);
+
+        if finished {
+            break Ok(());
         }
     };
 
-    // 释放 H2 / H3 响应流（若提前结束或收缩则自动发送 RST_STREAM / STOP_SENDING）
-    drop(reader);
+    // 释放 H3 响应流（若提前结束或收缩则自动发送 STOP_SENDING 并将流内未读 4KB 页回收进空闲页池）
+    drop(h3_stream);
 
-    // 归还残余未提交缓冲区
-    // SAFETY: 单线程同步归还。
-    unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+    let flush_res = handle_guard.flush_and_close().await;
+    let write_failed = flush_res.is_err() || matches!(loop_res, Err(DownloadError::Io(_)));
+    if write_failed && advanced_bytes > 0 {
+        // SAFETY: 磁盘写盘或刷盘失败，将本句柄已推进区间记为脏区间以便断点重下，绝不误判已落盘。
+        unsafe {
+            (&mut *task_state.get())
+                .record_dirty_range(start_pos, start_pos.saturating_add(advanced_bytes));
+        }
+    }
+    match (loop_res, flush_res) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(io_err)) => Err(DownloadError::Io(io_err)),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// HTTP/2 零多余拷贝定长分段 4KB 对齐接收循环：
+///
+/// 底层流式帧解析器已将 DATA 载荷直接解密/写入 `MemPool` 的 4KB 地址对齐 [`PinData`] 内存页，
+/// 此处直接零拷贝接管整页所有权并提交给 [`WriteHandle`] 优先走 Direct I/O 落盘，完成后自动归还 `MemPool`。
+/// 当区间因两阶段嗅探被收缩完成或提前退出时，释放 `h2_stream` 会自动发送 `RST_STREAM(CANCEL)` 而绝不断开底层共享连接。
+async fn stream_range_h2<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
+    task_state: &UnsafeCell<SharedTaskRanges>,
+    range_index: RangeKey,
+    start_pos: u64,
+    mut h2_stream: H2ResponseStream,
+    task_id: TaskId,
+) -> Result<(), DownloadError>
+where
+    T: TransportProvider,
+    P: ProgressHook,
+{
+    let _conn_guard = ActiveConnGuard::enter(task_state);
+    let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
+
+    let mut first_align_remain: usize = if !start_pos.is_multiple_of(ALIGN) {
+        ((ALIGN - (start_pos % ALIGN)) as usize).min(buf_size)
+    } else {
+        0
+    };
+
+    let handle_guard = WriteHandleGuard::new(
+        &rt.client.writer,
+        &rt.client.task_client,
+        &rt.client.mem_pool,
+        task_id,
+        start_pos,
+    );
+    let handle_index = handle_guard.index();
+    let mut advanced_bytes: u64 = 0;
+
+    let loop_res: Result<(), DownloadError> = loop {
+        let (remain, aborted) = {
+            // SAFETY: 单线程同步查询区间剩余量与中止标志。
+            let st = unsafe { &*task_state.get() };
+            (st.ranges.remaining(range_index), st.aborted)
+        };
+        if aborted || remain == 0 {
+            break Ok(());
+        }
+
+        let (want, is_exact_tail) = if first_align_remain > 0 {
+            let need = remain.min(first_align_remain as u64) as usize;
+            (need, remain <= need as u64)
+        } else {
+            let need = remain.min(buf_size as u64) as usize;
+            (need, remain <= buf_size as u64)
+        };
+
+        let page_res = with_opt_timeout(
+            rt.config.read_timeout,
+            "响应体读取",
+            h2_stream.read_aligned_page(&rt.client.mem_pool, want, is_exact_tail),
+        )
+        .await;
+
+        let page_opt = match page_res {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(e)) => break Err(DownloadError::from(e)),
+            Err(timeout_err) => break Err(timeout_err),
+        };
+
+        let Some(mut page) = page_opt else {
+            let cur_rem = {
+                // SAFETY: 单线程同步查询剩余量。
+                unsafe { (&*task_state.get()).ranges.remaining(range_index) }
+            };
+            if cur_rem == 0 {
+                break Ok(());
+            }
+            break Err(DownloadError::UnexpectedEof {
+                expected: cur_rem,
+                actual: 0,
+            });
+        };
+
+        let (accepted, finished) = {
+            // SAFETY: 单线程同步推进区间进度。
+            unsafe {
+                (&mut *task_state.get())
+                    .ranges
+                    .advance_range(range_index, page.len())
+            }
+        };
+        advanced_bytes = advanced_bytes.saturating_add(accepted);
+        page.truncate(accepted as usize);
+
+        if accepted == 0 {
+            // SAFETY: 单线程同步归还多余对齐页。
+            unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(page) };
+            break Ok(());
+        }
+
+        if let Err(e) = unsafe {
+            push_buffer_and_maybe_wake(
+                &rt.client.writer.handles,
+                &rt.client.writer.channel,
+                &rt.client.mem_pool,
+                handle_index,
+                WriteBuf::Aligned(page),
+            )
+        } {
+            break Err(DownloadError::Io(e));
+        }
+
+        if first_align_remain > 0 {
+            first_align_remain = first_align_remain.saturating_sub(accepted as usize);
+        }
+        report_progress(rt, task_state, accepted);
+
+        if finished {
+            break Ok(());
+        }
+    };
+
+    // 释放 H2 响应流（若提前结束或收缩则自动发送 RST_STREAM(CANCEL) 并将流内未读 4KB 页回收进空闲页池）
+    drop(h2_stream);
 
     let flush_res = handle_guard.flush_and_close().await;
     let write_failed = flush_res.is_err() || matches!(loop_res, Err(DownloadError::Io(_)));
@@ -2661,31 +2808,18 @@ where
             Ok(total_written)
         }
         ExchangeBody::H2(h2_stream) => {
-            run_multiplexed_eof_stream(
-                rt,
-                MultiplexedReader::H2(h2_stream),
-                handle_guard,
-                buf_size,
-                start_pos,
-            )
-            .await
+            run_h2_eof_stream(rt, h2_stream, handle_guard, buf_size, start_pos).await
         }
         ExchangeBody::H3(h3_stream) => {
-            run_multiplexed_eof_stream(
-                rt,
-                MultiplexedReader::H3(h3_stream),
-                handle_guard,
-                buf_size,
-                start_pos,
-            )
-            .await
+            run_h3_eof_stream(rt, h3_stream, handle_guard, buf_size, start_pos).await
         }
     }
 }
 
-async fn run_multiplexed_eof_stream<C, D, T, E, P>(
+/// HTTP/3 未知长度 FIN 流零多余拷贝接收路径（直接移交 `MemPool` 4KB 对齐页优先走 Direct I/O 落盘）。
+async fn run_h3_eof_stream<C, D, T, E, P>(
     rt: &SharedRuntime<'_, C, D, T, E, P>,
-    mut reader: MultiplexedReader,
+    mut h3_stream: H3ResponseStream,
     handle_guard: WriteHandleGuard<'_>,
     buf_size: usize,
     start_pos: u64,
@@ -2696,81 +2830,116 @@ where
 {
     let handle_index = handle_guard.index();
     let mut total_written = 0u64;
-    let mut work_buf = {
-        // SAFETY: 单线程同步从池取 4KB 倍数缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) }
-    };
 
     loop {
-        if work_buf.len() >= buf_size {
-            let n = work_buf.len() as u64;
-            let to_push = std::mem::take(&mut work_buf);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    to_push,
-                )
-            } {
-                handle_guard.abort_and_close().await;
-                return Err(DownloadError::Io(e));
-            }
-            total_written += n;
-            report_direct_progress(rt, start_pos + total_written, None, 1);
-            // SAFETY: 单线程同步申请新缓冲。
-            work_buf =
-                unsafe { (&mut *rt.client.mem_pool.get()).buffer_with_capacity_exact(buf_size) };
-        }
-
-        let space = buf_size.saturating_sub(work_buf.len());
-        let read_res = with_opt_timeout(
+        let page_res = with_opt_timeout(
             rt.config.read_timeout,
             "响应体读取",
-            reader.read_into_buf(&mut work_buf, space),
+            h3_stream.read_aligned_page(&rt.client.mem_pool, buf_size, false),
         )
         .await;
 
-        match read_res {
-            Ok(Ok(0)) => break,
-            Ok(Ok(_)) => {}
+        let page_opt = match page_res {
+            Ok(Ok(opt)) => opt,
             Ok(Err(e)) => {
-                // SAFETY: 失败前归还缓冲。
-                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+                drop(h3_stream);
                 handle_guard.abort_and_close().await;
-                return Err(e);
+                return Err(DownloadError::from(e));
             }
             Err(timeout_err) => {
-                // SAFETY: 超时前归还缓冲。
-                unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
+                drop(h3_stream);
                 handle_guard.abort_and_close().await;
                 return Err(timeout_err);
             }
-        }
-    }
+        };
 
-    if !work_buf.is_empty() {
-        let n = work_buf.len() as u64;
+        let Some(page) = page_opt else {
+            break;
+        };
+
+        let n = page.len() as u64;
         if let Err(e) = unsafe {
             push_buffer_and_maybe_wake(
                 &rt.client.writer.handles,
                 &rt.client.writer.channel,
                 &rt.client.mem_pool,
                 handle_index,
-                work_buf,
+                WriteBuf::Aligned(page),
             )
         } {
+            drop(h3_stream);
             handle_guard.abort_and_close().await;
             return Err(DownloadError::Io(e));
         }
         total_written += n;
         report_direct_progress(rt, start_pos + total_written, None, 1);
-    } else {
-        // SAFETY: 归还空缓冲。
-        unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(work_buf) };
     }
 
+    drop(h3_stream);
+    handle_guard.flush_and_close().await?;
+    Ok(total_written)
+}
+
+/// HTTP/2 未知长度 `END_STREAM` 流零多余拷贝接收路径（直接移交 `MemPool` 4KB 对齐页优先走 Direct I/O 落盘）。
+async fn run_h2_eof_stream<C, D, T, E, P>(
+    rt: &SharedRuntime<'_, C, D, T, E, P>,
+    mut h2_stream: H2ResponseStream,
+    handle_guard: WriteHandleGuard<'_>,
+    buf_size: usize,
+    start_pos: u64,
+) -> Result<u64, DownloadError>
+where
+    T: TransportProvider,
+    P: ProgressHook,
+{
+    let handle_index = handle_guard.index();
+    let mut total_written = 0u64;
+
+    loop {
+        let page_res = with_opt_timeout(
+            rt.config.read_timeout,
+            "响应体读取",
+            h2_stream.read_aligned_page(&rt.client.mem_pool, buf_size, false),
+        )
+        .await;
+
+        let page_opt = match page_res {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(e)) => {
+                drop(h2_stream);
+                handle_guard.abort_and_close().await;
+                return Err(DownloadError::from(e));
+            }
+            Err(timeout_err) => {
+                drop(h2_stream);
+                handle_guard.abort_and_close().await;
+                return Err(timeout_err);
+            }
+        };
+
+        let Some(page) = page_opt else {
+            break;
+        };
+
+        let n = page.len() as u64;
+        if let Err(e) = unsafe {
+            push_buffer_and_maybe_wake(
+                &rt.client.writer.handles,
+                &rt.client.writer.channel,
+                &rt.client.mem_pool,
+                handle_index,
+                WriteBuf::Aligned(page),
+            )
+        } {
+            drop(h2_stream);
+            handle_guard.abort_and_close().await;
+            return Err(DownloadError::Io(e));
+        }
+        total_written += n;
+        report_direct_progress(rt, start_pos + total_written, None, 1);
+    }
+
+    drop(h2_stream);
     handle_guard.flush_and_close().await?;
     Ok(total_written)
 }

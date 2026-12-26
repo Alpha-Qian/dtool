@@ -74,18 +74,19 @@ pub(crate) async unsafe fn execute_until_shutdown(
                         if let Some(task) = task_slab.get(handle.task_id) {
                             handle.state = HandleState::Writing { requeued: false };
                             let file = task.file.clone();
+                            let direct_file = task.direct_file.clone();
                             let pos = handle.position;
                             let batch_len = handle.total_len;
                             let bufs = handle.write_advance();
                             hc.total_len = hc.total_len.saturating_sub(batch_len);
-                            Some((file, pos, bufs, batch_len))
+                            Some((file, direct_file, pos, bufs, batch_len))
                         } else {
                             // 防御性分支：若任务槽位已不存在，立即回收待写缓冲并记录错误，杜绝 panic 与泄漏
                             let batch_len = handle.total_len;
                             let bufs = handle.write_advance();
                             hc.total_len = hc.total_len.saturating_sub(batch_len);
                             // SAFETY: `mem_pool` 与 `handles`/`tasks` 指向不同对象，单线程同步归还缓冲。
-                            unsafe { (&mut *mem_pool.get()).extend(bufs) };
+                            unsafe { (&mut *mem_pool.get()).extend_write_bufs(bufs) };
                             handle.state = HandleState::Failed(std::io::Error::new(
                                 std::io::ErrorKind::NotFound,
                                 format!("写入任务槽位 {} 已不存在", handle.task_id),
@@ -98,14 +99,18 @@ pub(crate) async unsafe fn execute_until_shutdown(
                 }
             };
 
-            let Some((mut file, pos, bufs, _batch_len)) = job else {
+            let Some((mut file, mut direct_file, pos, bufs, _batch_len)) = job else {
                 continue;
             };
 
-            // 跨越 `.await` 执行分批定位向量化写入并立即归还所有缓冲区，期间不持有任何 `UnsafeCell` 引用
+            // 跨越 `.await` 执行分批定位向量化写入（优先 Direct I/O）并立即归还所有缓冲区，期间不持有任何 `UnsafeCell` 引用
             // SAFETY: 单线程运行时分批落盘并回收池化缓冲。
-            let res = unsafe { write_batches_and_recycle(&mut file, pos, bufs, mem_pool).await };
+            let res = unsafe {
+                write_batches_and_recycle(&mut file, direct_file.as_mut(), pos, bufs, mem_pool)
+                    .await
+            };
             // 落盘完成后立刻释放局部 `File` 克隆引用，确保唤醒收尾协程前不延长文件句柄生命周期
+            drop(direct_file);
             drop(file);
 
             // 根据当前状态机变体完成落盘后转换（推进状态、记录错误、唤醒收尾协程或清理已取消句柄）
@@ -135,7 +140,7 @@ pub(crate) async unsafe fn execute_until_shutdown(
                             let dead = hc.handlers.remove(handle_index);
                             hc.total_len = hc.total_len.saturating_sub(dead.total_len);
                             // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还残留缓冲。
-                            unsafe { (&mut *mem_pool.get()).extend(dead.vector_iobuf) };
+                            unsafe { (&mut *mem_pool.get()).extend_write_bufs(dead.vector_iobuf) };
                         }
                         other @ (HandleState::Idle
                         | HandleState::Queued
@@ -489,7 +494,7 @@ mod tests {
             // 模拟后台写完后清理 Aborted 句柄并回收残留缓冲
             let dead = hc.handlers.remove(idx);
             hc.total_len = hc.total_len.saturating_sub(dead.total_len);
-            (&mut *client.mem_pool.get()).extend(dead.vector_iobuf);
+            (&mut *client.mem_pool.get()).extend_write_bufs(dead.vector_iobuf);
         }
 
         // 3. 验证 Failed 态推入新缓冲时返回错误、清空既有积压缓冲并切入终态 Poisoned（不再落盘）
@@ -715,5 +720,129 @@ mod tests {
         compio::time::timeout(Duration::from_secs(2), writer_fut)
             .await
             .expect("释放 Client 后集中式写入协程必须在超时前优雅退出");
+    }
+
+    #[compio::test]
+    async fn direct_io_aligned_pages_and_partial_tail_write_and_recycle() {
+        use crate::page_alloc::io_vector::WriteBuf;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_direct_io_writer_test_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
+        // 总长 = 8192 (两整页) + 4096 (前缀整页) + 777 (非 4KB 尾块) = 13065 字节
+        let total_size = 8192 + 4096 + 777;
+        file.set_len(total_size as u64).await.unwrap();
+
+        #[cfg(windows)]
+        let direct_file = OpenOptions::new()
+            .write(true)
+            .custom_flags(0x2000_0000)
+            .open(&tmp_path)
+            .await
+            .ok();
+        #[cfg(target_os = "linux")]
+        let direct_file = {
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            const O_DIRECT: i32 = 0x10000;
+            #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+            const O_DIRECT: i32 = 0x4000;
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(O_DIRECT)
+                .open(&tmp_path)
+                .await
+                .ok()
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let direct_file: Option<File> = None;
+
+        let client = make_test_client_inner(4, 8192, 8192);
+        let uri: Uri = "https://127.0.0.1/direct.bin".parse().unwrap();
+        let task = Task::new(
+            0,
+            uri.clone(),
+            uri,
+            None,
+            None,
+            Some(total_size as u64),
+            None,
+            file.clone(),
+            ConnectType::SingleConnect(0),
+        )
+        .with_direct_file(direct_file);
+        let task_id = unsafe { (&mut *client.task_client.get()).insert(task) };
+
+        let writer_fut = execute_forever(Rc::clone(&client));
+        let part1: Vec<u8> = (0..8192usize).map(|i| ((i * 7) & 0xFF) as u8).collect();
+        let part2: Vec<u8> = (0..(4096 + 777)).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
+
+        futures::future::join(writer_fut, async {
+            let guard = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                task_id,
+                0,
+            );
+
+            // 1. 满 8192B 的 4KB 对齐页 -> 触发 Direct I/O 批量分支
+            let mut p1 = unsafe { (&mut *client.mem_pool.get()).aligned_page_with_capacity(8192) };
+            assert!(p1.try_extend_from_slice(&part1));
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    guard.index(),
+                    WriteBuf::Aligned(p1),
+                )
+                .unwrap();
+            }
+
+            // 2. 4096B 整页前缀 + 777B 尾块的 4KB 对齐页 -> 触发前缀 Direct I/O + 尾块普通写入拆分分支
+            let mut p2 = unsafe { (&mut *client.mem_pool.get()).aligned_page_with_capacity(8192) };
+            assert!(p2.try_extend_from_slice(&part2));
+            unsafe {
+                push_buffer_and_maybe_wake(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    guard.index(),
+                    WriteBuf::Aligned(p2),
+                )
+                .unwrap();
+            }
+
+            guard.flush_and_close().await.unwrap();
+            unsafe { (&mut *client.writer.channel.get()).request_shutdown() };
+        })
+        .await;
+
+        file.sync_all().await.unwrap();
+        drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
+
+        let aligned_idle = unsafe { (&*client.mem_pool.get()).aligned_idle_count() };
+        assert!(
+            aligned_idle >= 1,
+            "所有 4KB 对齐页落盘后必须归还 MemPool::aligned_pages，当前空闲数: {aligned_idle}"
+        );
+
+        let on_disk = std::fs::read(&tmp_path).unwrap();
+        let mut expected = Vec::with_capacity(total_size);
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        assert_eq!(on_disk, expected);
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

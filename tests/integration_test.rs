@@ -107,6 +107,7 @@ struct TestServer {
 struct ParsedReq {
     path: String,
     headers: HashMap<String, String>,
+    raw_headers: Vec<(String, String)>,
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<ParsedReq> {
@@ -125,12 +126,18 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedReq> {
             let req_line = lines.next()?;
             let path = req_line.split_whitespace().nth(1)?.to_string();
             let mut headers = HashMap::new();
+            let mut raw_headers = Vec::new();
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    raw_headers.push((k.trim().to_string(), v.trim().to_string()));
                 }
             }
-            return Some(ParsedReq { path, headers });
+            return Some(ParsedReq {
+                path,
+                headers,
+                raw_headers,
+            });
         }
         if buf.len() > 32 * 1024 {
             return None;
@@ -1324,18 +1331,26 @@ async fn test_progress_hook_and_cli_continue() {
 }
 
 #[compio::test]
-async fn test_custom_headers_dyn_iterator_and_builtin_force_override() {
-    use dtool::{CookieJar, MemoryCookieJar, SystemDns, TcpConnector};
-    use http::{HeaderName, HeaderValue};
+async fn test_custom_headers_dsl_order_case_and_builtin_force_override() {
+    use dtool::headers_dsl::dsl::{custom, custom_group, inner};
+    use dtool::{
+        CaseHeaderName, CookieJar, HeaderPlan, InnerHeader, MemoryCookieJar, Proto, SystemDns,
+        TcpConnector,
+    };
+    use http::HeaderValue;
     use std::sync::Mutex;
 
     let payload = Arc::new(make_payload(128 * 1024 + 321, 1701));
+    type RawHeaderLog = Vec<Vec<(String, String)>>;
     let seen_headers: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_raw: Arc<Mutex<RawHeaderLog>> = Arc::new(Mutex::new(Vec::new()));
     let p_srv = Arc::clone(&payload);
     let seen_srv = Arc::clone(&seen_headers);
+    let raw_srv = Arc::clone(&seen_raw);
 
     let srv = TestServer::start(move |mut stream, req| {
         seen_srv.lock().unwrap().push(req.headers.clone());
+        raw_srv.lock().unwrap().push(req.raw_headers.clone());
         if let Some(range_val) = req.headers.get("range") {
             let (start, end) = parse_range_header(range_val, p_srv.len()).unwrap();
             let slice = &p_srv[start..=end];
@@ -1358,8 +1373,9 @@ async fn test_custom_headers_dyn_iterator_and_builtin_force_override() {
         }
     });
 
-    // 1. 测试 DownloadConfig::with_headers + Client::download_to_path_with_headers（均为 dyn Iterator）
-    //    且验证内置 Host / Connection / Range / If-Range / 显式 user_agent / 非空 CookieJar 均强制覆盖自定义头
+    // 1. 测试 DownloadConfig::with_headers(HeaderPlan) + Client::download_to_path_with_headers(HeaderPlan)
+    //    验证：H11 精确线序、原始大小写、CustomGroup 字母序排序、协议过滤（only(H2_H3) 不发给 H11），
+    //    以及内置 Host / Connection / Range / If-Range / 显式 user_agent / 非空 CookieJar 强制覆盖自定义头
     let target_url = srv.url("/override.bin");
     let target_uri: http::Uri = target_url.parse().unwrap();
     let expected_host = target_uri.authority().unwrap().as_str().to_string();
@@ -1367,11 +1383,13 @@ async fn test_custom_headers_dyn_iterator_and_builtin_force_override() {
     let mut jar = MemoryCookieJar::new();
     jar.set_cookie(&target_uri, b"sid=jar-wins; Path=/").unwrap();
 
-    let default_hdrs = [
-        (HeaderName::from_static("x-client-default"), HeaderValue::from_static("yes")),
-        (HeaderName::from_static("x-shared"), HeaderValue::from_static("from-default")),
-        (http::header::HOST, HeaderValue::from_static("evil.default.test")),
-    ];
+    let default_plan = HeaderPlan::builder()
+        .slots([
+            custom("X-Client-Default", "yes"),
+            custom("X-Shared", "from-default"),
+            custom("Host", "evil.default.test"),
+        ])
+        .build();
     let config = DownloadConfig {
         max_connections: 3,
         buffer_size: 16 * 1024,
@@ -1381,28 +1399,43 @@ async fn test_custom_headers_dyn_iterator_and_builtin_force_override() {
         user_agent: Some("ConfiguredUA/9.9".to_string()),
         ..Default::default()
     }
-    .with_headers(&mut default_hdrs.iter().map(|(k, v)| (k, v)));
+    .with_headers(default_plan);
 
     let (client, writer_fut) = Client::new_with_config(SystemDns, TcpConnector, jar, config);
-    let out1 = TempFileGuard::new("dyn_headers_override.bin");
-    let req_hdrs = [
-        (HeaderName::from_static("x-shared"), HeaderValue::from_static("from-request")),
-        (HeaderName::from_static("x-req-only"), HeaderValue::from_static("ok")),
-        (http::header::HOST, HeaderValue::from_static("evil.req.test")),
-        (http::header::CONNECTION, HeaderValue::from_static("close")),
-        (http::header::RANGE, HeaderValue::from_static("bytes=0-15")),
-        (http::header::IF_RANGE, HeaderValue::from_static("\"bad-etag\"")),
-        (http::header::USER_AGENT, HeaderValue::from_static("SpoofUA/0.1")),
-        (http::header::COOKIE, HeaderValue::from_static("sid=spoof")),
-    ];
+    let out1 = TempFileGuard::new("dsl_headers_override.bin");
+    let req_plan = HeaderPlan::builder()
+        .slots([
+            inner(InnerHeader::Host),
+            inner(InnerHeader::Connection),
+            custom("X-Shared", "from-request"),
+            custom_group([
+                (
+                    CaseHeaderName::from_static("X-Req-Z"),
+                    HeaderValue::from_static("z"),
+                ),
+                (
+                    CaseHeaderName::from_static("X-Req-A"),
+                    HeaderValue::from_static("a"),
+                ),
+            ])
+            .sort_alpha(),
+            custom("X-H2-Only", "hidden").only(Proto::H2_H3),
+            custom("Host", "evil.req.test"),
+            custom("Connection", "close"),
+            custom("Range", "bytes=0-15"),
+            custom("If-Range", "\"bad-etag\""),
+            inner(InnerHeader::UserAgent),
+            custom("User-Agent", "SpoofUA/0.1"),
+            inner(InnerHeader::Range),
+            inner(InnerHeader::Cookie),
+            custom("Cookie", "sid=spoof"),
+            inner(InnerHeader::RemainingInner),
+        ])
+        .build();
     let rep1 = client
         .run_with_writer(
             writer_fut,
-            client.download_to_path_with_headers(
-                &target_url,
-                out1.path(),
-                &mut req_hdrs.iter().map(|(k, v)| (k, v)),
-            ),
+            client.download_to_path_with_headers(&target_url, out1.path(), req_plan),
         )
         .await
         .unwrap();
@@ -1410,10 +1443,25 @@ async fn test_custom_headers_dyn_iterator_and_builtin_force_override() {
     assert_eq!(std::fs::read(out1.path()).unwrap(), *payload);
 
     let captured1 = std::mem::take(&mut *seen_headers.lock().unwrap());
+    let captured_raw1 = std::mem::take(&mut *seen_raw.lock().unwrap());
     assert!(!captured1.is_empty());
-    // 首请求不得携带自定义 Range/If-Range
+    // 首请求不得携带自定义 Range/If-Range，且严格保留 H11 线序与原始大小写
     assert!(!captured1[0].contains_key("range"));
     assert!(!captured1[0].contains_key("if-range"));
+    let first_names: Vec<&str> = captured_raw1[0].iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        first_names,
+        vec![
+            "Host",
+            "Connection",
+            "X-Shared",
+            "X-Req-A",
+            "X-Req-Z",
+            "User-Agent",
+            "Cookie",
+            "X-Client-Default",
+        ]
+    );
     for h in &captured1 {
         assert_eq!(h.get("host").map(String::as_str), Some(expected_host.as_str()));
         assert_eq!(h.get("connection").map(String::as_str), Some("keep-alive"));
@@ -1421,29 +1469,32 @@ async fn test_custom_headers_dyn_iterator_and_builtin_force_override() {
         assert_eq!(h.get("cookie").map(String::as_str), Some("sid=jar-wins"));
         assert_eq!(h.get("x-client-default").map(String::as_str), Some("yes"));
         assert_eq!(h.get("x-shared").map(String::as_str), Some("from-request"));
-        assert_eq!(h.get("x-req-only").map(String::as_str), Some("ok"));
+        assert_eq!(h.get("x-req-a").map(String::as_str), Some("a"));
+        assert_eq!(h.get("x-req-z").map(String::as_str), Some("z"));
+        assert!(!h.contains_key("x-h2-only"));
         assert!(!h.contains_key("if-range"));
     }
 
-    // 2. 当未配置 user_agent 且 CookieJar 为空时，允许通过 dyn Iterator 传递自定义 UA 与 Cookie
+    // 2. 当未配置 user_agent 且 CookieJar 为空时，允许通过 HeaderPlan 传递自定义 UA 与 Cookie
     let (client2, writer_fut2) = Client::with_config(DownloadConfig {
         max_connections: 1,
         buffer_size: 16 * 1024,
         ..Default::default()
     });
-    let out2 = TempFileGuard::new("dyn_headers_custom_ua_cookie.bin");
-    let custom_ua_cookie = [
-        (http::header::USER_AGENT, HeaderValue::from_static("CustomAllowedUA/1.0")),
-        (http::header::COOKIE, HeaderValue::from_static("token=custom-ok")),
-    ];
+    let out2 = TempFileGuard::new("dsl_headers_custom_ua_cookie.bin");
+    let custom_ua_cookie = HeaderPlan::builder()
+        .slots([
+            inner(InnerHeader::Host),
+            custom("User-Agent", "CustomAllowedUA/1.0"),
+            custom("Cookie", "token=custom-ok"),
+            inner(InnerHeader::RemainingInner),
+        ])
+        .build();
     let req2 = DownloadRequest::to_file(&target_url, out2.path()).unwrap();
     let rep2 = client2
         .run_with_writer(
             writer_fut2,
-            client2.download_request_with_headers(
-                req2,
-                &mut custom_ua_cookie.iter().map(|(k, v)| (k, v)),
-            ),
+            client2.download_request_with_headers(req2, custom_ua_cookie),
         )
         .await
         .unwrap();

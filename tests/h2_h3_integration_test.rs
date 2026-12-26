@@ -384,6 +384,7 @@ struct H2ServerStats {
     saw_ping_ack: AtomicBool,
     saw_forbidden_auth: AtomicBool,
     seen_ranges: Mutex<Vec<(usize, usize)>>,
+    seen_headers: Mutex<Vec<Vec<(String, String)>>>,
 }
 
 struct TestH2Server {
@@ -716,16 +717,24 @@ fn handle_h2_request(
         return;
     };
     let mut range_val: Option<String> = None;
-    let mut cookie_val: Option<String> = None;
+    let mut cookies: Vec<String> = Vec::new();
+    let mut wire_list: Vec<(String, String)> = Vec::with_capacity(hdrs.len());
     for (k, v) in hdrs {
+        let ks = String::from_utf8_lossy(&k).into_owned();
+        let vs = String::from_utf8_lossy(&v).into_owned();
+        wire_list.push((ks, vs));
         if k.eq_ignore_ascii_case(b"range") {
             range_val = String::from_utf8(v).ok();
         } else if k.eq_ignore_ascii_case(b"cookie") {
-            cookie_val = String::from_utf8(v).ok();
+            if let Ok(c) = String::from_utf8(v) {
+                cookies.push(c);
+            }
         } else if k.eq_ignore_ascii_case(b"authorization") && opts.forbid_authorization {
             stats.saw_forbidden_auth.store(true, Ordering::SeqCst);
         }
     }
+    stats.seen_headers.lock().unwrap().push(wire_list);
+    let cookie_val = (!cookies.is_empty()).then(|| cookies.join("; "));
 
     if let Some(req_cookie) = &opts.required_cookie {
         let ok = cookie_val
@@ -1311,6 +1320,10 @@ async fn test_h2_single_connection_multiplexed_4k_range_rst_stream_and_window_up
 
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
     assert!(client.pool_idle_buffers() >= 8, "内存池缓冲区应无泄漏");
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/2 零拷贝路径应复用并完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 }
 
 #[compio::test]
@@ -1351,6 +1364,10 @@ async fn test_h2_scales_multiple_connections_on_max_concurrent_streams_limit() {
         "当对端 MAX_CONCURRENT_STREAMS=2 而客户端并发 4 流时，应自动扩容至 >=2 条 H2 连接"
     );
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/2 h2c 未知长度 END_STREAM 流完成后应完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 }
 
 #[compio::test]
@@ -1400,6 +1417,10 @@ async fn test_h2_max_tcp_connections_spreads_and_strictly_caps_tcp_connections()
     );
     assert_eq!(std::fs::read(out_spread.path()).unwrap(), *payload);
     assert!(client_spread.pool_idle_buffers() >= 12, "内存池缓冲区应无泄漏");
+    assert!(
+        client_spread.pool_aligned_idle_pages() >= 1,
+        "HTTP/2 多连接下载完成后应完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 
     // 场景 2：硬上限验证——服务端单连仅允许 2 并发流，客户端并发 4 流但显式通过请求级覆盖限制为 1 条 TCP 连接
     // 绝不新建第 2 条 TCP 连接，而是等待流槽释放平滑完成全部 4 段下载
@@ -1479,6 +1500,10 @@ async fn test_h2c_prior_knowledge_103_ping_continuation_and_eof_stream() {
         "自研 H2 客户端必须自动回送 PING ACK"
     );
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/2 h2c 未知长度 END_STREAM 流完成后应完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 }
 
 #[compio::test]
@@ -1548,6 +1573,10 @@ async fn test_cross_protocol_redirect_h1_to_h2_with_cookie_and_auth_strip() {
     );
     assert_eq!(report.http_version, HttpVersion::Http2);
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/2 h2c 未知长度 END_STREAM 流完成后应完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 }
 
 #[compio::test]
@@ -1597,6 +1626,10 @@ async fn test_h3_single_quic_connection_multiplexed_4k_range_download() {
     }
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
     assert!(client.pool_idle_buffers() >= 8, "HTTP/3 下载完成后内存池应零泄漏");
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/3 零拷贝路径应复用并完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 }
 
 #[compio::test]
@@ -1626,6 +1659,10 @@ async fn test_h3_redirect_cookie_and_unknown_length_fin_stream() {
     assert_eq!(report.final_url.path(), "/eof_stream");
     assert_eq!(report.mode, ConnectionMode::SingleConnect);
     assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+    assert!(
+        client.pool_aligned_idle_pages() >= 1,
+        "HTTP/3 未知长度 FIN 流完成后应完整归还 MemPool 中的 4KB 地址对齐页"
+    );
 }
 
 #[compio::test]
@@ -1765,4 +1802,95 @@ async fn test_cli_binary_http2_http3_cacert_and_insecure() {
         .expect("启动 dtool CLI (-k) 失败");
     assert!(st_ins.success(), "CLI --http2 -k 返回非零状态: {st_ins}");
     assert_eq!(std::fs::read(out_ins.path()).unwrap(), *payload_h2);
+}
+
+#[compio::test]
+async fn test_h2_header_plan_pseudo_order_slot_order_and_cookie_split() {
+    use dtool::headers_dsl::dsl::{custom, inner};
+    use dtool::{CookieJar, DefaultConnector, HeaderPlan, InnerHeader, MemoryCookieJar, Proto, Pseudo, SystemDns};
+
+    let pki = TestPki::generate();
+    let payload = Arc::new(make_payload(64 * 1024 + 123, 4242));
+    let h2_srv = TestH2Server::start(
+        Some(&pki),
+        Arc::clone(&payload),
+        H2ServerOptions {
+            pace_full_stream_ms: 0,
+            ..Default::default()
+        },
+    );
+
+    let url = format!("https://{}/dsl_h2.bin", h2_srv.addr);
+    let uri: http::Uri = url.parse().unwrap();
+    let mut jar = MemoryCookieJar::new();
+    jar.set_cookie(&uri, b"sid=h2a; Path=/").unwrap();
+    jar.set_cookie(&uri, b"theme=dark; Path=/").unwrap();
+
+    let plan = HeaderPlan::builder()
+        .pseudo_order([
+            Pseudo::Method,
+            Pseudo::Path,
+            Pseudo::Authority,
+            Pseudo::Scheme,
+        ])
+        .slots([
+            inner(InnerHeader::Host),
+            custom("X-H1-Only", "skip-in-h2").only(Proto::H11),
+            custom("sec-ch-ua", "\"Chromium\";v=\"131\""),
+            inner(InnerHeader::UserAgent),
+            custom("Accept", "*/*"),
+            inner(InnerHeader::Cookie),
+            custom("Priority", "u=1, i").only(Proto::H2_H3),
+            inner(InnerHeader::RemainingInner),
+        ])
+        .build();
+
+    let config = DownloadConfig {
+        max_connections: 1,
+        buffer_size: 16 * 1024,
+        http_version: HttpVersionPref::Http2,
+        user_agent: Some("H2DslUA/1.0".to_string()),
+        tls: pki.tls_config(),
+        ..Default::default()
+    };
+
+    let (client, writer) = Client::with_transport(SystemDns, DefaultConnector::new(), jar, config);
+    let out = TempFileGuard::new("h2_header_plan.bin");
+    let report = client
+        .run_with_writer(
+            writer,
+            client.download_to_path_with_headers(&url, out.path(), plan),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.http_version, HttpVersion::Http2);
+    assert_eq!(std::fs::read(out.path()).unwrap(), *payload);
+
+    let seen = h2_srv.stats.seen_headers.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let names: Vec<&str> = seen[0].iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            ":method",
+            ":path",
+            ":authority",
+            ":scheme",
+            "sec-ch-ua",
+            "user-agent",
+            "accept",
+            "cookie",
+            "cookie",
+            "priority",
+        ]
+    );
+    let cookies: Vec<&str> = seen[0]
+        .iter()
+        .filter(|(k, _)| k == "cookie")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(cookies.len(), 2);
+    assert!(cookies.contains(&"sid=h2a"));
+    assert!(cookies.contains(&"theme=dark"));
 }

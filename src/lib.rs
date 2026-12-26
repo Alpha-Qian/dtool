@@ -11,6 +11,7 @@
 pub mod cil;
 pub mod download;
 pub mod error;
+pub mod headers_dsl;
 pub mod page_alloc;
 pub mod transport;
 pub mod utils;
@@ -21,6 +22,11 @@ pub use download::{
     DownloadReport, DownloadRequest, ErrorHook, ErrorLog, NoopErrorHook, NoopProgressHook,
     ProgressHook, Segment, SegmentEnds, Task, TaskCreateResult, TaskFailure, TaskInitedError,
     TaskResult, TaskUninitedError, TransportError, plan_aligned_segments, segment_ends,
+};
+pub use headers_dsl::{
+    CaseHeaderName, CompiledHeaders, GroupSort, HeaderDslError, HeaderPlan, HeaderPlanBuilder,
+    HeaderSlot, InnerHeader, MissingInnerPolicy, Proto, Pseudo, PseudoValues, RequestContext,
+    RequestHeaders, TargetProto,
 };
 pub use page_alloc::{DEFAULT_BUFFER_SIZE, Mem, MemPool, PAGE_SIZE, Page4K, PagedBuffer};
 pub use transport::{

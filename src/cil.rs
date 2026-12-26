@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use http::{HeaderName, HeaderValue};
+use http::HeaderValue;
 
 use crate::download::client::{Client, DownloadConfig, DownloadRequest};
 use crate::download::download_stream::part_file_path;
 use crate::download::interface::{DownloadProgress, NoopErrorHook};
 use crate::download::result::{ConnectionMode, DownloadReport};
+use crate::headers_dsl::{CaseHeaderName, HeaderPlan};
 use crate::transport::header_praser::PackedTaskMeta;
 use crate::transport::interface::HttpVersionPref;
 use crate::transport::prase_headers::infer_filename_from_uri;
@@ -159,12 +160,12 @@ pub fn meta_file_path(output: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 解析单条 `"Name: Value"` 自定义请求头字符串。
-pub fn parse_header_pair(raw: &str) -> Result<(HeaderName, HeaderValue), String> {
+/// 解析单条 `"Name: Value"` 自定义请求头字符串（保留 HTTP/1.1 原始大小写）。
+pub fn parse_header_pair(raw: &str) -> Result<(CaseHeaderName, HeaderValue), String> {
     let Some((k, v)) = raw.split_once(':') else {
         return Err(format!("自定义请求头格式非法（期望 'Name: Value'）: {raw}"));
     };
-    let name = HeaderName::from_bytes(k.trim().as_bytes())
+    let name = CaseHeaderName::try_new(k.trim().to_string())
         .map_err(|e| format!("无效的请求头名称 '{}': {e}", k.trim()))?;
     let value = HeaderValue::from_str(v.trim())
         .map_err(|e| format!("无效的请求头值 '{}': {e}", v.trim()))?;
@@ -177,6 +178,7 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
     for raw in &args.headers {
         parsed_headers.push(parse_header_pair(raw)?);
     }
+    let parsed_header_plan = HeaderPlan::from_headers(parsed_headers);
 
     let connect_timeout = (args.connect_timeout_secs > 0)
         .then(|| Duration::from_secs(args.connect_timeout_secs));
@@ -220,8 +222,8 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
             if meta.raw_url != requested_uri {
                 return None;
             }
-            if !parsed_headers.is_empty() {
-                meta.custom_headers = parsed_headers.clone();
+            if !parsed_header_plan.is_empty() {
+                meta.custom_headers = parsed_header_plan.clone();
             }
             Some(meta)
         };
@@ -235,7 +237,7 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
                 DownloadRequest::from_checkpoint(meta, path.join(inferred)).with_part_file(true)
             } else {
                 DownloadRequest::to_dir(&args.url, path.clone())?
-                    .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v)))
+                    .with_headers(parsed_header_plan)
                     .with_part_file(args.resume)
             }
         }
@@ -244,12 +246,12 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
                 DownloadRequest::from_checkpoint(meta, path.clone()).with_part_file(true)
             } else {
                 DownloadRequest::to_file(&args.url, path.clone())?
-                    .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v)))
+                    .with_headers(parsed_header_plan)
                     .with_part_file(true)
             }
         }
         Some(path) => DownloadRequest::to_file(&args.url, path.clone())?
-            .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v))),
+            .with_headers(parsed_header_plan),
         None => {
             let cwd = std::env::current_dir()?;
             if args.resume
@@ -259,7 +261,7 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
                 DownloadRequest::from_checkpoint(meta, cwd.join(inferred)).with_part_file(true)
             } else {
                 DownloadRequest::to_dir(&args.url, cwd)?
-                    .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v)))
+                    .with_headers(parsed_header_plan)
                     .with_part_file(args.resume)
             }
         }
@@ -414,7 +416,8 @@ mod tests {
         assert!(args.quiet);
 
         let (k, v) = parse_header_pair(&args.headers[0]).unwrap();
-        assert_eq!(k, http::header::AUTHORIZATION);
+        assert_eq!(k.raw(), "Authorization");
+        assert_eq!(k.canonical(), &http::header::AUTHORIZATION);
         assert_eq!(v, "Bearer tok");
 
         // 互斥协议标志必须被 clap 拒绝

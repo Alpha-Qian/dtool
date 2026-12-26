@@ -31,6 +31,7 @@ cookie = "0.18.3"
 # HTTP/3 (QUIC) 与内置 BoringSSL (boringssl-boring-crate 默认开启)
 quiche = "0.30"
 boring = "5"
+bytes = "1.12.2"
 
 [target.'cfg(windows)'.dependencies]
 schannel = "0.1"

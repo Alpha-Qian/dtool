@@ -18,12 +18,13 @@ use compio::buf::BufResult;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
-use http::{HeaderName, HeaderValue, Uri};
+use http::Uri;
 use httparse::{EMPTY_HEADER, Header, Response as RawResponse, Status};
 use smallvec::SmallVec;
 
 use crate::download::error::{DownloadError, TransportError};
 use crate::download::interface::ErrorHook;
+use crate::headers_dsl::RequestHeaders;
 use crate::page_alloc::MemPool;
 use crate::transport::cookie_interface::CookieJar;
 use crate::transport::h2::{
@@ -376,15 +377,50 @@ impl<H1St> TaskSessions<H1St> {
     }
 
     /// 通知所有活跃 H2/H3 会话优雅关闭，并释放空闲 H1 连接。
+    ///
+    /// 保留 `h2_pool` 与 `h3_pool` 句柄直至后台驱动完全退出后由 [`Self::drain_session_pages_into`]
+    /// 统一回收空闲 4KB 地址对齐页回 [`MemPool`]。
     pub(crate) fn shutdown_all(&mut self) {
-        for (_, h) in self.h2_pool.drain(..) {
+        for (_, h) in &self.h2_pool {
             h.request_shutdown();
         }
-        for (_, h) in self.h3_pool.drain(..) {
+        for (_, h) in &self.h3_pool {
             h.request_shutdown();
         }
         self.h1_idle.clear();
         self.wake_h2_waiters();
+    }
+
+    /// 清理驱动已退出的 H2 / H3 会话句柄，并将其暂存的空闲 4KB 对齐页及时归还 [`MemPool`]。
+    pub(crate) fn prune_exited_and_reclaim(&mut self, mem_pool: &UnsafeCell<MemPool>) {
+        let mut i = 0;
+        while i < self.h2_pool.len() {
+            if self.h2_pool[i].1.is_driver_exited() {
+                let (_, h) = self.h2_pool.swap_remove(i);
+                h.drain_free_pages_into(mem_pool);
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.h3_pool.len() {
+            if self.h3_pool[j].1.is_driver_exited() {
+                let (_, h) = self.h3_pool.swap_remove(j);
+                h.drain_free_pages_into(mem_pool);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    /// 在所有 H2 / H3 驱动退出（或任务被取消清理）后，将所有会话内暂存的空闲 4KB 对齐页归还 [`MemPool`]。
+    pub(crate) fn drain_session_pages_into(&mut self, mem_pool: &UnsafeCell<MemPool>) {
+        for (_, h) in self.h2_pool.drain(..) {
+            h.drain_free_pages_into(mem_pool);
+        }
+        for (_, h) in self.h3_pool.drain(..) {
+            h.drain_free_pages_into(mem_pool);
+        }
     }
 }
 
@@ -524,6 +560,7 @@ pub(crate) struct SessionContext<'a, C, D, T: TransportProvider, E> {
     pub(crate) tls_config: &'a TlsConfig,
     pub(crate) h2_config: H2Config,
     pub(crate) h3_config: H3Config,
+    pub(crate) buffer_size: usize,
     pub(crate) user_agent: Option<&'a str>,
     pub(crate) max_redirects: usize,
 }
@@ -591,7 +628,7 @@ fn invalidate_dns_cache<C, D, T: TransportProvider, E>(
 async fn send_single_hop<C, D, T, E>(
     ctx: &SessionContext<'_, C, D, T, E>,
     url: &Uri,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
     allow_idle_h1_reuse: bool,
 ) -> Result<(OwnedResponseHead, ExchangeBody<T::H1Stream>), DownloadError>
 where
@@ -662,6 +699,9 @@ where
     let mut h2_connect_permit: Option<H2ConnectPermit<'_, T::H1Stream>> = None;
 
     if allow_h2_pool {
+        // 先及时回收已退出 H2/H3 连接的空闲 4KB 对齐页回 MemPool
+        // SAFETY: 单线程同步清理已退出句柄。
+        unsafe { (&mut *ctx.sessions.get()).prune_exited_and_reclaim(ctx.mem_pool) };
         loop {
             match acquire_h2_or_wait(
                 ctx.sessions,
@@ -672,6 +712,7 @@ where
             .await
             {
                 H2AcquireAction::Reuse(h2_handle) => {
+                    h2_handle.configure_page_pool(ctx.buffer_size, ctx.mem_pool, 4);
                     match h2_handle.send_request(
                         url,
                         send_headers,
@@ -758,6 +799,8 @@ where
         }
         NegotiatedTransport::H2 { rx, tx, tls } => {
             let (h2_handle, h2_init) = H2ClientHandle::from_parts(rx, tx, tls, ctx.h2_config);
+            // 在启动 H2 驱动前先从 MemPool 预填充 4KB 地址对齐内存页，确保首帧 DATA 即直写 MemPool 对齐页
+            h2_handle.configure_page_pool(ctx.buffer_size, ctx.mem_pool, 4);
             let mut stream =
                 h2_handle.send_request(url, send_headers, cookie_header.as_deref(), ctx.user_agent)?;
             {
@@ -787,7 +830,7 @@ async fn send_over_h3<C, D, T, E>(
     ctx: &SessionContext<'_, C, D, T, E>,
     url: &Uri,
     origin: &OriginKey,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
     cookie_header: Option<&[u8]>,
 ) -> Result<(OwnedResponseHead, ExchangeBody<T::H1Stream>), DownloadError>
 where
@@ -795,11 +838,14 @@ where
     T: TransportProvider,
 {
     let pooled = {
-        // SAFETY: 单线程同步查找可复用的同源 H3 会话。
-        unsafe { (&mut *ctx.sessions.get()).find_h3(origin) }
+        // SAFETY: 单线程同步回收已退出会话对齐页并查找可复用的同源 H3 会话。
+        let s = unsafe { &mut *ctx.sessions.get() };
+        s.prune_exited_and_reclaim(ctx.mem_pool);
+        s.find_h3(origin)
     };
 
     if let Some(h3_handle) = pooled {
+        h3_handle.configure_page_pool(ctx.buffer_size, ctx.mem_pool, 4);
         match h3_handle.send_request(url, send_headers, cookie_header, ctx.user_agent) {
             Ok(mut stream) => {
                 let head = stream.read_headers().await?;
@@ -832,6 +878,9 @@ where
         }
     };
 
+    // 在启动 H3 驱动前先从 MemPool 预填充 4KB 地址对齐内存页，确保首包 DATA 即直写 MemPool 对齐页
+    h3_handle.configure_page_pool(ctx.buffer_size, ctx.mem_pool, 4);
+
     {
         // SAFETY: 单线程同步注册 H3 会话并提交驱动初始化包。
         unsafe {
@@ -857,7 +906,7 @@ async fn send_over_h1_stream<C, D, T, E>(
     url: &Uri,
     origin: &OriginKey,
     mut stream: T::H1Stream,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
 ) -> Result<(OwnedResponseHead, ExchangeBody<T::H1Stream>), DownloadError>
 where
     C: CookieJar,
@@ -947,7 +996,7 @@ fn parse_h1_head_owned(head_bytes: &[u8]) -> Result<Option<ParsedH1Head>, H1Erro
 pub(crate) async fn exchange_with_redirects<C, D, T, E>(
     ctx: &SessionContext<'_, C, D, T, E>,
     mut url: Uri,
-    send_headers: &[(HeaderName, HeaderValue)],
+    send_headers: &RequestHeaders,
     allow_idle_h1_reuse: bool,
 ) -> Result<ExchangeResult<T::H1Stream>, DownloadError>
 where
@@ -962,18 +1011,9 @@ where
     let mut crossed_origin = false;
 
     loop {
-        let filtered: SmallVec<[(HeaderName, HeaderValue); 8]>;
-        let effective_headers: &[(HeaderName, HeaderValue)] = if crossed_origin {
-            filtered = send_headers
-                .iter()
-                .filter(|(name, _)| {
-                    *name != http::header::AUTHORIZATION
-                        && *name != http::header::PROXY_AUTHORIZATION
-                        && *name != http::header::COOKIE
-                        && *name != http::header::HOST
-                })
-                .cloned()
-                .collect();
+        let filtered;
+        let effective_headers: &RequestHeaders = if crossed_origin {
+            filtered = send_headers.without_cross_origin_sensitive_headers();
             &filtered
         } else {
             send_headers
@@ -1090,12 +1130,14 @@ mod tests {
         let origin = test_origin();
         let uri: Uri = "https://example.com/file.bin".parse().unwrap();
 
+        let empty_req = RequestHeaders::default();
+
         // 1. 首连接建连（limit = 2）
         let d1 = unsafe { (&mut *sessions.get()).try_acquire_h2(&origin, Some(2)) };
         assert!(matches!(d1, H2AcquireDecision::DialNew));
         let p1 = H2ConnectPermit::new(&sessions, origin.clone());
         let h1 = dummy_h2_handle();
-        let s1 = h1.send_request(&uri, &[], None, None).unwrap();
+        let s1 = h1.send_request(&uri, &empty_req, None, None).unwrap();
         p1.commit_h2(h1.clone());
 
         // 2. h1 已有 1 条活跃流且总数 1 < 2 -> 应主动建第 2 条 TCP 连接
@@ -1108,12 +1150,12 @@ mod tests {
         let H2AcquireDecision::Reuse(h_reused) = d3 else {
             panic!("达到上限且 h1 可开流时应复用 h1");
         };
-        let s2 = h_reused.send_request(&uri, &[], None, None).unwrap();
+        let s2 = h_reused.send_request(&uri, &empty_req, None, None).unwrap();
         assert_eq!(h1.active_stream_count(), 2);
 
         // 4. 提交第 2 条连接（活跃流为 1）
         let h2 = dummy_h2_handle();
-        let s3 = h2.send_request(&uri, &[], None, None).unwrap();
+        let s3 = h2.send_request(&uri, &empty_req, None, None).unwrap();
         p2.commit_h2(h2.clone());
         assert_eq!(h2.active_stream_count(), 1);
 
@@ -1123,7 +1165,7 @@ mod tests {
             panic!("应复用最少活跃流的连接");
         };
         assert_eq!(h_balanced.active_stream_count(), 1);
-        let s4 = h_balanced.send_request(&uri, &[], None, None).unwrap();
+        let s4 = h_balanced.send_request(&uri, &empty_req, None, None).unwrap();
         assert_eq!(h2.active_stream_count(), 2);
 
         // 6. 释放 h2 的两条流使其变为空闲（0 活跃流）；即使上限放宽到 4，也应优先 0-RTT 复用空闲连接

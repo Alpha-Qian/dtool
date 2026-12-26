@@ -17,16 +17,19 @@ use std::task::{Poll, Waker};
 use compio::buf::BufResult;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures::future::{Either, select};
-use http::{HeaderName, HeaderValue, Uri};
+use http::Uri;
 use smallvec::SmallVec;
 
-use super::proto::{H2Proto, H2ResponseHead, ProtoWake};
+use super::proto::{AlignedPagePoll, H2Proto, H2ResponseHead, PlaintextPull, ProtoWake};
 use super::{H2Config, H2Error};
+use crate::headers_dsl::compiler::{DownloadCompileInput, compile_download_headers};
+use crate::headers_dsl::{CompiledHeaders, RequestHeaders, TargetProto};
+use crate::page_alloc::MemPool;
+use crate::page_alloc::freeze_vec::PinData;
 use crate::transport::http_methods::DEFAULT_USER_AGENT;
 use crate::transport::tls::{TlsCodec, TlsReadOutcome};
 
 const NET_READ_BUF_SIZE: usize = 64 * 1024;
-const TLS_PLAIN_CHUNK_SIZE: usize = 32 * 1024;
 
 /// 同一 HTTP/2 连接内由 [`H2ClientHandle`]、各 [`H2ResponseStream`] 与 [`drive_h2_connection`] 共享的同步状态。
 pub(crate) struct H2Shared {
@@ -171,30 +174,44 @@ impl H2ClientHandle {
         unsafe { (&mut *self.shared.get()).register_slot_waiter(waker) };
     }
 
+    /// 配置本连接的 4KB 对齐目标页尺寸，并从外部 [`MemPool`] 预补充空闲 4KB 对齐页供 DATA 帧直写。
+    pub(crate) fn configure_page_pool(
+        &self,
+        page_size: usize,
+        mem_pool: &UnsafeCell<MemPool>,
+        prefill_pages: usize,
+    ) {
+        // SAFETY: 单线程同步配置对齐页尺寸并补充空闲对齐页，块结束释放借用。
+        unsafe {
+            (&mut *self.shared.get())
+                .proto
+                .configure_page_pool(page_size, mem_pool, prefill_pages);
+        }
+    }
+
+    /// 将本连接空闲页池中暂存的所有 4KB 地址对齐页归还外部 [`MemPool`]，确保任务结束后零泄漏。
+    pub(crate) fn drain_free_pages_into(&self, mem_pool: &UnsafeCell<MemPool>) {
+        // SAFETY: 单线程同步批量回收空闲对齐页。
+        unsafe {
+            (&mut *self.shared.get())
+                .proto
+                .drain_free_pages_into(mem_pool);
+        }
+    }
+
     /// 在本连接上发起一次 HTTP/2 GET 请求并返回对应的响应流句柄。
     ///
-    /// 内置协议头始终强制覆盖自定义头：
-    /// - 强制按 URI 构造 `:method` / `:scheme` / `:authority` / `:path` 伪头；
-    /// - 剥离 `host` 与 HTTP/1.1 逐跳连接头（`connection`/`keep-alive`/`proxy-connection`/`transfer-encoding`/`upgrade` 及非 `trailers` 的 `te`）；
-    /// - 当 `default_user_agent` 为 `Some` 时强制覆盖自定义 `user-agent`（为 `None` 时允许自定义 UA，均缺省则补 `DEFAULT_USER_AGENT`）；
-    /// - 当 `cookie_header` 非空时强制覆盖自定义 `cookie`（为空或 `None` 时保留自定义 `cookie`）。
+    /// 基于 [`RequestHeaders`] 中的声明式 [`crate::HeaderPlan`] 编译最终伪头部顺序与普通头线序，
+    /// 并强制覆盖内置协议头（`:authority`、`Range`/`If-Range`、非空 `CookieJar` 的 `cookie`、显式 `default_user_agent`）
+    /// 与剔除 RFC 9113 §8.2.2 禁令头。
     pub fn send_request(
         &self,
         uri: &Uri,
-        extra_headers: &[(HeaderName, HeaderValue)],
+        req_headers: &RequestHeaders,
         cookie_header: Option<&[u8]>,
         default_user_agent: Option<&str>,
     ) -> Result<H2ResponseStream, H2Error> {
-        let authority: &[u8] = uri
-            .authority()
-            .ok_or(H2Error::InvalidUrl)?
-            .as_str()
-            .as_bytes();
-        let scheme = uri.scheme_str().unwrap_or("https").as_bytes();
-        let path = uri
-            .path_and_query()
-            .map_or("/", |pq| pq.as_str())
-            .as_bytes();
+        let _authority = uri.authority().ok_or(H2Error::InvalidUrl)?;
 
         if let Some(ua) = default_user_agent
             && ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -208,49 +225,30 @@ impl H2ClientHandle {
             return Err(H2Error::InvalidHeader("Cookie 包含非法控制字符"));
         }
 
-        let mut req_headers: SmallVec<[(&[u8], &[u8]); 16]> = SmallVec::new();
-        req_headers.push((b":method", b"GET"));
-        req_headers.push((b":scheme", scheme));
-        req_headers.push((b":authority", authority));
-        req_headers.push((b":path", path));
+        let compiled = compile_download_headers(DownloadCompileInput {
+            target: TargetProto::H2,
+            url: uri,
+            req_headers,
+            jar_cookie,
+            default_user_agent,
+            fallback_user_agent: DEFAULT_USER_AGENT,
+        })?;
+        let CompiledHeaders::H2 {
+            pseudo_headers,
+            headers,
+            ..
+        } = compiled
+        else {
+            unreachable!("TargetProto::H2 必返回 CompiledHeaders::H2");
+        };
 
-        let has_explicit_ua = default_user_agent.is_some();
-        let has_jar_cookie = jar_cookie.is_some();
-        let mut has_custom_ua = false;
-        for (name, value) in extra_headers {
-            let n = name.as_str();
-            // RFC 9113 §8.2.2：禁止在 HTTP/2 中发送逐跳连接头（`te` 仅允许 `trailers`）；`host` 强制由 `:authority` 取代
-            if n.eq_ignore_ascii_case("host")
-                || n.eq_ignore_ascii_case("connection")
-                || n.eq_ignore_ascii_case("keep-alive")
-                || n.eq_ignore_ascii_case("proxy-connection")
-                || n.eq_ignore_ascii_case("transfer-encoding")
-                || n.eq_ignore_ascii_case("upgrade")
-                || (n.eq_ignore_ascii_case("te") && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
-            {
-                continue;
-            }
-            if *name == http::header::USER_AGENT {
-                if has_explicit_ua {
-                    continue;
-                }
-                has_custom_ua = true;
-            }
-            if *name == http::header::COOKIE && has_jar_cookie {
-                continue;
-            }
-            // http::HeaderName 保证全小写 ASCII
-            req_headers.push((n.as_bytes(), value.as_bytes()));
+        let mut wire_headers: SmallVec<[(&[u8], &[u8]); 16]> =
+            SmallVec::with_capacity(pseudo_headers.len() + headers.len());
+        for (p, v) in &pseudo_headers {
+            wire_headers.push((p.as_str().as_bytes(), v.as_ref()));
         }
-
-        if let Some(ua) = default_user_agent {
-            req_headers.push((b"user-agent", ua.as_bytes()));
-        } else if !has_custom_ua {
-            req_headers.push((b"user-agent", DEFAULT_USER_AGENT.as_bytes()));
-        }
-
-        if let Some(cookie) = jar_cookie {
-            req_headers.push((b"cookie", cookie));
+        for (k, v) in &headers {
+            wire_headers.push((k.as_str().as_bytes(), v.as_bytes()));
         }
 
         let stream_id = {
@@ -259,7 +257,7 @@ impl H2ClientHandle {
             if st.driver_exited {
                 return Err(H2Error::ConnectionClosed);
             }
-            let sid = st.proto.open_request_stream(req_headers)?;
+            let sid = st.proto.open_request_stream(wire_headers)?;
             st.wake_driver();
             sid
         };
@@ -351,6 +349,58 @@ impl H2ResponseStream {
         match res {
             Ok(0) | Err(_) => self.finish_local(),
             Ok(_) => {}
+        }
+        res
+    }
+
+    /// 零拷贝异步获取一块 4KB 地址对齐 [`PinData`] 响应体页，优先直接移交由流式帧解析器写满的 [`MemPool`] 对齐页。
+    ///
+    /// - 每次调用前自动确保连接空闲页池有来自 `mem_pool` 的 4KB 对齐页可供 DATA 帧直写；
+    /// - 常规 4KB 对齐分段与 EOF 流（`front_offset == 0`）下，直接将满页或终页所有权零拷贝移交调用方用于 Direct I/O 落盘；
+    /// - `is_exact_tail == true` 表示本次读取的 `max_bytes` 即为该流剩余全部需求（如最后一块或嗅探收缩尾段），
+    ///   即使队首页略大于 `max_bytes` 也可直接整页移交并就地 `truncate(max_bytes)`，避免额外拷贝；
+    /// - 返回 `Ok(None)` 表示已到达干净 `END_STREAM`。
+    pub(crate) async fn read_aligned_page(
+        &mut self,
+        mem_pool: &UnsafeCell<MemPool>,
+        max_bytes: usize,
+        is_exact_tail: bool,
+    ) -> Result<Option<PinData>, H2Error> {
+        if max_bytes == 0 {
+            return Ok(None);
+        }
+        let shared = &self.shared;
+        let sid = self.stream_id;
+        let res = std::future::poll_fn(|cx| {
+            // SAFETY: 单线程同步补充对齐页、零拷贝移交就绪页并触发流控窗口更新，返回前释放借用。
+            let st = unsafe { &mut *shared.get() };
+            let driver_exited = st.driver_exited;
+            match st.proto.read_stream_aligned_page(
+                sid,
+                mem_pool,
+                max_bytes,
+                is_exact_tail,
+                driver_exited,
+            ) {
+                Ok(AlignedPagePoll::Page(page)) => {
+                    if st.proto.has_pending_tx() {
+                        st.wake_driver();
+                    }
+                    Poll::Ready(Ok(Some(page)))
+                }
+                Ok(AlignedPagePoll::Eof) => Poll::Ready(Ok(None)),
+                Ok(AlignedPagePoll::Pending) => {
+                    st.stream_wakers.insert(sid, cx.waker().clone());
+                    Poll::Pending
+                }
+                Err(e) => Poll::Ready(Err(e)),
+            }
+        })
+        .await;
+
+        match &res {
+            Ok(None) | Err(_) => self.finish_local(),
+            Ok(Some(_)) => {}
         }
         res
     }
@@ -461,11 +511,9 @@ where
         mut tls,
     } = init;
 
-    let mut plain_scratch = vec![0u8; TLS_PLAIN_CHUNK_SIZE];
-
     // 若 TLS 握手末尾已携带服务端首包（如 SETTINGS 与 ServerFinished 粘包到达），先同步解密消费
     if let Some(codec) = tls.as_mut()
-        && let Err(e) = drain_tls_into_proto(codec, &mut plain_scratch, &shared)
+        && let Err(e) = drain_tls_into_proto(codec, &shared)
     {
         finish_driver_with_error(&shared, e);
         return;
@@ -511,19 +559,24 @@ where
 
         let wake_fut = pin!(wait_driver_wakeup(&shared));
         match select(rx_fut.as_mut(), wake_fut).await {
-            Either::Left(((read_res, rx_back, net_buf), _)) => match read_res {
+            Either::Left(((read_res, rx_back, mut net_buf), _)) => match read_res {
                 Ok(0) => {
                     if let Some(codec) = tls.as_mut() {
                         codec.set_rx_eof();
-                        let _ = drain_tls_into_proto(codec, &mut plain_scratch, &shared);
+                        let _ = drain_tls_into_proto(codec, &shared);
                     }
                     finish_driver_with_error(&shared, H2Error::ConnectionClosed);
                     return;
                 }
                 Ok(n) => {
+                    net_buf.truncate(n);
                     let feed_res = if let Some(codec) = tls.as_mut() {
-                        codec.push_rx_ciphertext(&net_buf[..n]);
-                        drain_tls_into_proto(codec, &mut plain_scratch, &shared)
+                        // 零拷贝交换底层密文缓冲区指针（避免 `net_buf -> BioBuf` 二次拷贝）
+                        codec.push_rx_ciphertext_buf(&mut net_buf);
+                        if net_buf.capacity() < NET_READ_BUF_SIZE {
+                            net_buf.reserve(NET_READ_BUF_SIZE);
+                        }
+                        drain_tls_into_proto(codec, &shared)
                     } else {
                         feed_plaintext_to_proto(&shared, &net_buf[..n])
                     };
@@ -549,24 +602,43 @@ where
     }
 }
 
+/// 将 BoringSSL 解密后的明文零中转直接喂入 `H2Proto` 流式帧解析器：
+/// DATA 帧负载直接解密落入目标流的 4KB 地址对齐 [`PinData`] 内存页，彻底消除 `plain_scratch` 与 `rx_buf`。
 fn drain_tls_into_proto(
     codec: &mut TlsCodec,
-    plain_scratch: &mut [u8],
     shared: &UnsafeCell<H2Shared>,
 ) -> Result<(), H2Error> {
-    loop {
+    // SAFETY: 单线程同步解密并驱动 H2Proto，块结束即释放借用。
+    let st = unsafe { &mut *shared.get() };
+    let prev_can_open = st.proto.can_open_stream();
+    let prev_draining = st.proto.is_closed_or_draining();
+    let mut wakes = std::mem::take(&mut st.wakes_scratch);
+    let res = st.proto.receive_from_reader(&mut wakes, |dst| {
         match codec
-            .read_plaintext(plain_scratch)
+            .read_plaintext(dst)
             .map_err(|e| H2Error::Io(e.to_string()))?
         {
-            TlsReadOutcome::Bytes(0) | TlsReadOutcome::WantRead => return Ok(()),
-            TlsReadOutcome::Bytes(n) => {
-                feed_plaintext_to_proto(shared, &plain_scratch[..n])?;
-            }
-            TlsReadOutcome::Eof => {
-                return Err(H2Error::ConnectionClosed);
-            }
+            TlsReadOutcome::Bytes(0) | TlsReadOutcome::WantRead => Ok(PlaintextPull::WantMore),
+            TlsReadOutcome::Bytes(n) => Ok(PlaintextPull::Bytes(n)),
+            TlsReadOutcome::Eof => Ok(PlaintextPull::Eof),
         }
+    });
+    // 即使随后遇到 EOF（如服务端末帧携带 END_STREAM 并紧接 TLS close_notify），也须先唤醒已就绪的流
+    if res.is_ok() {
+        st.apply_wakes(&wakes);
+        if st.proto.can_open_stream() != prev_can_open
+            || st.proto.is_closed_or_draining() != prev_draining
+        {
+            st.wake_slot_waiters();
+        }
+    }
+    wakes.clear();
+    st.wakes_scratch = wakes;
+
+    match res {
+        Ok(true) => Err(H2Error::ConnectionClosed),
+        Ok(false) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -656,6 +728,8 @@ mod tests {
 
     #[test]
     fn h2_send_request_enforces_builtin_header_overrides() {
+        use crate::headers_dsl::dsl::{custom, inner};
+        use crate::headers_dsl::{HeaderPlan, InnerHeader, Pseudo};
         use crate::transport::h2::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, parse_frame};
         use crate::transport::h2::hpack::HpackDecoder;
 
@@ -675,21 +749,36 @@ mod tests {
             shared: Rc::clone(&shared),
         };
         let uri: Uri = "https://real.example.com:8443/path?q=1".parse().unwrap();
-        let custom = vec![
-            (http::header::HOST, HeaderValue::from_static("spoof.example.com")),
-            (http::header::CONNECTION, HeaderValue::from_static("keep-alive")),
-            (http::header::TE, HeaderValue::from_static("gzip")),
-            (http::header::TE, HeaderValue::from_static("trailers")),
-            (http::header::USER_AGENT, HeaderValue::from_static("CustomUA/1.0")),
-            (http::header::COOKIE, HeaderValue::from_static("custom=1")),
-            (HeaderName::from_static("x-trace"), HeaderValue::from_static("t1")),
-        ];
+        let plan = HeaderPlan::builder()
+            .pseudo_order([
+                Pseudo::Method,
+                Pseudo::Path,
+                Pseudo::Authority,
+                Pseudo::Scheme,
+            ])
+            .slots([
+                custom("Host", "spoof.example.com"),
+                custom("Connection", "keep-alive"),
+                custom("TE", "gzip"),
+                custom("TE", "trailers"),
+                custom("User-Agent", "CustomUA/1.0"),
+                custom("Cookie", "custom=1"),
+                custom("X-Trace", "t1"),
+                inner(InnerHeader::RemainingInner),
+            ])
+            .build();
+        let req_headers = RequestHeaders::from_plan(plan);
 
         let mut dec = HpackDecoder::default();
 
-        // 1. 显式 UA 与非空 CookieJar 值必须强制覆盖自定义头
+        // 1. 显式 UA 与非空 CookieJar 值必须强制覆盖自定义头，且伪头部遵循 DSL 声明顺序
         let _s1 = handle
-            .send_request(&uri, &custom, Some(b"jar=42"), Some("ExplicitUA/2.0"))
+            .send_request(
+                &uri,
+                &req_headers,
+                Some(b"jar=42; theme=dark"),
+                Some("ExplicitUA/2.0"),
+            )
             .unwrap();
         let tx1 = unsafe { (&mut *shared.get()).proto.take_tx() };
         let hdr1 = FrameHeader::parse(tx1[..FRAME_HEADER_LEN].try_into().unwrap());
@@ -702,6 +791,20 @@ mod tests {
             panic!("预期 HEADERS 帧");
         };
         let decoded1 = dec.decode(header_block_fragment).unwrap();
+        let pseudos1: Vec<&[u8]> = decoded1
+            .iter()
+            .take(4)
+            .map(|(k, _)| k.as_slice())
+            .collect();
+        assert_eq!(
+            pseudos1,
+            vec![
+                b":method".as_slice(),
+                b":path",
+                b":authority",
+                b":scheme"
+            ]
+        );
         assert!(decoded1.contains(&(b":authority".to_vec(), b"real.example.com:8443".to_vec())));
         assert!(!decoded1.iter().any(|(k, _)| k == b"host" || k == b"connection"));
         assert!(decoded1.contains(&(b"te".to_vec(), b"trailers".to_vec())));
@@ -711,12 +814,13 @@ mod tests {
             1
         );
         assert!(decoded1.contains(&(b"user-agent".to_vec(), b"ExplicitUA/2.0".to_vec())));
-        assert_eq!(decoded1.iter().filter(|(k, _)| k == b"cookie").count(), 1);
+        assert_eq!(decoded1.iter().filter(|(k, _)| k == b"cookie").count(), 2);
         assert!(decoded1.contains(&(b"cookie".to_vec(), b"jar=42".to_vec())));
+        assert!(decoded1.contains(&(b"cookie".to_vec(), b"theme=dark".to_vec())));
         assert!(decoded1.contains(&(b"x-trace".to_vec(), b"t1".to_vec())));
 
         // 2. 未配置显式 UA 且无 CookieJar 值时，允许保留自定义 UA 与 Cookie
-        let _s2 = handle.send_request(&uri, &custom, None, None).unwrap();
+        let _s2 = handle.send_request(&uri, &req_headers, None, None).unwrap();
         let tx2 = unsafe { (&mut *shared.get()).proto.take_tx() };
         let hdr2 = FrameHeader::parse(tx2[..FRAME_HEADER_LEN].try_into().unwrap());
         let Frame::Headers {
@@ -732,8 +836,9 @@ mod tests {
         assert!(decoded2.contains(&(b"cookie".to_vec(), b"custom=1".to_vec())));
 
         // 3. 含控制字符的 Cookie 必须拒绝
+        let empty = RequestHeaders::default();
         assert!(matches!(
-            handle.send_request(&uri, &[], Some(b"bad\r\ncookie"), None),
+            handle.send_request(&uri, &empty, Some(b"bad\r\ncookie"), None),
             Err(H2Error::InvalidHeader(_))
         ));
     }

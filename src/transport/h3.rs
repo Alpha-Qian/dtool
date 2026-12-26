@@ -7,6 +7,7 @@ pub mod driver;
 
 use thiserror::Error;
 
+use crate::headers_dsl::HeaderDslError;
 use crate::transport::tls::TlsError;
 
 pub use driver::{
@@ -47,6 +48,8 @@ pub enum H3Error {
     InvalidUrl,
     #[error("HTTP/3 非法请求头: {0}")]
     InvalidHeader(&'static str),
+    #[error("HTTP/3 请求头 DSL 编译错误: {0}")]
+    HeaderDsl(#[from] HeaderDslError),
     #[error("HTTP/3 TLS 配置错误: {0}")]
     Tls(String),
     #[error("HTTP/3 QUIC 握手失败: {0}")]

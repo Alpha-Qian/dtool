@@ -19,6 +19,9 @@ pub struct Task {
     pub(crate) file_size: Option<u64>,
     pub(crate) suggested_filename: Option<String>,
     pub(crate) file: File,
+    /// 可选 Direct I/O 写入句柄（Windows `FILE_FLAG_NO_BUFFERING` / Linux `O_DIRECT`），
+    /// 仅对 4096 字节地址、偏移与长度均对齐的页块生效；不支持时为 `None` 自动走普通 `file`。
+    pub(crate) direct_file: Option<File>,
     /// 连接类型及分段状态机
     pub(crate) connect_info: ConnectType,
 }
@@ -70,8 +73,15 @@ impl Task {
             file_size,
             suggested_filename,
             file,
+            direct_file: None,
             connect_info,
         }
+    }
+
+    /// 为任务附加可选 Direct I/O 写入句柄。
+    pub(crate) fn with_direct_file(mut self, direct_file: Option<File>) -> Self {
+        self.direct_file = direct_file;
+        self
     }
 
     /// 切换状态机至多连接模式（`MutiConnect`）。

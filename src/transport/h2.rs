@@ -15,6 +15,8 @@ pub mod proto;
 
 use thiserror::Error;
 
+use crate::headers_dsl::HeaderDslError;
+
 pub use driver::{H2ClientHandle, H2DriverInit, H2ResponseStream, drive_h2_connection};
 pub use frame::ErrorCode;
 pub use proto::{H2Proto, H2ResponseHead};
@@ -66,4 +68,6 @@ pub enum H2Error {
     InvalidUrl,
     #[error("HTTP/2 非法请求头: {0}")]
     InvalidHeader(&'static str),
+    #[error("HTTP/2 请求头 DSL 编译错误: {0}")]
+    HeaderDsl(#[from] HeaderDslError),
 }

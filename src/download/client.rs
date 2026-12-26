@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use http::{HeaderName, HeaderValue, Uri};
+use http::{HeaderValue, Uri};
 use slab::Slab;
 
 use crate::download::download_stream::{OutputTarget, execute_download_task};
@@ -22,6 +22,7 @@ use crate::download::interface::{
 use crate::download::result::{DownloadReport, TaskFailure, TaskUninitedError};
 use crate::download::schedule::ALIGN;
 use crate::download::task::Task;
+use crate::headers_dsl::{CaseHeaderName, HeaderPlan};
 use crate::page_alloc::{DEFAULT_BUFFER_SIZE, MemPool, PAGE_SIZE, align_up_4k};
 use crate::transport::header_praser::PackedTaskMeta;
 use crate::transport::interface::{
@@ -52,8 +53,9 @@ pub struct DownloadConfig {
     pub max_retries: usize,
     /// 可选自定义 `User-Agent`（显式设置为 `Some(...)` 时强制覆盖自定义请求头中的 `User-Agent`；为 `None` 时允许自定义 `User-Agent`，均未指定则使用默认 `dtool/<version>`）
     pub user_agent: Option<String>,
-    /// 客户端级默认自定义请求头（应用于所有下载任务；同任务同名自定义头会覆盖此处默认头，内置协议与分段头始终强制覆盖）
-    pub default_headers: Vec<(HeaderName, HeaderValue)>,
+    /// 客户端级默认自定义请求头蓝图（支持 H1/H2/H3 线序控制、伪头顺序、H11 大小写保留与协议过滤；
+    /// 同任务同名自定义头会覆盖此处默认头，内置协议与分段头始终强制覆盖）
+    pub default_headers: HeaderPlan,
     /// 单次连接建立（含 DNS 与响应头读取）超时时间（默认 `30s`，`None` 或 `0` 表示不限制）
     pub connect_timeout: Option<Duration>,
     /// 响应体单次网络读取空闲超时时间（默认 `30s`，`None` 或 `0` 表示不限制）
@@ -85,7 +87,7 @@ impl Default for DownloadConfig {
             max_redirects: 10,
             max_retries: 3,
             user_agent: None,
-            default_headers: Vec::new(),
+            default_headers: HeaderPlan::default(),
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Some(Duration::from_secs(30)),
             retry_initial_backoff: Duration::from_millis(200),
@@ -120,22 +122,19 @@ impl DownloadConfig {
         }
     }
 
-    /// 追加单个客户端默认自定义请求头。
-    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.default_headers.push((name, value));
+    /// 追加单个客户端默认自定义请求头（接受 [`http::HeaderName`] 或保留 H11 大小写的 [`CaseHeaderName`]）。
+    pub fn with_header(mut self, name: impl Into<CaseHeaderName>, value: HeaderValue) -> Self {
+        self.default_headers.push_header(name, value);
         self
     }
 
-    /// 通过动态分发迭代器批量追加客户端默认自定义请求头（避免泛型单态化膨胀）。
+    /// 设置/合并客户端级默认声明式请求头蓝图 [`HeaderPlan`]。
     ///
     /// 内置协议与分段头（`Host`/`:authority`、`Connection`/逐跳头、`Range`、`If-Range`）、
-    /// 非空 `CookieJar` 的 `Cookie` 以及显式配置的 `user_agent` 将在发送时强制覆盖同名自定义头。
-    pub fn with_headers<'a>(
-        mut self,
-        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
-    ) -> Self {
-        self.default_headers
-            .extend(headers.map(|(k, v)| (k.clone(), v.clone())));
+    /// 非空 `CookieJar` 的 `Cookie` 以及显式配置的 `user_agent` 将在发送时强制覆盖同名自定义头，
+    /// 并严格遵循蓝图中对应 [`crate::InnerHeader`] 槽位的线序与大小写配置。
+    pub fn with_headers(mut self, headers: HeaderPlan) -> Self {
+        self.default_headers = headers.merge_defaults(&self.default_headers);
         self
     }
 }
@@ -210,20 +209,15 @@ impl DownloadRequest {
         }
     }
 
-    /// 追加单个自定义请求头（内置协议与分段头始终强制覆盖）。
-    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.packed.custom_headers.push((name, value));
+    /// 追加单个自定义请求头（接受 [`http::HeaderName`] 或保留 H11 大小写的 [`CaseHeaderName`]；内置协议与分段头始终强制覆盖）。
+    pub fn with_header(mut self, name: impl Into<CaseHeaderName>, value: HeaderValue) -> Self {
+        self.packed.custom_headers.push_header(name, value);
         self
     }
 
-    /// 通过动态分发迭代器批量追加自定义请求头（避免泛型单态化膨胀；内置协议与分段头始终强制覆盖）。
-    pub fn with_headers<'a>(
-        mut self,
-        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
-    ) -> Self {
-        self.packed
-            .custom_headers
-            .extend(headers.map(|(k, v)| (k.clone(), v.clone())));
+    /// 设置/合并本次任务的声明式请求头蓝图 [`HeaderPlan`]（内置协议与分段头始终强制覆盖）。
+    pub fn with_headers(mut self, headers: HeaderPlan) -> Self {
+        self.packed.custom_headers = headers.merge_defaults(&self.packed.custom_headers);
         self
     }
 
@@ -368,6 +362,12 @@ where
         unsafe { (&*self.inner.mem_pool.get()).idle_count() }
     }
 
+    /// 查看当前内存池空闲 4KB 地址对齐页数量（供 Direct I/O 零拷贝路径监控与泄漏校验）。
+    pub fn pool_aligned_idle_pages(&self) -> usize {
+        // SAFETY: 同步方法调用时无正在运行的并发协程持有 `mem_pool` 可变借用。
+        unsafe { (&*self.inner.mem_pool.get()).aligned_idle_count() }
+    }
+
     /// 查看当前 `Slab<Task>` 中正在执行的活跃任务数量。
     pub fn active_task_count(&self) -> usize {
         // SAFETY: 单线程同步只读查询任务注册表长度。
@@ -405,16 +405,16 @@ where
             .map_err(TaskFailure::into_download_error)
     }
 
-    /// 便捷异步入口：通过 `dyn Iterator` 携带自定义请求头下载 `url` 并保存至指定文件路径 `path`。
+    /// 便捷异步入口：携带声明式 [`HeaderPlan`] 自定义请求头下载 `url` 并保存至指定文件路径 `path`。
     ///
-    /// 迭代器在创建 `Future` 时同步消费，既避免泛型单态化膨胀，也不会跨 `.await` 持有迭代器借用；
     /// 内置协议与分段头（`Host`/`:authority`、`Connection`/逐跳头、`Range`、`If-Range`）、
-    /// 非空 `CookieJar` 的 `Cookie` 以及显式配置的 `user_agent` 将强制覆盖同名自定义头。
-    pub fn download_to_path_with_headers<'a>(
+    /// 非空 `CookieJar` 的 `Cookie` 以及显式配置的 `user_agent` 将强制覆盖同名自定义头，
+    /// 并遵循 [`HeaderPlan`] 中的伪头部顺序、槽位线序与 HTTP/1.1 原始大小写设置。
+    pub fn download_to_path_with_headers(
         &self,
         url: &str,
         path: impl AsRef<Path>,
-        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+        headers: HeaderPlan,
     ) -> impl Future<Output = Result<DownloadReport, DownloadError>> + '_ {
         let req_res =
             DownloadRequest::to_file(url, path.as_ref().to_path_buf()).map(|r| r.with_headers(headers));
@@ -437,13 +437,13 @@ where
             .await
     }
 
-    /// 异步执行 [`DownloadRequest`] 并通过 `dyn Iterator` 额外附加自定义请求头（使用默认空操作钩子）。
+    /// 异步执行 [`DownloadRequest`] 并附加声明式 [`HeaderPlan`] 自定义请求头（使用默认空操作钩子）。
     ///
-    /// 迭代器在构造 `Future` 时同步消费，不跨 `.await` 持有借用；内置协议与分段头始终强制覆盖。
-    pub fn download_request_with_headers<'a>(
+    /// 内置协议与分段头始终强制覆盖，并保留 [`HeaderPlan`] 中定义的协议线序与伪头部顺序。
+    pub fn download_request_with_headers(
         &self,
         req: DownloadRequest,
-        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+        headers: HeaderPlan,
     ) -> impl Future<Output = Result<DownloadReport, TaskFailure>> + '_ {
         let req = req.with_headers(headers);
         self.download_request(req)
@@ -521,15 +521,7 @@ where
         let cfg = cfg.normalized();
         let mut packed = req.packed;
         if !cfg.default_headers.is_empty() {
-            let mut merged =
-                Vec::with_capacity(cfg.default_headers.len() + packed.custom_headers.len());
-            for (name, value) in &cfg.default_headers {
-                if !packed.custom_headers.iter().any(|(k, _)| k == name) {
-                    merged.push((name.clone(), value.clone()));
-                }
-            }
-            merged.extend(packed.custom_headers);
-            packed.custom_headers = merged;
+            packed.custom_headers = packed.custom_headers.merge_defaults(&cfg.default_headers);
         }
 
         execute_download_task(
@@ -591,14 +583,13 @@ mod tests {
         let (client, writer_fut) = Client::with_defaults();
         let req = DownloadRequest::to_file("https://127.0.0.1:443/a.bin", "a.bin").unwrap();
         let dl_fut = client.download_request(req);
-        let custom = [(
-            HeaderName::from_static("x-test"),
-            HeaderValue::from_static("1"),
-        )];
+        let custom = HeaderPlan::builder()
+            .slot(crate::headers_dsl::dsl::custom("X-Test", "1"))
+            .build();
         let dl_hdr_fut = client.download_to_path_with_headers(
             "https://127.0.0.1:443/a.bin",
             "a.bin",
-            &mut custom.iter().map(|(k, v)| (k, v)),
+            custom,
         );
         let writer_sz = std::mem::size_of_val(&writer_fut);
         let dl_sz = std::mem::size_of_val(&dl_fut);

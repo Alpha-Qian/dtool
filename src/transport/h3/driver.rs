@@ -16,14 +16,19 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use compio::buf::BufResult;
+use compio::buf::{BufResult, IntoInner};
 use compio::net::UdpSocket;
 use futures::future::{Either, select};
-use http::{HeaderName, HeaderValue, Uri};
+use http::Uri;
 use quiche::h3::NameValue;
 use slab::Slab;
+use smallvec::SmallVec;
 
 use super::{H3Config, H3Error};
+use crate::headers_dsl::compiler::{DownloadCompileInput, compile_download_headers};
+use crate::headers_dsl::{CompiledHeaders, RequestHeaders, TargetProto};
+use crate::page_alloc::freeze_vec::PinData;
+use crate::page_alloc::{DEFAULT_BUFFER_SIZE, MemPool, PAGE_SIZE, align_up_4k};
 use crate::transport::http_methods::DEFAULT_USER_AGENT;
 use crate::transport::tls::{TlsConfig, build_boring_ssl_context_builder, strip_host_brackets};
 
@@ -35,7 +40,8 @@ const MAX_UDP_RECV_SIZE: usize = 65_535;
 const MAX_UDP_SEND_SIZE: usize = 1350;
 /// 单条 H3 流应用层未读缓存高水位（达到时暂停 `recv_body`，利用 QUIC 原生流控向对端施加背压）
 const STREAM_HIGH_WATER_MARK: usize = 2 * 1024 * 1024;
-const RECV_BODY_SCRATCH_SIZE: usize = 64 * 1024;
+/// 单条 H3 连接本地暂存的空闲 4KB 对齐页数量上限（超出直接释放，避免单连接独占过多内存）
+const MAX_LOCAL_FREE_PAGES: usize = 64;
 
 /// 已解码完成的 HTTP/3 响应头。
 #[derive(Debug, Clone)]
@@ -64,7 +70,10 @@ struct H3StreamSlot {
     generation: u64,
     state: StreamState,
     response_head: Option<H3ResponseHead>,
-    data_queue: VecDeque<Vec<u8>>,
+    /// 由 `quiche::h3::Connection::recv_body` 直接填充的 4KB 地址对齐内存页队列（零中转拷贝）
+    data_queue: VecDeque<PinData>,
+    /// 队首对齐页的已读游标偏移（彻底消除部分消费时的 `copy_within` 内存搬移）
+    front_offset: usize,
     buffered_bytes: usize,
     /// 因超过单流缓冲高水位暂缓调用 `recv_body` 的标记
     readable_pending: bool,
@@ -90,6 +99,10 @@ pub(crate) struct H3Shared {
     pending_cancels: Vec<u64>,
     /// 剩余可并发新建的双向流信用估算（随驱动实时同步 `quic_conn.peer_streams_left_bidi()`）
     peer_streams_left_bidi: u64,
+    /// 本连接用于直接接收响应体的 4KB 地址对齐页尺寸（与 `DownloadConfig::buffer_size` 对齐）
+    page_size: usize,
+    /// 来自 `MemPool` 或流回收的空闲 4KB 地址对齐内存页池，供 `recv_body` 直接零拷贝写入
+    free_pages: Vec<PinData>,
     goaway_received: bool,
     shutdown: bool,
     driver_exited: bool,
@@ -98,6 +111,53 @@ pub(crate) struct H3Shared {
 }
 
 impl H3Shared {
+    fn take_free_page(&mut self) -> PinData {
+        if let Some(pos) = self
+            .free_pages
+            .iter()
+            .rposition(|p| p.capacity() == self.page_size)
+        {
+            let mut page = self.free_pages.swap_remove(pos);
+            page.clear();
+            return page;
+        }
+        PinData::new_zeroed(self.page_size)
+    }
+
+    fn recycle_free_page(&mut self, mut page: PinData) {
+        page.clear();
+        if page.capacity() == self.page_size && self.free_pages.len() < MAX_LOCAL_FREE_PAGES {
+            self.free_pages.push(page);
+        }
+    }
+
+    fn replenish_from_mem_pool(&mut self, mem_pool: &UnsafeCell<MemPool>, min_pages: usize) {
+        let target = self.page_size;
+        let matching = self
+            .free_pages
+            .iter()
+            .filter(|p| p.capacity() == target)
+            .count();
+        if matching >= min_pages {
+            return;
+        }
+        let need = min_pages - matching;
+        // SAFETY: `mem_pool` 与 `H3Shared` 指向不同对象，单线程同步取 4KB 对齐页后立即释放借用。
+        let pool = unsafe { &mut *mem_pool.get() };
+        for _ in 0..need {
+            if self.free_pages.len() >= MAX_LOCAL_FREE_PAGES {
+                break;
+            }
+            self.free_pages.push(pool.aligned_page_with_capacity(target));
+        }
+    }
+
+    fn drain_free_pages_into(&mut self, mem_pool: &UnsafeCell<MemPool>) {
+        // SAFETY: `mem_pool` 与 `H3Shared` 指向不同对象，单线程同步批量归还全部空闲 4KB 对齐页。
+        let pool = unsafe { &mut *mem_pool.get() };
+        pool.extend_aligned(self.free_pages.drain(..));
+    }
+
     fn wake_driver(&mut self) {
         if let Some(w) = self.driver_waker.take() {
             w.wake();
@@ -193,29 +253,42 @@ impl H3ClientHandle {
         st.wake_driver();
     }
 
+    /// 配置本连接的 4KB 对齐目标页大小，并从外部 [`MemPool`] 预补充空闲 4KB 对齐页供 `recv_body` 直接写入。
+    pub(crate) fn configure_page_pool(
+        &self,
+        page_size: usize,
+        mem_pool: &UnsafeCell<MemPool>,
+        prefill_pages: usize,
+    ) {
+        let aligned = align_up_4k(page_size.max(PAGE_SIZE));
+        // SAFETY: 单线程同步更新页尺寸并归还旧尺寸空闲页后补充目标尺寸对齐页。
+        let st = unsafe { &mut *self.shared.get() };
+        if st.page_size != aligned {
+            st.drain_free_pages_into(mem_pool);
+            st.page_size = aligned;
+        }
+        st.replenish_from_mem_pool(mem_pool, prefill_pages);
+    }
+
+    /// 将本连接空闲页池中暂存的所有 4KB 地址对齐页归还外部 [`MemPool`]，确保任务结束后零泄漏。
+    pub(crate) fn drain_free_pages_into(&self, mem_pool: &UnsafeCell<MemPool>) {
+        // SAFETY: 单线程同步回收空闲对齐页。
+        unsafe { (&mut *self.shared.get()).drain_free_pages_into(mem_pool) };
+    }
+
     /// 在本 HTTP/3 连接上发起 GET 请求并返回响应流句柄。
     ///
-    /// 内置协议头始终强制覆盖自定义头：
-    /// - 强制按 URI 构造 `:method` / `:scheme` / `:authority` / `:path` 伪头；
-    /// - 剥离 `host` 与逐跳连接头（`connection`/`keep-alive`/`proxy-connection`/`transfer-encoding`/`upgrade` 及非 `trailers` 的 `te`）；
-    /// - 当 `default_user_agent` 为 `Some` 时强制覆盖自定义 `user-agent`（为 `None` 时允许自定义 UA，均缺省则补 `DEFAULT_USER_AGENT`）；
-    /// - 当 `cookie_header` 非空时强制覆盖自定义 `cookie`（为空或 `None` 时保留自定义 `cookie`）。
+    /// 基于 [`RequestHeaders`] 中的声明式 [`crate::HeaderPlan`] 编译最终伪头部顺序与普通头线序，
+    /// 并强制覆盖内置协议头（`:authority`、`Range`/`If-Range`、非空 `CookieJar` 的 `cookie`、显式 `default_user_agent`）
+    /// 与剔除 RFC 9114 §4.2 禁令头。
     pub fn send_request(
         &self,
         uri: &Uri,
-        extra_headers: &[(HeaderName, HeaderValue)],
+        req_headers: &RequestHeaders,
         cookie_header: Option<&[u8]>,
         default_user_agent: Option<&str>,
     ) -> Result<H3ResponseStream, H3Error> {
-        let authority: &[u8] = uri
-            .authority()
-            .ok_or(H3Error::InvalidUrl)?
-            .as_str()
-            .as_bytes();
-        let path = uri
-            .path_and_query()
-            .map_or("/", |pq| pq.as_str())
-            .as_bytes();
+        let _authority = uri.authority().ok_or(H3Error::InvalidUrl)?;
 
         if let Some(ua) = default_user_agent
             && ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -229,51 +302,29 @@ impl H3ClientHandle {
             return Err(H3Error::InvalidHeader("Cookie 包含非法控制字符"));
         }
 
-        let mut h3_headers = Vec::with_capacity(extra_headers.len() + 6);
-        h3_headers.push(quiche::h3::Header::new(b":method", b"GET"));
-        h3_headers.push(quiche::h3::Header::new(b":scheme", b"https"));
-        h3_headers.push(quiche::h3::Header::new(b":authority", authority));
-        h3_headers.push(quiche::h3::Header::new(b":path", path));
+        let compiled = compile_download_headers(DownloadCompileInput {
+            target: TargetProto::H3,
+            url: uri,
+            req_headers,
+            jar_cookie,
+            default_user_agent,
+            fallback_user_agent: DEFAULT_USER_AGENT,
+        })?;
+        let CompiledHeaders::H3 {
+            pseudo_headers,
+            headers,
+            ..
+        } = compiled
+        else {
+            unreachable!("TargetProto::H3 必返回 CompiledHeaders::H3");
+        };
 
-        let has_explicit_ua = default_user_agent.is_some();
-        let has_jar_cookie = jar_cookie.is_some();
-        let mut has_custom_ua = false;
-        for (name, value) in extra_headers {
-            let n = name.as_str();
-            // RFC 9114 §4.2：HTTP/3 禁止逐跳连接头（`te` 仅允许 `trailers`）；`host` 强制由 `:authority` 取代
-            if n.eq_ignore_ascii_case("host")
-                || n.eq_ignore_ascii_case("connection")
-                || n.eq_ignore_ascii_case("keep-alive")
-                || n.eq_ignore_ascii_case("proxy-connection")
-                || n.eq_ignore_ascii_case("transfer-encoding")
-                || n.eq_ignore_ascii_case("upgrade")
-                || (n.eq_ignore_ascii_case("te") && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
-            {
-                continue;
-            }
-            if *name == http::header::USER_AGENT {
-                if has_explicit_ua {
-                    continue;
-                }
-                has_custom_ua = true;
-            }
-            if *name == http::header::COOKIE && has_jar_cookie {
-                continue;
-            }
-            h3_headers.push(quiche::h3::Header::new(n.as_bytes(), value.as_bytes()));
+        let mut h3_headers = Vec::with_capacity(pseudo_headers.len() + headers.len());
+        for (p, v) in &pseudo_headers {
+            h3_headers.push(quiche::h3::Header::new(p.as_str().as_bytes(), v.as_ref()));
         }
-
-        if let Some(ua) = default_user_agent {
-            h3_headers.push(quiche::h3::Header::new(b"user-agent", ua.as_bytes()));
-        } else if !has_custom_ua {
-            h3_headers.push(quiche::h3::Header::new(
-                b"user-agent",
-                DEFAULT_USER_AGENT.as_bytes(),
-            ));
-        }
-
-        if let Some(cookie) = jar_cookie {
-            h3_headers.push(quiche::h3::Header::new(b"cookie", cookie));
+        for (k, v) in &headers {
+            h3_headers.push(quiche::h3::Header::new(k.as_str().as_bytes(), v.as_bytes()));
         }
 
         let slot_id = {
@@ -295,6 +346,7 @@ impl H3ClientHandle {
                 state: StreamState::PendingOpen,
                 response_head: None,
                 data_queue: VecDeque::new(),
+                front_offset: 0,
                 buffered_bytes: 0,
                 readable_pending: false,
                 waker: None,
@@ -363,6 +415,8 @@ impl H3ResponseStream {
     }
 
     /// 异步读取最多 `max_bytes` 字节响应体并追加到 `dst`，返回实际读入字节数（`0` 表示干净 `FIN`）。
+    ///
+    /// 使用 `front_offset` 游标读取（零 `copy_within` 搬移），消费完毕的 4KB 对齐页立即归还连接空闲页池。
     pub async fn read_into_buf(
         &mut self,
         dst: &mut Vec<u8>,
@@ -376,52 +430,65 @@ impl H3ResponseStream {
         let res = std::future::poll_fn(|cx| {
             // SAFETY: 单线程同步消费响应体缓冲并在水位回落后唤醒驱动继续 `recv_body`。
             let st = unsafe { &mut *shared.get() };
-            let Some(slot) = st.slots.get_mut(slot_id) else {
-                return Poll::Ready(Err(H3Error::ConnectionClosed));
-            };
-
             let mut copied = 0usize;
-            while copied < max_bytes {
-                let Some(front) = slot.data_queue.front_mut() else {
-                    break;
+            let mut consumed_pages: SmallVec<[PinData; 4]> = SmallVec::new();
+            let wake_driver_after: bool;
+
+            {
+                let Some(slot) = st.slots.get_mut(slot_id) else {
+                    return Poll::Ready(Err(H3Error::ConnectionClosed));
                 };
-                let need = max_bytes - copied;
-                if front.len() <= need {
-                    let chunk = slot.data_queue.pop_front().unwrap();
-                    dst.extend_from_slice(&chunk);
-                    copied += chunk.len();
-                } else {
-                    dst.extend_from_slice(&front[..need]);
-                    front.copy_within(need.., 0);
-                    front.truncate(front.len() - need);
-                    copied += need;
-                }
-            }
 
-            if copied > 0 {
-                slot.buffered_bytes = slot.buffered_bytes.saturating_sub(copied);
-                let need_drain =
-                    slot.readable_pending && slot.buffered_bytes <= STREAM_HIGH_WATER_MARK / 2;
-                if need_drain {
-                    st.wake_driver();
-                }
-                return Poll::Ready(Ok(copied));
-            }
-
-            match &slot.state {
-                StreamState::RemoteFinished { .. } => Poll::Ready(Ok(0)),
-                StreamState::Failed(err) => Poll::Ready(Err(err.clone())),
-                StreamState::PendingOpen
-                | StreamState::AwaitingHeaders { .. }
-                | StreamState::Streaming { .. } => {
-                    if st.driver_exited {
-                        Poll::Ready(Err(H3Error::ConnectionClosed))
+                while copied < max_bytes {
+                    let Some(front) = slot.data_queue.front() else {
+                        break;
+                    };
+                    let avail = front.len() - slot.front_offset;
+                    let need = max_bytes - copied;
+                    if avail <= need {
+                        dst.extend_from_slice(&front.as_ref()[slot.front_offset..]);
+                        copied += avail;
+                        slot.front_offset = 0;
+                        let page = slot.data_queue.pop_front().unwrap();
+                        consumed_pages.push(page);
                     } else {
-                        slot.waker = Some(cx.waker().clone());
-                        Poll::Pending
+                        dst.extend_from_slice(
+                            &front.as_ref()[slot.front_offset..slot.front_offset + need],
+                        );
+                        slot.front_offset += need;
+                        copied += need;
                     }
                 }
+
+                if copied > 0 {
+                    slot.buffered_bytes = slot.buffered_bytes.saturating_sub(copied);
+                    wake_driver_after =
+                        slot.readable_pending && slot.buffered_bytes <= STREAM_HIGH_WATER_MARK / 2;
+                } else {
+                    return match &slot.state {
+                        StreamState::RemoteFinished { .. } => Poll::Ready(Ok(0)),
+                        StreamState::Failed(err) => Poll::Ready(Err(err.clone())),
+                        StreamState::PendingOpen
+                        | StreamState::AwaitingHeaders { .. }
+                        | StreamState::Streaming { .. } => {
+                            if st.driver_exited {
+                                Poll::Ready(Err(H3Error::ConnectionClosed))
+                            } else {
+                                slot.waker = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        }
+                    };
+                }
             }
+
+            for page in consumed_pages {
+                st.recycle_free_page(page);
+            }
+            if wake_driver_after {
+                st.wake_driver();
+            }
+            Poll::Ready(Ok(copied))
         })
         .await;
 
@@ -432,13 +499,152 @@ impl H3ResponseStream {
         res
     }
 
+    /// 零拷贝异步获取一块 4KB 地址对齐 [`PinData`] 响应体页，优先直接移交由 `recv_body` 写满的 [`MemPool`] 对齐页。
+    ///
+    /// - 每次调用前自动确保连接空闲页池有来自 `mem_pool` 的 4KB 对齐页可供驱动直接写入；
+    /// - 常规 4KB 对齐分段与 EOF 流（`front_offset == 0`）下，直接将满页或终页所有权零拷贝移交调用方用于 Direct I/O 落盘；
+    /// - `is_exact_tail == true` 表示本次读取的 `max_bytes` 即为该流剩余全部需求（如最后一块或嗅探收缩尾段），
+    ///   即使队首页略大于 `max_bytes` 也可直接整页移交并就地 `truncate(max_bytes)`，避免额外拷贝；
+    /// - 返回 `Ok(None)` 表示已到达干净 `FIN`。
+    pub(crate) async fn read_aligned_page(
+        &mut self,
+        mem_pool: &UnsafeCell<MemPool>,
+        max_bytes: usize,
+        is_exact_tail: bool,
+    ) -> Result<Option<PinData>, H3Error> {
+        if max_bytes == 0 {
+            return Ok(None);
+        }
+        let shared = &self.shared;
+        let slot_id = self.slot_id;
+        let res = std::future::poll_fn(|cx| {
+            // SAFETY: 单线程同步补充对齐页并零拷贝移交就绪页，返回前立即释放借用。
+            let st = unsafe { &mut *shared.get() };
+            st.replenish_from_mem_pool(mem_pool, 4);
+
+            let driver_exited = st.driver_exited;
+            let page_size = st.page_size;
+
+            let Some(slot) = st.slots.get_mut(slot_id) else {
+                return Poll::Ready(Err(H3Error::ConnectionClosed));
+            };
+
+            let stream_ended = matches!(
+                slot.state,
+                StreamState::RemoteFinished { .. } | StreamState::Failed(_)
+            ) || driver_exited;
+
+            let Some(front) = slot.data_queue.front() else {
+                return match &slot.state {
+                    StreamState::RemoteFinished { .. } => Poll::Ready(Ok(None)),
+                    StreamState::Failed(err) => Poll::Ready(Err(err.clone())),
+                    StreamState::PendingOpen
+                    | StreamState::AwaitingHeaders { .. }
+                    | StreamState::Streaming { .. } => {
+                        if driver_exited {
+                            Poll::Ready(Err(H3Error::ConnectionClosed))
+                        } else {
+                            slot.waker = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    }
+                };
+            };
+
+            let front_avail = front.len() - slot.front_offset;
+            let ready = front.is_full()
+                || slot.data_queue.len() > 1
+                || front_avail >= max_bytes
+                || stream_ended
+                || slot.readable_pending;
+
+            if !ready {
+                slot.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+
+            // 热路径：队首页从偏移 0 起完整可读，直接零拷贝移交 `PinData` 所有权！
+            if slot.front_offset == 0 && (front_avail <= max_bytes || is_exact_tail) {
+                let mut page = slot.data_queue.pop_front().unwrap();
+                let raw_len = page.len();
+                slot.buffered_bytes = slot.buffered_bytes.saturating_sub(raw_len);
+                if raw_len > max_bytes {
+                    page.truncate(max_bytes);
+                }
+                let wake_driver_after =
+                    slot.readable_pending && slot.buffered_bytes <= STREAM_HIGH_WATER_MARK / 2;
+                if wake_driver_after {
+                    st.wake_driver();
+                }
+                return Poll::Ready(Ok(Some(page)));
+            }
+
+            // 兜底路径（仅在非 4KB 对齐续传首块导致 `front_offset > 0` 或需保留队首后半段时触发）：
+            // 按游标拷贝至一块新 `MemPool` 4KB 对齐页，绝不执行 `copy_within`
+            let mut out = {
+                // SAFETY: `mem_pool` 与 `H3Shared` 指向不同对象。
+                unsafe { (&mut *mem_pool.get()).aligned_page_with_capacity(page_size) }
+            };
+            let target = max_bytes.min(out.capacity());
+            let mut copied = 0usize;
+            let mut consumed_pages: SmallVec<[PinData; 4]> = SmallVec::new();
+            let wake_driver_after: bool;
+
+            {
+                let slot = st.slots.get_mut(slot_id).unwrap();
+                while copied < target {
+                    let Some(front) = slot.data_queue.front() else {
+                        break;
+                    };
+                    let avail = front.len() - slot.front_offset;
+                    let need = target - copied;
+                    if avail <= need {
+                        let ok = out.try_extend_from_slice(&front.as_ref()[slot.front_offset..]);
+                        debug_assert!(ok);
+                        copied += avail;
+                        slot.front_offset = 0;
+                        consumed_pages.push(slot.data_queue.pop_front().unwrap());
+                    } else {
+                        let ok = out.try_extend_from_slice(
+                            &front.as_ref()[slot.front_offset..slot.front_offset + need],
+                        );
+                        debug_assert!(ok);
+                        slot.front_offset += need;
+                        copied += need;
+                    }
+                }
+                slot.buffered_bytes = slot.buffered_bytes.saturating_sub(copied);
+                wake_driver_after =
+                    slot.readable_pending && slot.buffered_bytes <= STREAM_HIGH_WATER_MARK / 2;
+            }
+
+            for page in consumed_pages {
+                st.recycle_free_page(page);
+            }
+            if wake_driver_after {
+                st.wake_driver();
+            }
+            Poll::Ready(Ok(Some(out)))
+        })
+        .await;
+
+        match &res {
+            Ok(None) | Err(_) => self.finish_local(),
+            Ok(Some(_)) => {}
+        }
+        res
+    }
+
     fn finish_local(&mut self) {
         if !self.closed {
             self.closed = true;
-            // SAFETY: 单线程同步清理槽位并在远端尚未 FIN 时排队发送 STOP_SENDING。
+            // SAFETY: 单线程同步清理槽位、回收未读 4KB 对齐页并在远端尚未 FIN 时排队发送 STOP_SENDING。
             let st = unsafe { &mut *self.shared.get() };
             if st.slots.contains(self.slot_id) {
                 let slot = st.slots.remove(self.slot_id);
+                for page in slot.data_queue {
+                    st.recycle_free_page(page);
+                }
                 match slot.state {
                     StreamState::AwaitingHeaders { stream_id }
                     | StreamState::Streaming { stream_id } => {
@@ -505,8 +711,10 @@ async fn flush_quic_packets(
             Err(quiche::Error::Done) => return Ok(()),
             Err(e) => return Err(H3Error::Quic(e.to_string())),
         };
-        let pkt = out_buf[..written].to_vec();
-        let BufResult(res, _) = sock.send_to(pkt, send_info.to).await;
+        // 零分配、零拷贝按切片移交 `out_buf` 前 `written` 字节，完成后先归还 `out_buf` 再传播错误
+        let pkt = compio::buf::IoBuf::slice(std::mem::take(out_buf), ..written);
+        let BufResult(res, pkt) = sock.send_to(pkt, send_info.to).await;
+        *out_buf = pkt.into_inner();
         res.map_err(|e| H3Error::Io(e.to_string()))?;
     }
 }
@@ -699,6 +907,8 @@ async fn connect_h3_single(
         pending_opens_blocked: false,
         pending_cancels: Vec::new(),
         peer_streams_left_bidi: initial_bidi_credit,
+        page_size: DEFAULT_BUFFER_SIZE,
+        free_pages: Vec::new(),
         goaway_received: false,
         shutdown: false,
         driver_exited: false,
@@ -788,7 +998,6 @@ pub async fn drive_h3_connection(init: H3DriverInit) {
     } = init;
 
     let mut out_buf = vec![0u8; MAX_UDP_SEND_SIZE];
-    let mut body_scratch = vec![0u8; RECV_BODY_SCRATCH_SIZE];
     let mut recv_fut = pin!(recv_dgram(sock.clone(), Vec::with_capacity(MAX_UDP_RECV_SIZE)));
 
     loop {
@@ -798,14 +1007,8 @@ pub async fn drive_h3_connection(init: H3DriverInit) {
         // 2 & 3. 先排空因背压高水位暂停的流，再轮询 HTTP/3 事件，循环直至两者均无进展，
         // 避免排空当前 DATA 帧后滞留在 quic_conn 内的后续 DATA / Finished 事件未被及时消费而挂死
         loop {
-            let drained = drain_pending_readable_streams(
-                &shared,
-                &mut quic_conn,
-                &mut h3_conn,
-                &mut body_scratch,
-            );
-            if let Err(e) = poll_h3_events(&shared, &mut quic_conn, &mut h3_conn, &mut body_scratch)
-            {
+            let drained = drain_pending_readable_streams(&shared, &mut quic_conn, &mut h3_conn);
+            if let Err(e) = poll_h3_events(&shared, &mut quic_conn, &mut h3_conn) {
                 let _ = flush_quic_packets(&sock, &mut quic_conn, &mut out_buf).await;
                 // SAFETY: 单线程同步标记连接错误并唤醒所有流。
                 unsafe { (&mut *shared.get()).fail_all_active(e) };
@@ -957,7 +1160,6 @@ fn poll_h3_events(
     shared: &UnsafeCell<H3Shared>,
     quic_conn: &mut quiche::Connection,
     h3_conn: &mut quiche::h3::Connection,
-    body_scratch: &mut [u8],
 ) -> Result<(), H3Error> {
     loop {
         match h3_conn.poll(quic_conn) {
@@ -965,7 +1167,7 @@ fn poll_h3_events(
                 handle_h3_headers(shared, stream_id, list);
             }
             Ok((stream_id, quiche::h3::Event::Data)) => {
-                drain_single_stream_body(shared, quic_conn, h3_conn, stream_id, body_scratch);
+                drain_single_stream_body(shared, quic_conn, h3_conn, stream_id);
             }
             Ok((stream_id, quiche::h3::Event::Finished)) => {
                 // SAFETY: 单线程同步更新流完成状态并唤醒读取协程（绝不覆盖既有的 Failed 状态）。
@@ -1108,7 +1310,6 @@ fn drain_single_stream_body(
     quic_conn: &mut quiche::Connection,
     h3_conn: &mut quiche::h3::Connection,
     stream_id: u64,
-    scratch: &mut [u8],
 ) -> bool {
     // SAFETY: 纯同步函数，无 `.await`。
     let st = unsafe { &mut *shared.get() };
@@ -1132,8 +1333,34 @@ fn drain_single_stream_body(
             break;
         }
 
-        match h3_conn.recv_body(quic_conn, stream_id, scratch) {
+        let can_append_back = st
+            .slots
+            .get(slot_id)
+            .is_some_and(|s| s.data_queue.back().is_some_and(|p| !p.is_full()));
+
+        // 直接让 `quiche::h3::Connection::recv_body` 写入 4KB 地址对齐的 `PinData` 尾部空闲区，
+        // 彻底消除 `body_scratch` 中转与每包 `to_vec()` 堆分配
+        let (recv_res, new_page_opt) = if can_append_back {
+            let back = st
+                .slots
+                .get_mut(slot_id)
+                .unwrap()
+                .data_queue
+                .back_mut()
+                .unwrap();
+            let res = back.fill_spare(|spare| h3_conn.recv_body(quic_conn, stream_id, spare));
+            (res, None)
+        } else {
+            let mut page = st.take_free_page();
+            let res = page.fill_spare(|spare| h3_conn.recv_body(quic_conn, stream_id, spare));
+            (res, Some(page))
+        };
+
+        match recv_res {
             Ok(0) => {
+                if let Some(page) = new_page_opt {
+                    st.recycle_free_page(page);
+                }
                 if let Some(slot) = st.slots.get_mut(slot_id)
                     && slot.readable_pending
                 {
@@ -1144,16 +1371,23 @@ fn drain_single_stream_body(
             }
             Ok(n) => {
                 if let Some(slot) = st.slots.get_mut(slot_id) {
-                    slot.data_queue.push_back(scratch[..n].to_vec());
+                    if let Some(page) = new_page_opt {
+                        slot.data_queue.push_back(page);
+                    }
                     slot.buffered_bytes += n;
                     if slot.readable_pending {
                         slot.readable_pending = false;
                         cleared_pending = true;
                     }
                     received_any = true;
+                } else if let Some(page) = new_page_opt {
+                    st.recycle_free_page(page);
                 }
             }
             Err(quiche::h3::Error::Done) => {
+                if let Some(page) = new_page_opt {
+                    st.recycle_free_page(page);
+                }
                 if let Some(slot) = st.slots.get_mut(slot_id)
                     && slot.readable_pending
                 {
@@ -1163,6 +1397,9 @@ fn drain_single_stream_body(
                 break;
             }
             Err(e) => {
+                if let Some(page) = new_page_opt {
+                    st.recycle_free_page(page);
+                }
                 if let Some(slot) = st.slots.get_mut(slot_id) {
                     slot.state = StreamState::Failed(H3Error::Protocol(format!("{e:?}")));
                     if slot.readable_pending {
@@ -1186,10 +1423,9 @@ fn drain_pending_readable_streams(
     shared: &UnsafeCell<H3Shared>,
     quic_conn: &mut quiche::Connection,
     h3_conn: &mut quiche::h3::Connection,
-    scratch: &mut [u8],
 ) -> bool {
-    let stream_ids: Vec<u64> = {
-        // SAFETY: 单线程同步收集需要继续排空的流 ID。
+    let stream_ids: SmallVec<[u64; 8]> = {
+        // SAFETY: 单线程同步收集需要继续排空的流 ID（栈上 SmallVec，零堆分配）。
         let st = unsafe { &*shared.get() };
         st.slots
             .iter()
@@ -1209,7 +1445,7 @@ fn drain_pending_readable_streams(
 
     let mut progressed = false;
     for sid in stream_ids {
-        if drain_single_stream_body(shared, quic_conn, h3_conn, sid, scratch) {
+        if drain_single_stream_body(shared, quic_conn, h3_conn, sid) {
             progressed = true;
         }
     }
@@ -1232,6 +1468,8 @@ mod tests {
             pending_opens_blocked: false,
             pending_cancels: Vec::new(),
             peer_streams_left_bidi: 1,
+            page_size: DEFAULT_BUFFER_SIZE,
+            free_pages: Vec::new(),
             goaway_received: false,
             shutdown: false,
             driver_exited: false,
@@ -1243,8 +1481,9 @@ mod tests {
         };
         let uri: Uri = "https://127.0.0.1:443/a.bin".parse().unwrap();
 
+        let empty_req = RequestHeaders::default();
         // 1. 模拟 Request A 入队后立即 Drop，随后 Request B 复用相同 Slab 索引：不得产生 ABA 串流
-        let stream_a = handle.send_request(&uri, &[], None, None).unwrap();
+        let stream_a = handle.send_request(&uri, &empty_req, None, None).unwrap();
         let slot_a = stream_a.slot_id;
         drop(stream_a);
         unsafe {
@@ -1254,7 +1493,7 @@ mod tests {
             );
         }
 
-        let stream_b = handle.send_request(&uri, &[], None, None).unwrap();
+        let stream_b = handle.send_request(&uri, &empty_req, None, None).unwrap();
         assert_eq!(stream_b.slot_id, slot_a, "Slab 复用了原槽位索引");
         unsafe {
             let st = &mut *shared.get();
@@ -1286,6 +1525,9 @@ mod tests {
 
     #[test]
     fn h3_send_request_enforces_builtin_header_overrides() {
+        use crate::headers_dsl::dsl::{custom, inner};
+        use crate::headers_dsl::{HeaderPlan, InnerHeader, Pseudo};
+
         let shared = Rc::new(UnsafeCell::new(H3Shared {
             slots: Slab::new(),
             next_generation: 1,
@@ -1294,6 +1536,8 @@ mod tests {
             pending_opens_blocked: false,
             pending_cancels: Vec::new(),
             peer_streams_left_bidi: 4,
+            page_size: DEFAULT_BUFFER_SIZE,
+            free_pages: Vec::new(),
             goaway_received: false,
             shutdown: false,
             driver_exited: false,
@@ -1304,19 +1548,34 @@ mod tests {
             shared: Rc::clone(&shared),
         };
         let uri: Uri = "https://real.h3.test:8443/data.bin".parse().unwrap();
-        let custom = vec![
-            (http::header::HOST, HeaderValue::from_static("spoof.h3.test")),
-            (http::header::CONNECTION, HeaderValue::from_static("close")),
-            (http::header::TE, HeaderValue::from_static("deflate")),
-            (http::header::TE, HeaderValue::from_static("trailers")),
-            (http::header::USER_AGENT, HeaderValue::from_static("CustomUA/1.0")),
-            (http::header::COOKIE, HeaderValue::from_static("custom=1")),
-            (HeaderName::from_static("x-req-id"), HeaderValue::from_static("abc")),
-        ];
+        let plan = HeaderPlan::builder()
+            .h3_pseudo_order([
+                Pseudo::Method,
+                Pseudo::Scheme,
+                Pseudo::Authority,
+                Pseudo::Path,
+            ])
+            .slots([
+                custom("Host", "spoof.h3.test"),
+                custom("Connection", "close"),
+                custom("TE", "deflate"),
+                custom("TE", "trailers"),
+                custom("User-Agent", "CustomUA/1.0"),
+                custom("Cookie", "custom=1"),
+                custom("X-Req-Id", "abc"),
+                inner(InnerHeader::RemainingInner),
+            ])
+            .build();
+        let req_headers = RequestHeaders::from_plan(plan);
 
-        // 1. 显式 UA 与非空 Cookie 强制覆盖
+        // 1. 显式 UA 与非空 Cookie 强制覆盖，且伪头部遵循 H3 专属顺序、Cookie 按条拆分
         let _s1 = handle
-            .send_request(&uri, &custom, Some(b"jar=99"), Some("ExplicitH3/2.0"))
+            .send_request(
+                &uri,
+                &req_headers,
+                Some(b"jar=99; k2=v2"),
+                Some("ExplicitH3/2.0"),
+            )
             .unwrap();
         let headers1: Vec<(Vec<u8>, Vec<u8>)> = unsafe {
             (&*shared.get()).pending_opens[0]
@@ -1325,18 +1584,29 @@ mod tests {
                 .map(|h| (h.name().to_vec(), h.value().to_vec()))
                 .collect()
         };
+        let pseudos1: Vec<&[u8]> = headers1.iter().take(4).map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(
+            pseudos1,
+            vec![
+                b":method".as_slice(),
+                b":scheme",
+                b":authority",
+                b":path"
+            ]
+        );
         assert!(headers1.contains(&(b":authority".to_vec(), b"real.h3.test:8443".to_vec())));
         assert!(!headers1.iter().any(|(k, _)| k == b"host" || k == b"connection"));
         assert!(headers1.contains(&(b"te".to_vec(), b"trailers".to_vec())));
         assert!(!headers1.contains(&(b"te".to_vec(), b"deflate".to_vec())));
         assert_eq!(headers1.iter().filter(|(k, _)| k == b"user-agent").count(), 1);
         assert!(headers1.contains(&(b"user-agent".to_vec(), b"ExplicitH3/2.0".to_vec())));
-        assert_eq!(headers1.iter().filter(|(k, _)| k == b"cookie").count(), 1);
+        assert_eq!(headers1.iter().filter(|(k, _)| k == b"cookie").count(), 2);
         assert!(headers1.contains(&(b"cookie".to_vec(), b"jar=99".to_vec())));
+        assert!(headers1.contains(&(b"cookie".to_vec(), b"k2=v2".to_vec())));
         assert!(headers1.contains(&(b"x-req-id".to_vec(), b"abc".to_vec())));
 
         // 2. 未配置显式 UA 且无 CookieJar 值时保留自定义 UA 与 Cookie
-        let _s2 = handle.send_request(&uri, &custom, None, None).unwrap();
+        let _s2 = handle.send_request(&uri, &req_headers, None, None).unwrap();
         let headers2: Vec<(Vec<u8>, Vec<u8>)> = unsafe {
             (&*shared.get()).pending_opens[1]
                 .headers
@@ -1348,9 +1618,112 @@ mod tests {
         assert!(headers2.contains(&(b"cookie".to_vec(), b"custom=1".to_vec())));
 
         // 3. 非法控制字符 Cookie 必须拒绝
+        let empty = RequestHeaders::default();
         assert!(matches!(
-            handle.send_request(&uri, &[], Some(b"bad\ncookie"), None),
+            handle.send_request(&uri, &empty, Some(b"bad\ncookie"), None),
             Err(H3Error::InvalidHeader(_))
         ));
+    }
+
+    #[test]
+    fn h3_read_aligned_page_transfers_zero_copy_and_recycles_to_mem_pool() {
+        let mem_pool = UnsafeCell::new(MemPool::new_with_capacity(2, 8192));
+        let shared = Rc::new(UnsafeCell::new(H3Shared {
+            slots: Slab::new(),
+            next_generation: 1,
+            stream_to_slot: HashMap::new(),
+            pending_opens: VecDeque::new(),
+            pending_opens_blocked: false,
+            pending_cancels: Vec::new(),
+            peer_streams_left_bidi: 4,
+            page_size: 8192,
+            free_pages: Vec::new(),
+            goaway_received: false,
+            shutdown: false,
+            driver_exited: false,
+            fatal_error: None,
+            driver_waker: None,
+        }));
+        let handle = H3ClientHandle {
+            shared: Rc::clone(&shared),
+        };
+        handle.configure_page_pool(8192, &mem_pool, 2);
+
+        let uri: Uri = "https://127.0.0.1:443/zero_copy.bin".parse().unwrap();
+        let mut stream = handle
+            .send_request(&uri, &RequestHeaders::default(), None, None)
+            .unwrap();
+
+        // 模拟驱动将两块 4KB 对齐页直接填满并推入流队列（第一块记录原始指针用于验证零拷贝移交）
+        let (orig_ptr, page1_data, page2_data) = unsafe {
+            let st = &mut *shared.get();
+            let mut p1 = st.take_free_page();
+            let d1: Vec<u8> = (0..8192usize).map(|i| (i & 0xFF) as u8).collect();
+            assert!(p1.try_extend_from_slice(&d1));
+            let ptr1 = p1.as_ptr();
+
+            let mut p2 = st.take_free_page();
+            let d2: Vec<u8> = (0..1234usize).map(|i| ((i + 17) & 0xFF) as u8).collect();
+            assert!(p2.try_extend_from_slice(&d2));
+
+            let slot = &mut st.slots[stream.slot_id];
+            slot.state = StreamState::RemoteFinished { stream_id: 0 };
+            slot.data_queue.push_back(p1);
+            slot.data_queue.push_back(p2);
+            slot.buffered_bytes = d1.len() + d2.len();
+            (ptr1, d1, d2)
+        };
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. 整页零拷贝移交：返回页指针必须与队列内原始 `PinData` 指针完全一致
+        let got_p1 = {
+            let mut fut = pin!(stream.read_aligned_page(&mem_pool, 8192, false));
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(Some(p))) => p,
+                other => panic!("预期立即零拷贝移交第 1 页，实际: {:?}", other.is_ready()),
+            }
+        };
+        assert_eq!(got_p1.as_ptr(), orig_ptr, "满页必须零拷贝直接移交原 4KB 对齐页指针");
+        assert_eq!(got_p1.as_ref(), page1_data.as_slice());
+        unsafe { (&mut *mem_pool.get()).recycle_aligned_page(got_p1) };
+
+        // 2. 对第 2 页先用 `read_into_buf` 读走前 200 字节（推进 front_offset 而不 copy_within），再读走余下字节
+        let mut prefix = Vec::new();
+        {
+            let mut fut = pin!(stream.read_into_buf(&mut prefix, 200));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(200))));
+        }
+        assert_eq!(prefix, &page2_data[..200]);
+
+        let got_tail = {
+            let mut fut = pin!(stream.read_aligned_page(&mem_pool, 8192, true));
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(Some(p))) => p,
+                _ => panic!("预期读出剩余尾块"),
+            }
+        };
+        assert_eq!(got_tail.as_ref(), &page2_data[200..]);
+        unsafe { (&mut *mem_pool.get()).recycle_aligned_page(got_tail) };
+
+        // 3. 到达 FIN 返回 Ok(None)
+        {
+            let mut fut = pin!(stream.read_aligned_page(&mem_pool, 8192, false));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(None))));
+        }
+
+        // 4. 连接回收后所有空闲 4KB 对齐页均归还 MemPool
+        handle.drain_free_pages_into(&mem_pool);
+        unsafe {
+            assert!(
+                (&*shared.get()).free_pages.is_empty(),
+                "drain 后连接内不应残留未归还对齐页"
+            );
+            assert!(
+                (&*mem_pool.get()).aligned_idle_count() >= 2,
+                "归还后 MemPool 应回收全部 4KB 对齐页"
+            );
+        }
     }
 }

@@ -8,11 +8,12 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use http::{HeaderName, HeaderValue, Uri};
+use http::{HeaderValue, Uri};
 use httparse::Header;
 use thiserror::Error;
 
 use super::prase_headers::ResponseMeta;
+use crate::headers_dsl::{HeaderPlan, RequestHeaders};
 
 /// 响应头策略校验与构造错误。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -47,8 +48,8 @@ pub struct PackedTaskMeta {
     pub last_modified: Option<String>,
     /// 已知的文件总大小
     pub file_size: Option<u64>,
-    /// 用户附加的自定义请求头
-    pub custom_headers: Vec<(HeaderName, HeaderValue)>,
+    /// 用户声明的跨协议自定义请求头蓝图（支持线序控制、伪头顺序、H11 大小写保留与协议过滤）
+    pub custom_headers: HeaderPlan,
     /// 断点续传的连续已下载偏移（0 表示全新下载）
     pub downloaded_offset: u64,
     /// 多连接中途失败后尚未完成的离散半开区间列表 `[(start, end), ...]`（升序、互不重叠）；
@@ -66,15 +67,15 @@ impl PackedTaskMeta {
             etag: None,
             last_modified: None,
             file_size: None,
-            custom_headers: Vec::new(),
+            custom_headers: HeaderPlan::default(),
             downloaded_offset: 0,
             unfinished_ranges: Vec::new(),
         }
     }
 
-    /// 附加自定义请求头。
-    pub fn with_headers(mut self, headers: Vec<(HeaderName, HeaderValue)>) -> Self {
-        self.custom_headers = headers;
+    /// 设置自定义请求头蓝图（接受 [`HeaderPlan`]、[`crate::HeaderPlanBuilder`] 或 `(HeaderName/CaseHeaderName, HeaderValue)` 列表）。
+    pub fn with_headers(mut self, headers: impl Into<HeaderPlan>) -> Self {
+        self.custom_headers = headers.into();
         self
     }
 
@@ -116,14 +117,7 @@ impl PackedTaskMeta {
         if let Some(lm) = &self.last_modified {
             let _ = writeln!(out, "lm={}", hex_encode(lm.as_bytes()));
         }
-        for (name, value) in &self.custom_headers {
-            let _ = writeln!(
-                out,
-                "header={}:{}",
-                hex_encode(name.as_str().as_bytes()),
-                hex_encode(value.as_bytes())
-            );
-        }
+        self.custom_headers.write_meta_lines(&mut out);
         for &(s, e) in &self.unfinished_ranges {
             if s < e {
                 let _ = writeln!(out, "range={s}-{e}");
@@ -147,7 +141,8 @@ impl PackedTaskMeta {
         let mut file_size: Option<u64> = None;
         let mut etag: Option<String> = None;
         let mut last_modified: Option<String> = None;
-        let mut custom_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+        let mut custom_headers = HeaderPlan::default();
+        let mut h3_pseudo_explicit = false;
         let mut unfinished_ranges: Vec<(u64, u64)> = Vec::new();
 
         for line in lines {
@@ -183,18 +178,6 @@ impl PackedTaskMeta {
                             .map_err(|e| format!("last_modified 非法 UTF-8: {e}"))?,
                     );
                 }
-                "header" => {
-                    let Some((kh, vh)) = v.split_once(':') else {
-                        return Err(format!("header 格式非法: {v}"));
-                    };
-                    let kb = hex_decode(kh)?;
-                    let vb = hex_decode(vh)?;
-                    let name = HeaderName::from_bytes(&kb)
-                        .map_err(|e| format!("HeaderName 解析失败: {e}"))?;
-                    let val = HeaderValue::from_bytes(&vb)
-                        .map_err(|e| format!("HeaderValue 解析失败: {e}"))?;
-                    custom_headers.push((name, val));
-                }
                 "range" => {
                     let Some((ss, es)) = v.split_once('-') else {
                         return Err(format!("range 格式非法: {v}"));
@@ -205,7 +188,9 @@ impl PackedTaskMeta {
                         unfinished_ranges.push((s, e));
                     }
                 }
-                _ => {}
+                other => {
+                    let _ = custom_headers.apply_meta_line(other, v, &mut h3_pseudo_explicit)?;
+                }
             }
         }
 
@@ -273,8 +258,8 @@ pub trait HeaderStrategy: Sized {
     type Packed;
     type Error: std::error::Error + 'static;
 
-    /// 根据持久化状态生成首个连接（全新或续传）的目标 URL 与附加请求头。
-    fn resume_download(packed: &Self::Packed) -> (Uri, Vec<(HeaderName, HeaderValue)>);
+    /// 根据持久化状态生成首个连接（全新或续传）的目标 URL 与请求头规格（含 [`HeaderPlan`] 与动态 `Range`/`If-Range`）。
+    fn resume_download(packed: &Self::Packed) -> (Uri, RequestHeaders);
 
     /// 校验首个连接的响应头，完成“握手”并转换为运行态策略对象。
     fn from_full_response_header(
@@ -285,8 +270,8 @@ pub trait HeaderStrategy: Sized {
         headers: &[Header<'_>],
     ) -> Result<Self, Self::Error>;
 
-    /// 为半开区间 `[start, end)` 生成分段请求的 URL 与请求头（自动转换为 HTTP 闭区间 `bytes=start-(end-1)`）。
-    fn build_part_header(&self, start: u64, end: u64) -> (Uri, Vec<(HeaderName, HeaderValue)>);
+    /// 为半开区间 `[start, end)` 生成分段请求的 URL 与请求头规格（自动转换为 HTTP 闭区间 `bytes=start-(end-1)`）。
+    fn build_part_header(&self, start: u64, end: u64) -> (Uri, RequestHeaders);
 
     /// 校验分段响应的状态码与响应头（验证 206、Content-Range、ETag、Last-Modified）。
     fn check_part_header(
@@ -384,14 +369,7 @@ impl HeaderStrategy for DefaultHeaderStrategy {
     type Packed = PackedTaskMeta;
     type Error = HeaderError;
 
-    fn resume_download(packed: &Self::Packed) -> (Uri, Vec<(HeaderName, HeaderValue)>) {
-        // Range / If-Range 属于下载器分段与续传内置控制头，始终强制覆盖，剔除自定义头中的同名项
-        let mut headers: Vec<(HeaderName, HeaderValue)> = packed
-            .custom_headers
-            .iter()
-            .filter(|(name, _)| *name != http::header::RANGE && *name != http::header::IF_RANGE)
-            .cloned()
-            .collect();
+    fn resume_download(packed: &Self::Packed) -> (Uri, RequestHeaders) {
         let range_spec = if let Some(&(s0, e0)) = packed.unfinished_ranges.first()
             && e0 > s0
         {
@@ -402,21 +380,26 @@ impl HeaderStrategy for DefaultHeaderStrategy {
             None
         };
 
+        let mut range = None;
+        let mut if_range = None;
         if let Some(spec) = range_spec {
             if let Ok(val) = HeaderValue::from_str(&spec) {
-                headers.push((http::header::RANGE, val));
+                range = Some(val);
             }
             if let Some(etag) = &packed.etag {
                 if let Ok(val) = HeaderValue::from_str(etag) {
-                    headers.push((http::header::IF_RANGE, val));
+                    if_range = Some(val);
                 }
             } else if let Some(lm) = &packed.last_modified
                 && let Ok(val) = HeaderValue::from_str(lm)
             {
-                headers.push((http::header::IF_RANGE, val));
+                if_range = Some(val);
             }
         }
-        (packed.raw_url.clone(), headers)
+        (
+            packed.raw_url.clone(),
+            RequestHeaders::with_range(packed.custom_headers.clone(), range, if_range),
+        )
     }
 
     fn from_full_response_header(
@@ -430,12 +413,7 @@ impl HeaderStrategy for DefaultHeaderStrategy {
         if !super::http_methods::is_same_origin(&data.raw_url, &persistent_url) {
             // 发生跨域 301/308 永久重定向时，同步从持久化 custom_headers 剥离原站敏感凭据，
             // 防止后续断点续传将原站 Authorization/Cookie 发送给第三方源
-            data.custom_headers.retain(|(name, _)| {
-                *name != http::header::AUTHORIZATION
-                    && *name != http::header::PROXY_AUTHORIZATION
-                    && *name != http::header::COOKIE
-                    && *name != http::header::HOST
-            });
+            data.custom_headers.strip_cross_origin_sensitive_headers();
         }
         data.raw_url = persistent_url;
         let meta = ResponseMeta::from_headers(headers);
@@ -598,33 +576,22 @@ impl HeaderStrategy for DefaultHeaderStrategy {
         })
     }
 
-    fn build_part_header(&self, start: u64, end: u64) -> (Uri, Vec<(HeaderName, HeaderValue)>) {
+    fn build_part_header(&self, start: u64, end: u64) -> (Uri, RequestHeaders) {
         debug_assert!(end > start, "分段请求区间必须非空");
         let last_inclusive = end - 1;
         // Range / If-Range 始终由内置分段调度强制覆盖；跨域重定向时额外剥离原站敏感鉴权头
-        let mut headers: Vec<(HeaderName, HeaderValue)> = self
-            .packed
-            .custom_headers
-            .iter()
-            .filter(|(name, _)| {
-                if *name == http::header::RANGE || *name == http::header::IF_RANGE {
-                    return false;
-                }
-                if self.crossed_origin {
-                    *name != http::header::AUTHORIZATION
-                        && *name != http::header::PROXY_AUTHORIZATION
-                        && *name != http::header::COOKIE
-                        && *name != http::header::HOST
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        if let Ok(val) = HeaderValue::from_str(&format!("bytes={start}-{last_inclusive}")) {
-            headers.push((http::header::RANGE, val));
-        }
-        (self.final_url.clone(), headers)
+        let plan = if self.crossed_origin {
+            self.packed
+                .custom_headers
+                .without_cross_origin_sensitive_headers()
+        } else {
+            self.packed.custom_headers.clone()
+        };
+        let range = HeaderValue::from_str(&format!("bytes={start}-{last_inclusive}")).ok();
+        (
+            self.final_url.clone(),
+            RequestHeaders::with_range(plan, range, None),
+        )
     }
 
     fn check_part_header(
@@ -985,8 +952,10 @@ mod tests {
         assert_eq!(strat.file_size(), Some(8192));
 
         let (_part_u, req_hdrs) = strat.build_part_header(4096, 8192);
-        assert_eq!(req_hdrs[0].0, http::header::RANGE);
-        assert_eq!(req_hdrs[0].1.to_str().unwrap(), "bytes=4096-8191");
+        assert_eq!(
+            req_hdrs.range.as_ref().map(|v| v.to_str().unwrap()),
+            Some("bytes=4096-8191")
+        );
 
         let ok_part = [
             Header {
@@ -1068,7 +1037,7 @@ mod tests {
                 HeaderValue::from_static("sid=1"),
             ),
             (
-                HeaderName::from_static("x-keep"),
+                http::HeaderName::from_static("x-keep"),
                 HeaderValue::from_static("yes"),
             ),
         ]);
@@ -1081,18 +1050,54 @@ mod tests {
         )
         .unwrap();
         let saved = strat_redir.into_data();
-        assert_eq!(saved.custom_headers.len(), 1);
-        assert_eq!(saved.custom_headers[0].0.as_str(), "x-keep");
+        let saved_customs: Vec<&str> = saved
+            .custom_headers
+            .iter_custom_headers()
+            .map(|(k, _)| k.canonical().as_str())
+            .collect();
+        assert_eq!(saved_customs, vec!["x-keep"]);
     }
 
     #[test]
     fn packed_task_meta_text_roundtrip_and_416_completed_recognition() {
+        use crate::headers_dsl::dsl::{custom, custom_group, inner};
+        use crate::headers_dsl::{CaseHeaderName, InnerHeader, MissingInnerPolicy, Proto, Pseudo};
+
         let u: Uri = "http://example.com/archive.tar.gz?sig=a%20b".parse().unwrap();
+        let plan = HeaderPlan::builder()
+            .pseudo_order([
+                Pseudo::Method,
+                Pseudo::Path,
+                Pseudo::Authority,
+                Pseudo::Scheme,
+            ])
+            .h3_pseudo_order([
+                Pseudo::Method,
+                Pseudo::Scheme,
+                Pseudo::Authority,
+                Pseudo::Path,
+            ])
+            .missing_inner_policy(MissingInnerPolicy::AppendAll)
+            .slots([
+                inner(InnerHeader::Host).with_h11_case("HOST"),
+                custom("Authorization", "Bearer token-123"),
+                custom_group([
+                    (
+                        CaseHeaderName::from_static("X-B"),
+                        HeaderValue::from_static("2"),
+                    ),
+                    (
+                        CaseHeaderName::from_static("X-A"),
+                        HeaderValue::from_static("1"),
+                    ),
+                ])
+                .sort_alpha()
+                .only(Proto::H11 | Proto::H2),
+                inner(InnerHeader::RemainingInner),
+            ])
+            .build();
         let meta = PackedTaskMeta::new(u.clone())
-            .with_headers(vec![(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_static("Bearer token-123"),
-            )])
+            .with_headers(plan)
             .with_resume(
                 16384,
                 Some("\"etag-xyz\"".to_string()),
@@ -1137,16 +1142,39 @@ mod tests {
 
     #[test]
     fn header_strategy_force_overrides_custom_range_and_if_range() {
+        use crate::headers_dsl::compiler::{DownloadCompileInput, compile_download_headers};
+        use crate::headers_dsl::{CompiledHeaders, TargetProto};
+
         let u: Uri = "http://example.com/file.bin".parse().unwrap();
         let custom = vec![
             (http::header::RANGE, HeaderValue::from_static("bytes=0-10")),
             (http::header::IF_RANGE, HeaderValue::from_static("\"fake\"")),
-            (HeaderName::from_static("x-keep"), HeaderValue::from_static("1")),
+            (
+                http::HeaderName::from_static("x-keep"),
+                HeaderValue::from_static("1"),
+            ),
         ];
 
-        // 1. 全新下载：自定义 Range 与 If-Range 必须被剥离
+        // 1. 全新下载：自定义 Range 与 If-Range 编译时必须被强制剥离
         let fresh = PackedTaskMeta::new(u.clone()).with_headers(custom.clone());
-        let (_, fresh_hdrs) = DefaultHeaderStrategy::resume_download(&fresh);
+        let (_, fresh_req) = DefaultHeaderStrategy::resume_download(&fresh);
+        assert!(fresh_req.range.is_none());
+        assert!(fresh_req.if_range.is_none());
+        let CompiledHeaders::H2 {
+            headers: fresh_hdrs,
+            ..
+        } = compile_download_headers(DownloadCompileInput {
+            target: TargetProto::H2,
+            url: &u,
+            req_headers: &fresh_req,
+            jar_cookie: None,
+            default_user_agent: None,
+            fallback_user_agent: "dtool/test",
+        })
+        .unwrap()
+        else {
+            panic!("expected H2");
+        };
         assert!(!fresh_hdrs.iter().any(|(k, _)| *k == http::header::RANGE));
         assert!(!fresh_hdrs.iter().any(|(k, _)| *k == http::header::IF_RANGE));
         assert!(fresh_hdrs.iter().any(|(k, v)| k == "x-keep" && v == "1"));
@@ -1155,7 +1183,22 @@ mod tests {
         let resumed = PackedTaskMeta::new(u.clone())
             .with_headers(custom)
             .with_resume(4096, Some("\"real-etag\"".to_string()), None, Some(16384));
-        let (_, resume_hdrs) = DefaultHeaderStrategy::resume_download(&resumed);
+        let (_, resume_req) = DefaultHeaderStrategy::resume_download(&resumed);
+        let CompiledHeaders::H2 {
+            headers: resume_hdrs,
+            ..
+        } = compile_download_headers(DownloadCompileInput {
+            target: TargetProto::H2,
+            url: &u,
+            req_headers: &resume_req,
+            jar_cookie: None,
+            default_user_agent: None,
+            fallback_user_agent: "dtool/test",
+        })
+        .unwrap()
+        else {
+            panic!("expected H2");
+        };
         let range_vals: Vec<&[u8]> = resume_hdrs
             .iter()
             .filter(|(k, _)| *k == http::header::RANGE)
@@ -1187,12 +1230,27 @@ mod tests {
         let strat = DefaultHeaderStrategy::from_full_response_header(
             fresh,
             u.clone(),
-            u,
+            u.clone(),
             200,
             &resp_headers,
         )
         .unwrap();
-        let (_, part_hdrs) = strat.build_part_header(4096, 8192);
+        let (_, part_req) = strat.build_part_header(4096, 8192);
+        let CompiledHeaders::H2 {
+            headers: part_hdrs,
+            ..
+        } = compile_download_headers(DownloadCompileInput {
+            target: TargetProto::H2,
+            url: &u,
+            req_headers: &part_req,
+            jar_cookie: None,
+            default_user_agent: None,
+            fallback_user_agent: "dtool/test",
+        })
+        .unwrap()
+        else {
+            panic!("expected H2");
+        };
         let part_ranges: Vec<&[u8]> = part_hdrs
             .iter()
             .filter(|(k, _)| *k == http::header::RANGE)

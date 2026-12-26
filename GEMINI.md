@@ -27,7 +27,7 @@
 
 ### 当前工程状态
 项目已完成 HTTP/1.1 + 自研 HTTP/2 + `quiche` HTTP/3 + 内置 BoringSSL TLS 核心库与 CLI 二进制端到端打通，所有子系统均可正常编译并通过单元与本地全协议集成测试：
-- **库入口**：`Client::with_defaults()` / `Client::with_config(...)`（默认 `DefaultConnector` 全协议支持）/ `Client::with_transport(dns, provider, cookie_jar, config)` / 兼容入口 `Client::new(dns, http_stream, cookie_jar)` 直接返回 `(Client, impl Future<Output = ()> + 'static)`（零内置 `Runtime`、零 `spawn`），由调用方通过 `Client::run_with_writer`、`Client::download_futures_with_writer` / `merge_writer_and_futures`（返回元素为 `EitherFuture<F1, F2>` 静态分发枚举的 `Future` 迭代器，替代 `dyn Future`）或自定义执行器驱动；支持 `HttpVersionPref`（`Auto` / `Http11` / `Http2` / `Http3` / `Http3Only`）、`h2_max_tcp_connections`（HTTP/2 同源最大 TCP 连接数与均衡复用）、`TlsConfig`、同源 H2/H3 多路复用及并发上限扩容、跨协议重定向、直接下载到路径或目录、自定义请求头（`DownloadConfig::with_headers` / `DownloadRequest::with_headers` / `Client::download_to_path_with_headers` / `Client::download_request_with_headers` 统一接收 `&mut dyn Iterator<Item = (&HeaderName, &HeaderValue)>`，内置协议与分段头强制覆盖）、多段断点续传、`.dtool.part` 原子重命名、超时/指数退避以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
+- **库入口**：`Client::with_defaults()` / `Client::with_config(...)`（默认 `DefaultConnector` 全协议支持）/ `Client::with_transport(dns, provider, cookie_jar, config)` / 兼容入口 `Client::new(dns, http_stream, cookie_jar)` 直接返回 `(Client, impl Future<Output = ()> + 'static)`（零内置 `Runtime`、零 `spawn`），由调用方通过 `Client::run_with_writer`、`Client::download_futures_with_writer` / `merge_writer_and_futures`（返回元素为 `EitherFuture<F1, F2>` 静态分发枚举的 `Future` 迭代器，替代 `dyn Future`）或自定义执行器驱动；支持 `HttpVersionPref`（`Auto` / `Http11` / `Http2` / `Http3` / `Http3Only`）、`h2_max_tcp_connections`（HTTP/2 同源最大 TCP 连接数与均衡复用）、`TlsConfig`、同源 H2/H3 多路复用及并发上限扩容、跨协议重定向、直接下载到路径或目录、声明式跨协议自定义请求头（`headers_dsl::HeaderPlan`，通过 `DownloadConfig::with_headers` / `DownloadRequest::with_headers` / `Client::download_to_path_with_headers` / `Client::download_request_with_headers` 与单头 `with_header` 传入，支持 H1.1 大小写保留与 Cookie 折叠、H2/H3 伪头部排序与 Cookie 拆分、槽位线序与协议作用域过滤，内置协议与分段头强制覆盖）、多段断点续传、`.dtool.part` 原子重命名、超时/指数退避以及实时观测钩子（`ErrorHook` + `ProgressHook`）。
 - **CLI 入口**：`src/main.rs`（`#[compio::main]`）+ `src/cil.rs`（异步 `run_cli`，受 `cli` feature 门控）提供 `dtool <URL> [-o PATH] [-n CONNS] [-H "K: V"] [--buffer-kb] [--flush-kb] [--min-segment-kb] [--max-redirects] [--retries] [-A UA] [-c/--continue] [--connect-timeout] [--read-timeout] [--http1.1|--http2|--http3|--http3-only] [--h2-max-tcp-connections N] [-k/--insecure] [--cacert PEM] [-q]`。
 - **TLS / 多协议扩展**：默认 `DefaultConnector` 内置 `quiche` 同源 BoringSSL TLS 与 ALPN 协商（`https://` 默认优先 `h2` 回退 `http/1.1`，`--http2` 下 `http://` 支持明文 h2c Prior Knowledge，`--http3` 失败自动回退 TCP/TLS）；外部仍可通过实现 `transport::TransportProvider` 或兼容 trait `transport::HttpStream` 注入自定义 TLS/代理连接器。
 
@@ -50,6 +50,16 @@ src/
 ├── main.rs                     # dtool 命令行可执行入口
 ├── cil.rs                      # 基于 clap 的命令行参数解析与 run_cli 执行逻辑（保留文件名 cil.rs）
 ├── error.rs                    # 顶层错误重导出
+├── headers_dsl.rs              # 跨协议声明式 Headers DSL 入口与公开重导出
+├── headers_dsl/                # [声明式请求头层] 跨 H1.1 / H2 / H3 线序伪装与协议编译器
+│   ├── proto.rs                # Proto 协议位掩码、TargetProto、Pseudo 与 PseudoValues
+│   ├── header_name.rs          # CaseHeaderName（保留 H11 原始大小写 + 规范小写 HeaderName）
+│   ├── slot.rs                 # InnerHeader（含 Range / IfRange / UserAgent）、GroupSort、HeaderSlot、MissingInnerPolicy
+│   ├── context.rs              # RequestContext、RequestHeaders 与 CompiledHeaders
+│   ├── plan.rs                 # HeaderPlan、HeaderPlanBuilder（合并默认头、跨域敏感头剥离、断点文本序列化）
+│   ├── compiler.rs             # 通用编译与下载器内置头强制覆盖跨协议编译器
+│   ├── dsl.rs                  # 快捷构造辅助函数：custom / try_custom / custom_group / inner
+│   └── error.rs                # HeaderDslError 错误类型
 ├── utils.rs                    # 通用基础工具模块入口（导出 future 与 type_alias 工具）
 ├── utils/                      # [基础工具层] 与业务解耦的 Future 组合器与类型别名
 │   ├── future.rs               # EitherFuture/EitherOutput、JoinWithCleanup、merge_either_futures/merge_writer_and_futures
