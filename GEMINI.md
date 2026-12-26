@@ -69,7 +69,13 @@ src/
 │   ├── task.rs                 # Task 元数据与连接状态机（Sniffing -> MutiConnect / SingleConnect）
 │   ├── schedule.rs             # SegmentEnds 与 plan_aligned_segments：按 4KB (4096B) 向下对齐切分分段边界
 │   ├── manager.rs              # DownloadTasks（仅维护活跃下载中区间）、RangeKey（代数校验防 Slab 复用 ABA）与 SliceRange：区间剩余量推进与 4KB 对齐动态二分窃取
-│   ├── download_stream.rs      # 多流下载核心引擎：握手 -> 两阶段嗅探 -> 双缓冲向量化接收 -> 重试与窃取 -> 落盘同步
+│   ├── download_stream.rs      # 多流下载核心引擎入口与任务编排：握手、文件准备、两阶段嗅探、空洞续传与落盘同步
+│   ├── download_stream/        # [多流下载子模块] 按职责拆分上下文、续传工具、工作协程与多协议响应体接收
+│   │   ├── context.rs          # SharedRuntime、SharedTaskRanges、RAII 守卫、超时、进度上报与跨协议重定向请求封装
+│   │   ├── io_resume.rs        # .dtool.part 路径与原子重命名、Direct I/O 句柄与断点未完成区间合并/长度校验
+│   │   ├── worker.rs           # 同构分段工作协程 run_segment_worker、Range 重拨、动态二分窃取与指数退避重试
+│   │   ├── range_reader.rs     # 定长分段接收引擎：H1 双缓冲向量化接收与 H2/H3 共享 4KB 对齐零拷贝接收（AlignedPageStream）
+│   │   └── single_stream.rs    # 未知长度单流接收引擎：H1 原地 chunked 解码、H1 EOF 与 H2/H3 END_STREAM/FIN 接收及收尾
 │   ├── result.rs               # 分层结果与错误建模（DownloadReport、ConnectionMode、TaskUninitedError / TaskInitedError）
 │   ├── interface.rs            # 外部观测钩子：ErrorHook<E>、NoopErrorHook、ErrorLog<E>
 │   └── error.rs                # 统一 DownloadError 与 TransportError 定义

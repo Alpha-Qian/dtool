@@ -1,0 +1,163 @@
+//! 落盘文件路径、Direct I/O 与断点续传区间计算工具。
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use compio::fs::{File, OpenOptions};
+
+use crate::download::manager::DownloadTasks;
+
+/// 构造 `.dtool.part` 临时文件路径（保留完整原文件名，避免丢失 `.tar.gz` 等双扩展名）。
+pub(crate) fn part_file_path(output: &Path) -> PathBuf {
+    let mut os: OsString = output.as_os_str().to_os_string();
+    os.push(".dtool.part");
+    PathBuf::from(os)
+}
+
+/// 将 `.dtool.part` 临时文件原子重命名为最终目标路径（兼容目标已存在的 Windows 场景）。
+pub(super) fn rename_part_to_target(part: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(part, target) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if target.exists() {
+                let _ = std::fs::remove_file(target);
+                std::fs::rename(part, target)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+/// 从活跃 `DownloadTasks`、尚未认领的空闲区间 `pending` 与写入失败脏区间集合 `dirty`
+/// 收集所有未完成半开区间，按起点升序排列并合并相邻/重叠区间。
+pub(super) fn collect_unfinished_ranges(
+    tasks: &DownloadTasks,
+    pending: impl IntoIterator<Item = (u64, u64)>,
+    dirty: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let mut raw: Vec<(u64, u64)> = tasks
+        .iter_ranges()
+        .map(|r| (r.process(), r.end))
+        .chain(pending)
+        .chain(dirty.iter().copied())
+        .filter(|&(s, e)| s < e)
+        .collect();
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+/// 计算断点续传所需的本地文件最小已落盘字节长度，防止文件缺失或被截断时被 `set_len` 静默填零。
+pub(super) fn required_resume_file_len(
+    downloaded_offset: u64,
+    unfinished_ranges: &[(u64, u64)],
+    file_size: Option<u64>,
+) -> u64 {
+    if unfinished_ranges.is_empty() {
+        return downloaded_offset;
+    }
+    let has_data_after_first_hole = unfinished_ranges.len() > 1
+        || unfinished_ranges
+            .last()
+            .is_some_and(|&(_, end)| file_size.is_some_and(|fs| end < fs));
+    if has_data_after_first_hole {
+        file_size
+            .unwrap_or(downloaded_offset)
+            .max(downloaded_offset)
+    } else {
+        unfinished_ranges[0].0.max(downloaded_offset)
+    }
+}
+
+/// 尝试以 Direct I/O 标志打开同路径的辅助写盘句柄（Windows `FILE_FLAG_NO_BUFFERING` / Linux `O_DIRECT`）。
+///
+/// 仅用于 4096 字节地址、偏移与长度均对齐的内存页块；若当前平台或文件系统不支持则静默返回 `None` 回退普通缓冲写入。
+pub(super) async fn open_direct_io_file(path: &Path) -> Option<File> {
+    #[cfg(windows)]
+    {
+        // Win32 `FILE_FLAG_NO_BUFFERING` (0x2000_0000)，与 `compio` 默认 `FILE_FLAG_OVERLAPPED` 自动组合
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(path)
+            .await
+            .ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        const O_DIRECT: i32 = 0x10000;
+        #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+        const O_DIRECT: i32 = 0x4000;
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(O_DIRECT)
+            .open(path)
+            .await
+            .ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_unfinished_ranges_merges_dirty_ranges_and_computes_resume_len() {
+        let mut tasks = DownloadTasks::new(0);
+        // 活跃下载中区间 [16384, 24576)
+        let _ = tasks.insert_range(16384, 24576);
+        // 未认领空闲区间 [24576, 32768) 与 [49152, 65536)
+        let pending = [(24576, 32768), (49152, 65536)];
+        // 即使部分分段已 advance 完毕，写盘失败的脏区间与未认领空闲区间都必须保留并正确合并
+        let merged = collect_unfinished_ranges(
+            &tasks,
+            pending,
+            &[(8192, 16384), (0, 8192), (32768, 40960)],
+        );
+        assert_eq!(merged, vec![(0, 40960), (49152, 65536)]);
+
+        // 空活跃表 + 纯脏区间场景同样正确合并
+        let empty_tasks = DownloadTasks::new(0);
+        let dirty_only = collect_unfinished_ranges(
+            &empty_tasks,
+            [],
+            &[(8192, 16384), (0, 8192), (32768, 40960)],
+        );
+        assert_eq!(dirty_only, vec![(0, 16384), (32768, 40960)]);
+
+        // 单偏移续传至少要求本地文件长度 >= downloaded_offset
+        assert_eq!(required_resume_file_len(65536, &[], Some(131072)), 65536);
+        // 存在空洞之后已完成数据（例如空洞在 [0, 4096)，总长 65536）时要求本地文件至少已扩展至 file_size
+        assert_eq!(
+            required_resume_file_len(0, &[(0, 4096)], Some(65536)),
+            65536
+        );
+        // 仅有尾部未完成区间 [(32768, 65536)] 时要求本地文件至少包含前缀 32768 字节
+        assert_eq!(
+            required_resume_file_len(32768, &[(32768, 65536)], Some(65536)),
+            32768
+        );
+    }
+}
