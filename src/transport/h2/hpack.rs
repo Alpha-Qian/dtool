@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use super::H2Error;
-use super::huffman::{huffman_decode, huffman_encode, huffman_encoded_len};
+use super::huffman::{huffman_decode_into, huffman_encode, huffman_encoded_len};
 
 /// 默认 HPACK 动态表上限（RFC 9113 默认 4096 字节）
 pub const DEFAULT_HEADER_TABLE_SIZE: usize = 4096;
@@ -11,6 +11,9 @@ pub const DEFAULT_HEADER_TABLE_SIZE: usize = 4096;
 pub const DEFAULT_MAX_HEADER_LIST_SIZE: usize = 256 * 1024;
 /// RFC 7541 §4.1 每条动态表记录的固定开销（32 字节）
 const DYNAMIC_ENTRY_OVERHEAD: usize = 32;
+/// 解码临时缓冲保留的容量上限（超出后按需回缩，避免偶发超大头部长期占用内存）
+const SCRATCH_SHRINK_THRESHOLD: usize = 16 * 1024;
+const SCRATCH_RETAIN_CAP: usize = 4096;
 
 /// RFC 7541 附录 A 完整 61 项静态表（对外索引为 1..=61）。
 const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
@@ -77,10 +80,45 @@ const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),                  // 61
 ];
 
+/// 单条 HPACK 动态表记录：将 `name` 与 `value` 合并存放在单次精确分配的 `Box<[u8]>` 中，
+/// 消除双重堆分配与冗余容量浪费。
+#[derive(Debug, Clone)]
+struct DynamicEntry {
+    buf: Box<[u8]>,
+    name_len: usize,
+}
+
+impl DynamicEntry {
+    fn new(name: &[u8], value: &[u8]) -> Self {
+        let mut combined = Vec::with_capacity(name.len() + value.len());
+        combined.extend_from_slice(name);
+        combined.extend_from_slice(value);
+        Self {
+            buf: combined.into_boxed_slice(),
+            name_len: name.len(),
+        }
+    }
+
+    #[inline]
+    fn name(&self) -> &[u8] {
+        &self.buf[..self.name_len]
+    }
+
+    #[inline]
+    fn value(&self) -> &[u8] {
+        &self.buf[self.name_len..]
+    }
+
+    #[inline]
+    fn entry_size(&self) -> usize {
+        self.buf.len().saturating_add(DYNAMIC_ENTRY_OVERHEAD)
+    }
+}
+
 /// HPACK 动态表（FIFO 队列：最新插入项位于前端索引 62）。
 #[derive(Debug, Clone)]
 struct DynamicTable {
-    entries: VecDeque<(Vec<u8>, Vec<u8>)>,
+    entries: VecDeque<DynamicEntry>,
     current_size: usize,
     max_size: usize,
     protocol_max_size: usize,
@@ -117,17 +155,15 @@ impl DynamicTable {
 
     fn evict_to_fit(&mut self, extra_needed: usize) {
         while self.current_size.saturating_add(extra_needed) > self.max_size {
-            let Some((n, v)) = self.entries.pop_back() else {
+            let Some(evicted) = self.entries.pop_back() else {
                 break;
             };
-            self.current_size = self
-                .current_size
-                .saturating_sub(Self::entry_size(&n, &v));
+            self.current_size = self.current_size.saturating_sub(evicted.entry_size());
         }
     }
 
-    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
-        let sz = Self::entry_size(&name, &value);
+    fn insert(&mut self, name: &[u8], value: &[u8]) {
+        let sz = Self::entry_size(name, value);
         // RFC 7541 §4.4：若新条目自身大于当前表上限，清空整个动态表并不插入
         if sz > self.max_size {
             self.entries.clear();
@@ -135,7 +171,7 @@ impl DynamicTable {
             return;
         }
         self.evict_to_fit(sz);
-        self.entries.push_front((name, value));
+        self.entries.push_front(DynamicEntry::new(name, value));
         self.current_size += sz;
     }
 
@@ -149,7 +185,7 @@ impl DynamicTable {
             let dyn_idx = index_1_based - STATIC_TABLE.len() - 1;
             self.entries
                 .get(dyn_idx)
-                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .map(|entry| (entry.name(), entry.value()))
                 .ok_or(H2Error::Compression("HPACK 动态表索引越界"))
         }
     }
@@ -168,10 +204,10 @@ impl DynamicTable {
             }
         }
 
-        for (i, (dn, dv)) in self.entries.iter().enumerate() {
-            if dn.as_slice() == name {
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.name() == name {
                 let idx = STATIC_TABLE.len() + 1 + i;
-                if dv.as_slice() == value {
+                if entry.value() == value {
                     return (Some(idx), Some(idx));
                 }
                 if name_match.is_none() {
@@ -246,7 +282,13 @@ fn encode_string(data: &[u8], dst: &mut Vec<u8>) {
     }
 }
 
-fn decode_string(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, H2Error> {
+/// 解码 HPACK 字符串并返回借用切片：非 Huffman 字符串零拷贝直接切片返回，
+/// Huffman 字符串解码至可复用的 `scratch` 缓冲区以消除每次分配。
+fn decode_string_ref<'a>(
+    src: &'a [u8],
+    pos: &mut usize,
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8], H2Error> {
     if *pos >= src.len() {
         return Err(H2Error::Compression("HPACK 字符串缺少长度字节"));
     }
@@ -258,9 +300,11 @@ fn decode_string(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, H2Error> {
     let slice = &src[*pos..*pos + len];
     *pos += len;
     if is_huffman {
-        huffman_decode(slice)
+        scratch.clear();
+        huffman_decode_into(slice, scratch)?;
+        Ok(scratch.as_slice())
     } else {
-        Ok(slice.to_vec())
+        Ok(slice)
     }
 }
 
@@ -352,7 +396,7 @@ impl HpackEncoder {
                     encode_string(name, dst);
                 }
                 encode_string(value, dst);
-                self.table.insert(name.to_vec(), value.to_vec());
+                self.table.insert(name, value);
             } else {
                 // Literal Header Field without Indexing (0x00)
                 if let Some(idx) = name_idx {
@@ -370,11 +414,13 @@ impl HpackEncoder {
 /// 单个已解码的 HPACK 头部键值对 `(name, value)`。
 pub type HeaderField = (Vec<u8>, Vec<u8>);
 
-/// HPACK 解码器（维护对端到本端的动态表状态）。
+/// HPACK 解码器（维护对端到本端的动态表状态，并复用解码临时缓冲消除高频小分配）。
 #[derive(Debug, Clone)]
 pub struct HpackDecoder {
     table: DynamicTable,
     max_header_list_size: usize,
+    name_scratch: Vec<u8>,
+    value_scratch: Vec<u8>,
 }
 
 impl Default for HpackDecoder {
@@ -389,6 +435,8 @@ impl HpackDecoder {
         Self {
             table: DynamicTable::new(protocol_max_table_size),
             max_header_list_size,
+            name_scratch: Vec::new(),
+            value_scratch: Vec::new(),
         }
     }
 
@@ -397,12 +445,19 @@ impl HpackDecoder {
         self.table.set_protocol_max_size(new_limit);
     }
 
-    /// 解码完整的 HPACK 头部块，返回顺序保留的 `(name, value)` 列表（支持重复头名如 `set-cookie`）。
-    pub fn decode(&mut self, src: &[u8]) -> Result<Vec<HeaderField>, H2Error> {
+    /// 流式解码完整的 HPACK 头部块，通过回调 `on_header(name, value)` 零拷贝交付每条头部字段。
+    ///
+    /// - 静态表/动态表命中与未压缩字面量直接借用零拷贝切片；
+    /// - Huffman 字符串复用内部 `scratch` 缓冲区解码；
+    /// - 仅在增量索引写入动态表时执行单次精确容量分配，避免中间 `Vec` 与重复 `clone()`。
+    pub fn decode_with<F>(&mut self, src: &[u8], mut on_header: F) -> Result<(), H2Error>
+    where
+        F: FnMut(&[u8], &[u8]) -> Result<(), H2Error>,
+    {
         let mut pos = 0usize;
-        let mut out = Vec::new();
         let mut total_list_bytes = 0usize;
         let mut seen_header = false;
+        let max_list_size = self.max_header_list_size;
 
         while pos < src.len() {
             let b = src[pos];
@@ -410,24 +465,27 @@ impl HpackDecoder {
                 // 1. Indexed Header Field (RFC 7541 §6.1)
                 seen_header = true;
                 let idx = decode_int(src, &mut pos, 7)?;
-                let (n, v) = self.table.get(idx)?;
-                let name = n.to_vec();
-                let value = v.to_vec();
-                self.account_header_size(&mut total_list_bytes, &name, &value)?;
-                out.push((name, value));
+                let (name, value) = self.table.get(idx)?;
+                Self::account_header_size(max_list_size, &mut total_list_bytes, name, value)?;
+                on_header(name, value)?;
             } else if (b & 0xC0) == 0x40 {
                 // 2. Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1)
                 seen_header = true;
                 let idx = decode_int(src, &mut pos, 6)?;
-                let name = if idx == 0 {
-                    decode_string(src, &mut pos)?
+                let name: &[u8] = if idx == 0 {
+                    decode_string_ref(src, &mut pos, &mut self.name_scratch)?
+                } else if idx <= STATIC_TABLE.len() {
+                    // 静态表项为 `'static` 借用，不与 `self.table.insert` 冲突，零拷贝
+                    STATIC_TABLE[idx - 1].0
                 } else {
-                    self.table.get(idx)?.0.to_vec()
+                    self.name_scratch.clear();
+                    self.name_scratch.extend_from_slice(self.table.get(idx)?.0);
+                    self.name_scratch.as_slice()
                 };
-                let value = decode_string(src, &mut pos)?;
-                self.account_header_size(&mut total_list_bytes, &name, &value)?;
-                self.table.insert(name.clone(), value.clone());
-                out.push((name, value));
+                let value = decode_string_ref(src, &mut pos, &mut self.value_scratch)?;
+                Self::account_header_size(max_list_size, &mut total_list_bytes, name, value)?;
+                self.table.insert(name, value);
+                on_header(name, value)?;
             } else if (b & 0xE0) == 0x20 {
                 // 3. Dynamic Table Size Update (RFC 7541 §6.3)
                 if seen_header {
@@ -446,29 +504,49 @@ impl HpackDecoder {
                 // 4. Literal without Indexing (0x00) 或 Never Indexed (0x10) (RFC 7541 §6.2.2 / §6.2.3)
                 seen_header = true;
                 let idx = decode_int(src, &mut pos, 4)?;
-                let name = if idx == 0 {
-                    decode_string(src, &mut pos)?
+                let name: &[u8] = if idx == 0 {
+                    decode_string_ref(src, &mut pos, &mut self.name_scratch)?
                 } else {
-                    self.table.get(idx)?.0.to_vec()
+                    self.table.get(idx)?.0
                 };
-                let value = decode_string(src, &mut pos)?;
-                self.account_header_size(&mut total_list_bytes, &name, &value)?;
-                out.push((name, value));
+                let value = decode_string_ref(src, &mut pos, &mut self.value_scratch)?;
+                Self::account_header_size(max_list_size, &mut total_list_bytes, name, value)?;
+                on_header(name, value)?;
             }
         }
 
+        if self.name_scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.name_scratch.clear();
+            self.name_scratch.shrink_to(SCRATCH_RETAIN_CAP);
+        }
+        if self.value_scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.value_scratch.clear();
+            self.value_scratch.shrink_to(SCRATCH_RETAIN_CAP);
+        }
+
+        Ok(())
+    }
+
+    /// 解码完整的 HPACK 头部块，返回顺序保留的 `(name, value)` 列表（支持重复头名如 `set-cookie`）。
+    pub fn decode(&mut self, src: &[u8]) -> Result<Vec<HeaderField>, H2Error> {
+        let mut out = Vec::with_capacity(16);
+        self.decode_with(src, |name, value| {
+            out.push((name.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
         Ok(out)
     }
 
+    #[inline]
     fn account_header_size(
-        &self,
+        max_header_list_size: usize,
         total: &mut usize,
         name: &[u8],
         value: &[u8],
     ) -> Result<(), H2Error> {
         let entry = DynamicTable::entry_size(name, value);
         *total = total.saturating_add(entry);
-        if *total > self.max_header_list_size {
+        if *total > max_header_list_size {
             return Err(H2Error::Compression("HPACK 解码头部总长度超过最大限制"));
         }
         Ok(())
@@ -545,5 +623,54 @@ mod tests {
         let mut pos = 0;
         let overflow_varint = [0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
         assert!(decode_int(&overflow_varint, &mut pos, 7).is_err());
+    }
+
+    #[test]
+    fn hpack_decode_with_reuses_scratch_and_handles_dynamic_name_ref() {
+        let mut enc = HpackEncoder::new(1024);
+        let mut dec = HpackDecoder::new(1024, DEFAULT_MAX_HEADER_LIST_SIZE);
+
+        // 先插入自定义头名进入动态表，再用相同头名 + 不同头值触发动态表名引用增量索引
+        let mut block1 = Vec::new();
+        enc.encode(
+            [
+                (b":status".as_slice(), b"200".as_slice()),
+                (b"x-custom-download-id".as_slice(), b"alpha-0001".as_slice()),
+                (b"etag".as_slice(), b"\"v1-abcdef\"".as_slice()),
+            ],
+            &mut block1,
+        );
+        let mut collected1 = Vec::new();
+        dec.decode_with(&block1, |k, v| {
+            collected1.push((k.to_vec(), v.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(collected1.len(), 3);
+        assert_eq!(collected1[1], (b"x-custom-download-id".to_vec(), b"alpha-0001".to_vec()));
+
+        let mut block2 = Vec::new();
+        enc.encode(
+            [
+                (b":status".as_slice(), b"206".as_slice()),
+                (b"x-custom-download-id".as_slice(), b"beta-0002".as_slice()),
+                (b"etag".as_slice(), b"\"v1-abcdef\"".as_slice()),
+            ],
+            &mut block2,
+        );
+        let mut collected2 = Vec::new();
+        dec.decode_with(&block2, |k, v| {
+            collected2.push((k.to_vec(), v.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            collected2,
+            vec![
+                (b":status".to_vec(), b"206".to_vec()),
+                (b"x-custom-download-id".to_vec(), b"beta-0002".to_vec()),
+                (b"etag".to_vec(), b"\"v1-abcdef\"".to_vec()),
+            ]
+        );
     }
 }

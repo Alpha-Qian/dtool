@@ -341,10 +341,14 @@ pub fn huffman_encode(src: &[u8], dst: &mut Vec<u8>) {
     }
 }
 
-/// 将 RFC 7541 静态 Huffman 编码字节流解码为原始字节序列。
-pub fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, H2Error> {
+/// 将 RFC 7541 静态 Huffman 编码字节流解码并追加写入可复用的 `dst` 缓冲区。
+///
+/// 解码失败时会回滚本次追加的字节，确保 `dst` 长度不受污染。
+pub fn huffman_decode_into(src: &[u8], dst: &mut Vec<u8>) -> Result<(), H2Error> {
     let trie = decode_trie();
-    let mut out = Vec::with_capacity(src.len().saturating_mul(2));
+    let start_len = dst.len();
+    // 预留源字节长度作为保守下界，避免 2 倍过量预分配导致长期滞留冗余容量
+    dst.reserve(src.len());
     let mut node_idx = 0usize;
     let mut partial_bits: u8 = 0;
     let mut partial_all_ones = true;
@@ -354,6 +358,7 @@ pub fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, H2Error> {
             let bit = ((byte >> shift) & 1) as usize;
             let next = trie[node_idx].children[bit] as usize;
             if next == 0 {
+                dst.truncate(start_len);
                 return Err(H2Error::Compression("Huffman 解码命中无效路径"));
             }
             partial_bits = partial_bits.saturating_add(1);
@@ -363,9 +368,10 @@ pub fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, H2Error> {
             node_idx = next;
             if let Some(sym) = trie[node_idx].symbol {
                 if sym == EOS_SYM {
+                    dst.truncate(start_len);
                     return Err(H2Error::Compression("Huffman 编码中包含非法 EOS 符号"));
                 }
-                out.push(sym as u8);
+                dst.push(sym as u8);
                 node_idx = 0;
                 partial_bits = 0;
                 partial_all_ones = true;
@@ -375,9 +381,17 @@ pub fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, H2Error> {
 
     // RFC 7541 §5.2：末尾未构成完整符号的填充位不得超过 7 位且必须全为 1
     if node_idx != 0 && (partial_bits > 7 || !partial_all_ones) {
+        dst.truncate(start_len);
         return Err(H2Error::Compression("Huffman 尾部填充不符合 RFC 7541 规范"));
     }
 
+    Ok(())
+}
+
+/// 将 RFC 7541 静态 Huffman 编码字节流解码为原始字节序列。
+pub fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, H2Error> {
+    let mut out = Vec::with_capacity(src.len());
+    huffman_decode_into(src, &mut out)?;
     Ok(out)
 }
 

@@ -18,6 +18,7 @@ use compio::buf::BufResult;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures::future::{Either, select};
 use http::{HeaderName, HeaderValue, Uri};
+use smallvec::SmallVec;
 
 use super::proto::{H2Proto, H2ResponseHead, ProtoWake};
 use super::{H2Config, H2Error};
@@ -31,6 +32,8 @@ const TLS_PLAIN_CHUNK_SIZE: usize = 32 * 1024;
 pub(crate) struct H2Shared {
     proto: Box<H2Proto>,
     stream_wakers: HashMap<u32, Waker>,
+    /// 复用的帧唤醒事件缓冲，避免每次网络收包重复分配 `Vec<ProtoWake>`
+    wakes_scratch: Vec<ProtoWake>,
     driver_waker: Option<Waker>,
     shutdown: bool,
     driver_exited: bool,
@@ -55,8 +58,8 @@ impl H2Shared {
         }
     }
 
-    fn apply_wakes(&mut self, wakes: Vec<ProtoWake>) {
-        for w in wakes {
+    fn apply_wakes(&mut self, wakes: &[ProtoWake]) {
+        for &w in wakes {
             match w {
                 ProtoWake::Stream(sid) => self.wake_stream(sid),
                 ProtoWake::AllStreams => self.wake_all_streams(),
@@ -94,6 +97,7 @@ impl H2ClientHandle {
         let shared = Rc::new(UnsafeCell::new(H2Shared {
             proto: Box::new(H2Proto::new(config)),
             stream_wakers: HashMap::new(),
+            wakes_scratch: Vec::with_capacity(8),
             driver_waker: None,
             shutdown: false,
             driver_exited: false,
@@ -157,17 +161,16 @@ impl H2ClientHandle {
         cookie_header: Option<&[u8]>,
         default_user_agent: Option<&str>,
     ) -> Result<H2ResponseStream, H2Error> {
-        let authority_owned: Vec<u8> = if let Some((_, custom_host)) = extra_headers
+        let authority: &[u8] = if let Some((_, custom_host)) = extra_headers
             .iter()
             .find(|(name, _)| *name == http::header::HOST)
         {
-            custom_host.as_bytes().to_vec()
+            custom_host.as_bytes()
         } else {
             uri.authority()
                 .ok_or(H2Error::InvalidUrl)?
                 .as_str()
                 .as_bytes()
-                .to_vec()
         };
         let scheme = uri.scheme_str().unwrap_or("https").as_bytes();
         let path = uri
@@ -175,10 +178,10 @@ impl H2ClientHandle {
             .map_or("/", |pq| pq.as_str())
             .as_bytes();
 
-        let mut req_headers: Vec<(&[u8], &[u8])> = Vec::with_capacity(extra_headers.len() + 6);
+        let mut req_headers: SmallVec<[(&[u8], &[u8]); 16]> = SmallVec::new();
         req_headers.push((b":method", b"GET"));
         req_headers.push((b":scheme", scheme));
-        req_headers.push((b":authority", authority_owned.as_slice()));
+        req_headers.push((b":authority", authority));
         req_headers.push((b":path", path));
 
         let mut has_ua = false;
@@ -378,16 +381,17 @@ async fn flush_h2_tx<W: AsyncWrite + Unpin>(
     tls: &mut Option<TlsCodec>,
     shared: &UnsafeCell<H2Shared>,
 ) -> Result<(), H2Error> {
-    let plain_tx = {
-        // SAFETY: 单线程同步取出出站帧字节，绝不跨 `.await` 借用 `shared`。
-        unsafe { (&mut *shared.get()).proto.take_tx() }
-    };
-
     if let Some(codec) = tls.as_mut() {
-        if !plain_tx.is_empty() {
-            codec
-                .write_plaintext(&plain_tx)
-                .map_err(|e| H2Error::Io(e.to_string()))?;
+        {
+            // SAFETY: 单线程同步借用出站明文切片写入内存 BIO 后立即清空并释放借用，零 Vec 移交与重分配。
+            let st = unsafe { &mut *shared.get() };
+            let plain_tx = st.proto.tx_slice();
+            if !plain_tx.is_empty() {
+                codec
+                    .write_plaintext(plain_tx)
+                    .map_err(|e| H2Error::Io(e.to_string()))?;
+                st.proto.clear_tx();
+            }
         }
         if codec.has_pending_tx() {
             let cipher = codec.take_tx_ciphertext();
@@ -396,10 +400,18 @@ async fn flush_h2_tx<W: AsyncWrite + Unpin>(
             res.map_err(|e| H2Error::Io(e.to_string()))?;
             tx.flush().await.map_err(|e| H2Error::Io(e.to_string()))?;
         }
-    } else if !plain_tx.is_empty() {
-        let BufResult(res, _) = tx.write_all(plain_tx).await;
-        res.map_err(|e| H2Error::Io(e.to_string()))?;
-        tx.flush().await.map_err(|e| H2Error::Io(e.to_string()))?;
+    } else {
+        let plain_tx = {
+            // SAFETY: 单线程同步取出出站帧字节，绝不跨 `.await` 借用 `shared`。
+            unsafe { (&mut *shared.get()).proto.take_tx() }
+        };
+        if !plain_tx.is_empty() {
+            let BufResult(res, sent) = tx.write_all(plain_tx).await;
+            // SAFETY: 单线程同步将写完的出站缓冲区归还 `H2Proto` 复用容量（先归还缓冲再传播错误）。
+            unsafe { (&mut *shared.get()).proto.recycle_tx(sent) };
+            res.map_err(|e| H2Error::Io(e.to_string()))?;
+            tx.flush().await.map_err(|e| H2Error::Io(e.to_string()))?;
+        }
     }
 
     Ok(())
@@ -528,11 +540,16 @@ fn drain_tls_into_proto(
 }
 
 fn feed_plaintext_to_proto(shared: &UnsafeCell<H2Shared>, bytes: &[u8]) -> Result<(), H2Error> {
-    // SAFETY: 单线程同步喂入明文字节至 H2Proto 并唤醒受影响的响应流，块结束即释放借用。
+    // SAFETY: 单线程同步喂入明文字节至 H2Proto 并复用 `wakes_scratch` 唤醒受影响的响应流，块结束即释放借用。
     let st = unsafe { &mut *shared.get() };
-    let wakes = st.proto.receive_bytes(bytes)?;
-    st.apply_wakes(wakes);
-    Ok(())
+    let mut wakes = std::mem::take(&mut st.wakes_scratch);
+    let res = st.proto.receive_bytes_into(bytes, &mut wakes);
+    if res.is_ok() {
+        st.apply_wakes(&wakes);
+    }
+    wakes.clear();
+    st.wakes_scratch = wakes;
+    res
 }
 
 fn finish_driver_with_error(shared: &UnsafeCell<H2Shared>, err: H2Error) {
@@ -575,6 +592,7 @@ mod tests {
         let shared = UnsafeCell::new(H2Shared {
             proto: Box::new(proto),
             stream_wakers: HashMap::new(),
+            wakes_scratch: Vec::with_capacity(8),
             driver_waker: None,
             shutdown: false,
             driver_exited: false,

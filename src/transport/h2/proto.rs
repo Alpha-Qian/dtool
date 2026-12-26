@@ -9,11 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::frame::{
-    CLIENT_PREFACE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FRAME_HEADER_LEN, Frame, FrameHeader,
-    MAX_FLOW_CONTROL_WINDOW, SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE,
-    SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
-    SettingParam, parse_frame, write_goaway_frame, write_headers_frames, write_ping_frame,
-    write_rst_stream_frame, write_settings_frame, write_window_update_frame,
+    CLIENT_PREFACE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FLAG_PADDED, FLAG_PRIORITY,
+    FRAME_HEADER_LEN, Frame, FrameHeader, MAX_FLOW_CONTROL_WINDOW, SETTINGS_ENABLE_PUSH,
+    SETTINGS_HEADER_TABLE_SIZE, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
+    SETTINGS_MAX_FRAME_SIZE, SettingParam, parse_frame, write_goaway_frame, write_headers_frames,
+    write_ping_frame, write_rst_stream_frame, write_settings_frame, write_window_update_frame,
 };
 use super::hpack::{DEFAULT_HEADER_TABLE_SIZE, HpackDecoder, HpackEncoder};
 use super::{H2Config, H2Error};
@@ -22,6 +22,12 @@ use super::{H2Config, H2Error};
 const RFC_DEFAULT_WINDOW: u32 = 65_535;
 /// 客户端通告的本地单帧最大负载（64 KiB，契合 dtool 默认 64KB 页缓冲）
 const LOCAL_MAX_FRAME_SIZE: u32 = 64 * 1024;
+/// 连接级 DATA 块复用池最多缓存块数（上限 64 × 64 KiB = 4 MiB）
+const MAX_POOLED_CHUNKS: usize = 64;
+/// 允许进入连接级复用池的单块最大容量
+const MAX_POOLED_CHUNK_CAP: usize = 64 * 1024;
+/// 允许回收复用的出站帧缓冲最大容量
+const MAX_POOLED_TX_CAP: usize = 64 * 1024;
 
 /// 已解码完成的 HTTP/2 响应头。
 #[derive(Debug, Clone)]
@@ -61,6 +67,8 @@ struct StreamEntry {
     response_head: Option<H2ResponseHead>,
     /// 待应用消费的 DATA 载荷块队列
     data_queue: VecDeque<Vec<u8>>,
+    /// 队首 DATA 块的已读游标偏移（避免部分消费时执行 `copy_within`）
+    front_offset: usize,
     /// 当前队列中未消费字节总数（用于流取消时向连接级窗口精确归还信用）
     buffered_bytes: usize,
     /// 本端剩余可接收流级流控窗口
@@ -69,6 +77,12 @@ struct StreamEntry {
     consumed_unacked: u32,
     /// 对端可接收的流发送窗口（GET 请求无请求体，但按规范随 SETTINGS 追踪）
     peer_send_window: i64,
+}
+
+/// 头部块字节来源：单帧 `HEADERS` 直接零拷贝借用 `rx_buf` 切片，`CONTINUATION` 拼装完毕走临时拥有缓冲。
+enum HeaderBlockSource<'a> {
+    RxSlice(usize, usize),
+    Owned(&'a [u8]),
 }
 
 /// `H2Proto` 处理入站字节后产出的流事件，供上层异步驱动唤醒对应协程。
@@ -87,6 +101,10 @@ pub struct H2Proto {
     rx_offset: usize,
     /// 待发送至底层传输层的出站明文帧队列
     tx_buf: Vec<u8>,
+    /// 可复用的请求头 HPACK 编码临时缓冲，避免每次请求重复分配
+    header_scratch: Vec<u8>,
+    /// 连接级 DATA 块复用池，避免热路径每 DATA 帧向系统堆 `malloc`/`free`
+    chunk_pool: Vec<Vec<u8>>,
     hpack_enc: HpackEncoder,
     hpack_dec: HpackDecoder,
 
@@ -167,6 +185,8 @@ impl H2Proto {
             rx_buf: Vec::with_capacity(64 * 1024),
             rx_offset: 0,
             tx_buf,
+            header_scratch: Vec::with_capacity(256),
+            chunk_pool: Vec::new(),
             hpack_enc: HpackEncoder::new(DEFAULT_HEADER_TABLE_SIZE),
             hpack_dec: HpackDecoder::new(
                 DEFAULT_HEADER_TABLE_SIZE,
@@ -192,10 +212,66 @@ impl H2Proto {
         !self.tx_buf.is_empty()
     }
 
-    /// 取出全部待发送出站字节。
+    /// 借用当前全部待发送出站字节（供 TLS 同步加密路径零移交写入）。
+    #[inline]
+    pub fn tx_slice(&self) -> &[u8] {
+        &self.tx_buf
+    }
+
+    /// 清空已同步消耗完毕的出站字节，同时保留底层容量供后续复用。
+    #[inline]
+    pub fn clear_tx(&mut self) {
+        self.tx_buf.clear();
+    }
+
+    /// 取出全部待发送出站字节（明文异步写入完成后请配合 [`Self::recycle_tx`] 归还容量）。
     #[inline]
     pub fn take_tx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.tx_buf)
+    }
+
+    /// 归还已发送完毕的出站帧缓冲区以复用容量，避免每次发帧重新向堆分配。
+    #[inline]
+    pub fn recycle_tx(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if self.tx_buf.is_empty()
+            && buf.capacity() > self.tx_buf.capacity()
+            && buf.capacity() <= MAX_POOLED_TX_CAP
+        {
+            self.tx_buf = buf;
+        }
+    }
+
+    #[inline]
+    fn take_pooled_chunk(pool: &mut Vec<Vec<u8>>, data: &[u8]) -> Vec<u8> {
+        let mut buf = pool.pop().unwrap_or_else(|| Vec::with_capacity(data.len()));
+        buf.clear();
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    #[inline]
+    fn recycle_pooled_chunk(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+        if buf.capacity() > 0
+            && buf.capacity() <= MAX_POOLED_CHUNK_CAP
+            && pool.len() < MAX_POOLED_CHUNKS
+        {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+
+    #[inline]
+    fn push_wake(wakes: &mut Vec<ProtoWake>, wake: ProtoWake) {
+        if matches!(wake, ProtoWake::AllStreams) {
+            wakes.clear();
+            wakes.push(ProtoWake::AllStreams);
+            return;
+        }
+        if wakes.contains(&ProtoWake::AllStreams) || wakes.contains(&wake) {
+            return;
+        }
+        wakes.push(wake);
     }
 
     /// 当前活跃流数量。
@@ -248,12 +324,12 @@ impl H2Proto {
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.saturating_add(2);
 
-        let mut header_block = Vec::with_capacity(256);
-        self.hpack_enc.encode(headers, &mut header_block);
+        self.header_scratch.clear();
+        self.hpack_enc.encode(headers, &mut self.header_scratch);
         write_headers_frames(
             &mut self.tx_buf,
             stream_id,
-            &header_block,
+            &self.header_scratch,
             true,
             self.peer_max_frame_size,
         );
@@ -264,6 +340,7 @@ impl H2Proto {
                 phase: StreamPhase::AwaitingHeaders,
                 response_head: None,
                 data_queue: VecDeque::new(),
+                front_offset: 0,
                 buffered_bytes: 0,
                 local_recv_window: self.config.initial_stream_window_size as i64,
                 consumed_unacked: 0,
@@ -276,6 +353,18 @@ impl H2Proto {
 
     /// 喂入来自底层网络的明文字节并驱动全部完整帧状态转换，返回需要唤醒的流列表。
     pub fn receive_bytes(&mut self, bytes: &[u8]) -> Result<Vec<ProtoWake>, H2Error> {
+        let mut wakes = Vec::new();
+        self.receive_bytes_into(bytes, &mut wakes)?;
+        Ok(wakes)
+    }
+
+    /// 喂入来自底层网络的明文字节并将需要唤醒的流去重写回可复用的 `wakes` 缓冲区（零额外堆分配）。
+    pub fn receive_bytes_into(
+        &mut self,
+        bytes: &[u8],
+        wakes: &mut Vec<ProtoWake>,
+    ) -> Result<(), H2Error> {
+        wakes.clear();
         if let Some(err) = &self.fatal_error {
             return Err(err.clone());
         }
@@ -283,7 +372,6 @@ impl H2Proto {
             self.rx_buf.extend_from_slice(bytes);
         }
 
-        let mut wakes = Vec::new();
         loop {
             let avail = self.rx_buf.len() - self.rx_offset;
             if avail < FRAME_HEADER_LEN {
@@ -313,9 +401,7 @@ impl H2Proto {
             let payload_end = self.rx_offset + frame_total;
             self.rx_offset = payload_end;
 
-            // 先复制帧切片索引或就地借用解析：为了允许在 handle_frame 中可变借用 self，
-            // 先解析出轻量结构（除 DATA 负载与 HEADERS 片段外几乎零拷贝）
-            let res = self.process_single_frame(header, payload_start, payload_end, &mut wakes);
+            let res = self.process_single_frame(header, payload_start, payload_end, wakes);
             if let Err(err) = res {
                 let code = match &err {
                     H2Error::Protocol(c, _) => *c,
@@ -338,7 +424,7 @@ impl H2Proto {
             self.rx_offset = 0;
         }
 
-        Ok(wakes)
+        Ok(())
     }
 
     fn process_single_frame(
@@ -426,7 +512,7 @@ impl H2Proto {
                             ErrorCode::FlowControlError,
                             "流级 WINDOW_UPDATE 溢出",
                         ));
-                        wakes.push(ProtoWake::Stream(stream_id));
+                        Self::push_wake(wakes, ProtoWake::Stream(stream_id));
                     }
                 }
             }
@@ -447,7 +533,7 @@ impl H2Proto {
                         st.phase = StreamPhase::Failed(err.clone());
                     }
                 }
-                wakes.push(ProtoWake::AllStreams);
+                Self::push_wake(wakes, ProtoWake::AllStreams);
             }
             Frame::RstStream {
                 stream_id,
@@ -458,7 +544,7 @@ impl H2Proto {
                         stream_id,
                         error_code,
                     });
-                    wakes.push(ProtoWake::Stream(stream_id));
+                    Self::push_wake(wakes, ProtoWake::Stream(stream_id));
                 }
             }
             Frame::Headers {
@@ -467,14 +553,31 @@ impl H2Proto {
                 end_stream,
                 end_headers,
             } => {
-                let fragment = header_block_fragment.to_vec();
+                // `parse_frame` 已校验 PADDED 与 PRIORITY 边界，直接计算其在 `rx_buf` 中的零拷贝切片区间
+                let mut frag_start = payload_start;
+                let mut frag_end = payload_end;
+                if (header.flags & FLAG_PADDED) != 0 {
+                    let pad_len = self.rx_buf[payload_start] as usize;
+                    frag_start += 1;
+                    frag_end -= pad_len;
+                }
+                if (header.flags & FLAG_PRIORITY) != 0 {
+                    frag_start += 5;
+                }
+                debug_assert_eq!(&self.rx_buf[frag_start..frag_end], header_block_fragment);
+
                 if end_headers {
-                    self.finish_header_block(stream_id, &fragment, end_stream, wakes)?;
+                    self.finish_header_block(
+                        stream_id,
+                        HeaderBlockSource::RxSlice(frag_start, frag_end),
+                        end_stream,
+                        wakes,
+                    )?;
                 } else {
                     self.continuation = ContinuationState::Collecting {
                         stream_id,
                         end_stream,
-                        buf: fragment,
+                        buf: self.rx_buf[frag_start..frag_end].to_vec(),
                     };
                 }
             }
@@ -483,14 +586,14 @@ impl H2Proto {
                 header_block_fragment,
                 end_headers,
             } => {
-                let frag_copy = header_block_fragment.to_vec();
+                debug_assert_eq!(&self.rx_buf[payload_start..payload_end], header_block_fragment);
                 let finished = match &mut self.continuation {
                     ContinuationState::Collecting {
                         stream_id: expected_sid,
                         end_stream,
                         buf,
                     } if *expected_sid == stream_id => {
-                        buf.extend_from_slice(&frag_copy);
+                        buf.extend_from_slice(&self.rx_buf[payload_start..payload_end]);
                         if end_headers {
                             let es = *end_stream;
                             let block = std::mem::take(buf);
@@ -508,7 +611,12 @@ impl H2Proto {
                 };
                 if let Some((end_stream, block)) = finished {
                     self.continuation = ContinuationState::Idle;
-                    self.finish_header_block(stream_id, &block, end_stream, wakes)?;
+                    self.finish_header_block(
+                        stream_id,
+                        HeaderBlockSource::Owned(&block),
+                        end_stream,
+                        wakes,
+                    )?;
                 }
             }
             Frame::Data {
@@ -517,6 +625,17 @@ impl H2Proto {
                 flow_len,
                 end_stream,
             } => {
+                // 先记录去 Padding 后数据在 `rx_buf` 中的区间，释放对 `rx_buf` 的临时切片借用；
+                // 延迟到确认流处于活跃 `Streaming` 且窗口合法后再从 `chunk_pool` 取块拷贝，
+                // 杜绝已取消/已失败/空帧触发任何堆分配或内存拷贝。
+                let (data_start, data_end) = if (header.flags & FLAG_PADDED) != 0 {
+                    let pad_len = self.rx_buf[payload_start] as usize;
+                    (payload_start + 1, payload_end - pad_len)
+                } else {
+                    (payload_start, payload_end)
+                };
+                debug_assert_eq!(&self.rx_buf[data_start..data_end], data);
+
                 // 无论该流是否已本地重置，连接级流控窗口必须始终按整帧长（含 Padding）扣减
                 self.local_conn_window -= flow_len as i64;
                 if self.local_conn_window < 0 {
@@ -526,13 +645,8 @@ impl H2Proto {
                     ));
                 }
 
-                let data_len = data.len() as u32;
+                let data_len = (data_end - data_start) as u32;
                 let padding_len = flow_len.saturating_sub(data_len);
-                let data_owned = if data.is_empty() {
-                    Vec::new()
-                } else {
-                    data.to_vec()
-                };
                 if padding_len > 0 {
                     // Padding 字节不会缓存给应用，立刻归还连接级窗口信用
                     self.account_conn_consumed(padding_len);
@@ -573,15 +687,19 @@ impl H2Proto {
                             "对端发送 DATA 超出流级接收窗口",
                         ));
                         self.account_conn_consumed(data_len);
-                        wakes.push(ProtoWake::Stream(stream_id));
+                        Self::push_wake(wakes, ProtoWake::Stream(stream_id));
                         return Ok(());
                     }
                     if padding_len > 0 {
                         st.consumed_unacked = st.consumed_unacked.saturating_add(padding_len);
                     }
-                    if !data_owned.is_empty() {
-                        st.buffered_bytes += data_owned.len();
-                        st.data_queue.push_back(data_owned);
+                    if data_len > 0 {
+                        let chunk = Self::take_pooled_chunk(
+                            &mut self.chunk_pool,
+                            &self.rx_buf[data_start..data_end],
+                        );
+                        st.buffered_bytes += chunk.len();
+                        st.data_queue.push_back(chunk);
                     }
                     if end_stream {
                         st.phase = StreamPhase::RemoteClosed;
@@ -590,7 +708,7 @@ impl H2Proto {
                     if !end_stream {
                         self.maybe_emit_stream_window_update(stream_id);
                     }
-                    wakes.push(ProtoWake::Stream(stream_id));
+                    Self::push_wake(wakes, ProtoWake::Stream(stream_id));
                 } else {
                     // 若该流刚刚被本端主动取消（如两阶段嗅探收缩流 1 发送了 RST_STREAM），
                     // 静默丢弃在途 DATA 并立刻归还连接级窗口信用，防止误报错误或泄漏连接窗口！
@@ -609,28 +727,51 @@ impl H2Proto {
     fn finish_header_block(
         &mut self,
         stream_id: u32,
-        block: &[u8],
+        source: HeaderBlockSource<'_>,
         end_stream: bool,
         wakes: &mut Vec<ProtoWake>,
     ) -> Result<(), H2Error> {
-        // 即使流已本地重置，也必须执行 HPACK 解码以保持连接级动态表与对端严格同步！
-        let raw_headers = self.hpack_dec.decode(block)?;
+        enum HeaderAction {
+            MissingStream,
+            ParseResponseHead,
+            Trailers,
+            RemoteClosed,
+            Failed,
+        }
 
-        let Some(st) = self.streams.get_mut(&stream_id) else {
-            // RFC 9113 §5.1.1：拒绝服务端主动开启的偶数流或客户端尚未开启的空闲流 HEADERS
-            if stream_id == 0 || stream_id.is_multiple_of(2) || stream_id >= self.next_stream_id {
-                return Err(H2Error::Protocol(
-                    ErrorCode::ProtocolError,
-                    "收到非法或未打开流的 HEADERS 帧",
-                ));
-            }
-            return Ok(());
+        let action = match self.streams.get(&stream_id) {
+            None => HeaderAction::MissingStream,
+            Some(st) => match &st.phase {
+                StreamPhase::AwaitingHeaders => HeaderAction::ParseResponseHead,
+                StreamPhase::Streaming => HeaderAction::Trailers,
+                StreamPhase::RemoteClosed => HeaderAction::RemoteClosed,
+                StreamPhase::Failed(_) => HeaderAction::Failed,
+            },
         };
 
-        // 对流生命周期状态机做穷尽匹配，防止重复 HEADERS 复活已关闭/已失败流
-        match &st.phase {
-            StreamPhase::AwaitingHeaders => {}
-            StreamPhase::Streaming => {
+        let block: &[u8] = match source {
+            HeaderBlockSource::RxSlice(start, end) => &self.rx_buf[start..end],
+            HeaderBlockSource::Owned(slice) => slice,
+        };
+
+        match action {
+            HeaderAction::MissingStream => {
+                // 即使流已本地重置，也必须执行 HPACK 解码以保持连接级动态表与对端严格同步（零额外输出分配）
+                self.hpack_dec.decode_with(block, |_, _| Ok(()))?;
+                // RFC 9113 §5.1.1：拒绝服务端主动开启的偶数流或客户端尚未开启的空闲流 HEADERS
+                if stream_id == 0
+                    || stream_id.is_multiple_of(2)
+                    || stream_id >= self.next_stream_id
+                {
+                    return Err(H2Error::Protocol(
+                        ErrorCode::ProtocolError,
+                        "收到非法或未打开流的 HEADERS 帧",
+                    ));
+                }
+                return Ok(());
+            }
+            HeaderAction::Trailers => {
+                self.hpack_dec.decode_with(block, |_, _| Ok(()))?;
                 // RFC 9113 §8.1：响应体之后的尾部 Trailers HEADERS 必须携带 END_STREAM
                 if !end_stream {
                     return Err(H2Error::Protocol(
@@ -638,26 +779,31 @@ impl H2Proto {
                         "响应尾部 Trailers HEADERS 帧缺少 END_STREAM 标志",
                     ));
                 }
-                st.phase = StreamPhase::RemoteClosed;
-                wakes.push(ProtoWake::Stream(stream_id));
+                if let Some(st) = self.streams.get_mut(&stream_id) {
+                    st.phase = StreamPhase::RemoteClosed;
+                }
+                Self::push_wake(wakes, ProtoWake::Stream(stream_id));
                 return Ok(());
             }
-            StreamPhase::RemoteClosed => {
+            HeaderAction::RemoteClosed => {
+                self.hpack_dec.decode_with(block, |_, _| Ok(()))?;
                 return Err(H2Error::Protocol(
                     ErrorCode::StreamClosed,
                     "流已收到 END_STREAM 后再次收到 HEADERS 帧",
                 ));
             }
-            StreamPhase::Failed(_) => {
+            HeaderAction::Failed => {
+                self.hpack_dec.decode_with(block, |_, _| Ok(()))?;
                 return Ok(());
             }
+            HeaderAction::ParseResponseHead => {}
         }
 
         let mut status: Option<u16> = None;
-        let mut parsed_headers = Vec::with_capacity(raw_headers.len());
+        let mut parsed_headers: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen_regular = false;
 
-        for (name_bytes, value_bytes) in raw_headers {
+        self.hpack_dec.decode_with(block, |name_bytes, value_bytes| {
             if name_bytes.is_empty() {
                 return Err(H2Error::Protocol(
                     ErrorCode::ProtocolError,
@@ -685,7 +831,7 @@ impl H2Proto {
                             "响应包含重复的 :status 伪头",
                         ));
                     }
-                    let s = std::str::from_utf8(&value_bytes).map_err(|_| {
+                    let s = std::str::from_utf8(value_bytes).map_err(|_| {
                         H2Error::Protocol(ErrorCode::ProtocolError, ":status 不是合法 UTF-8")
                     })?;
                     let code: u16 = s.parse().map_err(|_| {
@@ -700,12 +846,21 @@ impl H2Proto {
                 }
             } else {
                 seen_regular = true;
-                let name = String::from_utf8(name_bytes).map_err(|_| {
+                let name = std::str::from_utf8(name_bytes).map_err(|_| {
                     H2Error::Protocol(ErrorCode::ProtocolError, "响应头名不是合法 UTF-8")
                 })?;
-                parsed_headers.push((name, value_bytes));
+                // 伪头必定位于常规头之前；若已识别为 1xx 临时响应头则跳过常规头收集，零额外分配
+                let is_informational =
+                    status.is_some_and(|code| (100..200).contains(&code) && code != 101);
+                if !is_informational {
+                    if parsed_headers.is_empty() {
+                        parsed_headers.reserve(16);
+                    }
+                    parsed_headers.push((name.to_owned(), value_bytes.to_vec()));
+                }
             }
-        }
+            Ok(())
+        })?;
 
         let code = status.ok_or(H2Error::Protocol(
             ErrorCode::ProtocolError,
@@ -723,16 +878,18 @@ impl H2Proto {
             return Ok(());
         }
 
-        st.response_head = Some(H2ResponseHead {
-            status: code,
-            headers: parsed_headers,
-        });
-        st.phase = if end_stream {
-            StreamPhase::RemoteClosed
-        } else {
-            StreamPhase::Streaming
-        };
-        wakes.push(ProtoWake::Stream(stream_id));
+        if let Some(st) = self.streams.get_mut(&stream_id) {
+            st.response_head = Some(H2ResponseHead {
+                status: code,
+                headers: parsed_headers,
+            });
+            st.phase = if end_stream {
+                StreamPhase::RemoteClosed
+            } else {
+                StreamPhase::Streaming
+            };
+        }
+        Self::push_wake(wakes, ProtoWake::Stream(stream_id));
         Ok(())
     }
 
@@ -774,18 +931,20 @@ impl H2Proto {
 
         let mut copied = 0usize;
         while copied < max_bytes {
-            let Some(front) = st.data_queue.front_mut() else {
+            let Some(front) = st.data_queue.front() else {
                 break;
             };
+            let avail = front.len() - st.front_offset;
             let need = max_bytes - copied;
-            if front.len() <= need {
+            if avail <= need {
+                dst.extend_from_slice(&front[st.front_offset..]);
+                copied += avail;
+                st.front_offset = 0;
                 let chunk = st.data_queue.pop_front().unwrap();
-                dst.extend_from_slice(&chunk);
-                copied += chunk.len();
+                Self::recycle_pooled_chunk(&mut self.chunk_pool, chunk);
             } else {
-                dst.extend_from_slice(&front[..need]);
-                front.copy_within(need.., 0);
-                front.truncate(front.len() - need);
+                dst.extend_from_slice(&front[st.front_offset..st.front_offset + need]);
+                st.front_offset += need;
                 copied += need;
             }
         }
@@ -820,6 +979,10 @@ impl H2Proto {
         let Some(st) = self.streams.remove(&stream_id) else {
             return;
         };
+
+        for chunk in st.data_queue {
+            Self::recycle_pooled_chunk(&mut self.chunk_pool, chunk);
+        }
 
         if st.buffered_bytes > 0 {
             self.account_conn_consumed(st.buffered_bytes as u32);
@@ -1111,5 +1274,94 @@ mod tests {
             proto.receive_bytes(&even_wire),
             Err(H2Error::Protocol(ErrorCode::ProtocolError, _))
         ));
+    }
+
+    #[test]
+    fn proto_reuses_data_chunks_tx_buf_wakes_and_handles_padded_priority_frames() {
+        let mut proto = H2Proto::new(H2Config::default());
+
+        // 1. 验证 tx_buf 回收复用与 clear_tx 保留容量
+        let init_tx = proto.take_tx();
+        let cap_before = init_tx.capacity();
+        proto.recycle_tx(init_tx);
+        assert!(proto.tx_buf.capacity() >= cap_before);
+
+        let sid = proto
+            .open_request_stream([(b":method".as_slice(), b"GET".as_slice())])
+            .unwrap();
+        assert!(!proto.tx_slice().is_empty());
+        proto.clear_tx();
+        assert!(proto.tx_slice().is_empty());
+        assert!(proto.tx_buf.capacity() >= cap_before);
+
+        // 2. 构造同时带 PADDED + PRIORITY 的响应 HEADERS 与多个 DATA 帧（含 PADDED DATA）
+        let h200 = encode_server_headers(&[(b":status", b"200"), (b"x-test", b"ok")]);
+        let mut wire = Vec::new();
+        let pad = [0u8; 4];
+        let mut hdr_payload = Vec::new();
+        hdr_payload.push(pad.len() as u8);
+        hdr_payload.extend_from_slice(&0u32.to_be_bytes()); // stream dependency = 0
+        hdr_payload.push(15); // weight
+        hdr_payload.extend_from_slice(&h200);
+        hdr_payload.extend_from_slice(&pad);
+        FrameHeader {
+            length: hdr_payload.len() as u32,
+            frame_type: FRAME_HEADERS,
+            flags: FLAG_END_HEADERS | FLAG_PADDED | FLAG_PRIORITY,
+            stream_id: sid,
+        }
+        .encode(&mut wire);
+        wire.extend_from_slice(&hdr_payload);
+
+        // 两帧 DATA（第二帧带 Padding）合包送入，验证 wakes 去重且仅 1 项
+        let part1: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let part2: Vec<u8> = (0..600u32).map(|i| ((i + 7) % 251) as u8).collect();
+        write_data_frame(&mut wire, sid, &part1, false);
+        let mut padded_data = Vec::new();
+        padded_data.push(3u8);
+        padded_data.extend_from_slice(&part2);
+        padded_data.extend_from_slice(&[0u8; 3]);
+        FrameHeader {
+            length: padded_data.len() as u32,
+            frame_type: super::super::frame::FRAME_DATA,
+            flags: FLAG_PADDED,
+            stream_id: sid,
+        }
+        .encode(&mut wire);
+        wire.extend_from_slice(&padded_data);
+
+        let mut wakes = Vec::with_capacity(8);
+        proto.receive_bytes_into(&wire, &mut wakes).unwrap();
+        assert_eq!(wakes, vec![ProtoWake::Stream(sid)]);
+
+        let head = proto.take_response_head(sid).unwrap().unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(head.headers, vec![("x-test".to_string(), b"ok".to_vec())]);
+
+        // 3. 验证 front_offset 多次分段读取（跨 chunk 边界）与 chunk_pool 回收复用
+        let mut got = Vec::new();
+        assert_eq!(proto.read_stream_into(sid, &mut got, 300).unwrap(), Some(300));
+        assert_eq!(proto.chunk_pool.len(), 0);
+        assert_eq!(proto.read_stream_into(sid, &mut got, 800).unwrap(), Some(800));
+        // part1 (1000B) 已读完归还池，part2 已读 100B
+        assert_eq!(proto.chunk_pool.len(), 1);
+        assert_eq!(proto.read_stream_into(sid, &mut got, 1000).unwrap(), Some(500));
+        assert_eq!(proto.chunk_pool.len(), 2);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        assert_eq!(got, expected);
+
+        // 4. 新 DATA 帧应优先从 chunk_pool 弹出复用而非重新分配
+        let mut wire2 = Vec::new();
+        write_data_frame(&mut wire2, sid, b"reused-chunk", true);
+        proto.receive_bytes_into(&wire2, &mut wakes).unwrap();
+        assert_eq!(proto.chunk_pool.len(), 1);
+        let mut tail = Vec::new();
+        assert_eq!(proto.read_stream_into(sid, &mut tail, 64).unwrap(), Some(12));
+        assert_eq!(tail, b"reused-chunk");
+        assert_eq!(proto.chunk_pool.len(), 2);
+        assert_eq!(proto.read_stream_into(sid, &mut tail, 64).unwrap(), Some(0));
     }
 }
