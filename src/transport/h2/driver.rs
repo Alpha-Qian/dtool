@@ -173,9 +173,11 @@ impl H2ClientHandle {
 
     /// 在本连接上发起一次 HTTP/2 GET 请求并返回对应的响应流句柄。
     ///
-    /// 自动按 RFC 9113 §8.3.1 构造 `:method` / `:scheme` / `:authority` / `:path` 伪头，
-    /// 剥离 HTTP/1.1 逐跳连接头（`connection`/`keep-alive`/`transfer-encoding`/`upgrade`/`host`），
-    /// 并补齐缺省 `user-agent` 与可选 `cookie`。
+    /// 内置协议头始终强制覆盖自定义头：
+    /// - 强制按 URI 构造 `:method` / `:scheme` / `:authority` / `:path` 伪头；
+    /// - 剥离 `host` 与 HTTP/1.1 逐跳连接头（`connection`/`keep-alive`/`proxy-connection`/`transfer-encoding`/`upgrade` 及非 `trailers` 的 `te`）；
+    /// - 当 `default_user_agent` 为 `Some` 时强制覆盖自定义 `user-agent`（为 `None` 时允许自定义 UA，均缺省则补 `DEFAULT_USER_AGENT`）；
+    /// - 当 `cookie_header` 非空时强制覆盖自定义 `cookie`（为空或 `None` 时保留自定义 `cookie`）。
     pub fn send_request(
         &self,
         uri: &Uri,
@@ -183,22 +185,28 @@ impl H2ClientHandle {
         cookie_header: Option<&[u8]>,
         default_user_agent: Option<&str>,
     ) -> Result<H2ResponseStream, H2Error> {
-        let authority: &[u8] = if let Some((_, custom_host)) = extra_headers
-            .iter()
-            .find(|(name, _)| *name == http::header::HOST)
-        {
-            custom_host.as_bytes()
-        } else {
-            uri.authority()
-                .ok_or(H2Error::InvalidUrl)?
-                .as_str()
-                .as_bytes()
-        };
+        let authority: &[u8] = uri
+            .authority()
+            .ok_or(H2Error::InvalidUrl)?
+            .as_str()
+            .as_bytes();
         let scheme = uri.scheme_str().unwrap_or("https").as_bytes();
         let path = uri
             .path_and_query()
             .map_or("/", |pq| pq.as_str())
             .as_bytes();
+
+        if let Some(ua) = default_user_agent
+            && ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(H2Error::InvalidHeader("User-Agent 包含非法控制字符"));
+        }
+        let jar_cookie = cookie_header.filter(|c| !c.is_empty());
+        if let Some(cookie) = jar_cookie
+            && cookie.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(H2Error::InvalidHeader("Cookie 包含非法控制字符"));
+        }
 
         let mut req_headers: SmallVec<[(&[u8], &[u8]); 16]> = SmallVec::new();
         req_headers.push((b":method", b"GET"));
@@ -206,42 +214,42 @@ impl H2ClientHandle {
         req_headers.push((b":authority", authority));
         req_headers.push((b":path", path));
 
-        let mut has_ua = false;
-        let mut has_cookie = false;
+        let has_explicit_ua = default_user_agent.is_some();
+        let has_jar_cookie = jar_cookie.is_some();
+        let mut has_custom_ua = false;
         for (name, value) in extra_headers {
             let n = name.as_str();
-            // RFC 9113 §8.2.2：禁止在 HTTP/2 中发送逐跳连接头；`host` 由 `:authority` 取代
+            // RFC 9113 §8.2.2：禁止在 HTTP/2 中发送逐跳连接头（`te` 仅允许 `trailers`）；`host` 强制由 `:authority` 取代
             if n.eq_ignore_ascii_case("host")
                 || n.eq_ignore_ascii_case("connection")
                 || n.eq_ignore_ascii_case("keep-alive")
                 || n.eq_ignore_ascii_case("proxy-connection")
                 || n.eq_ignore_ascii_case("transfer-encoding")
                 || n.eq_ignore_ascii_case("upgrade")
+                || (n.eq_ignore_ascii_case("te") && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
             {
                 continue;
             }
             if *name == http::header::USER_AGENT {
-                has_ua = true;
+                if has_explicit_ua {
+                    continue;
+                }
+                has_custom_ua = true;
             }
-            if *name == http::header::COOKIE {
-                has_cookie = true;
+            if *name == http::header::COOKIE && has_jar_cookie {
+                continue;
             }
             // http::HeaderName 保证全小写 ASCII
             req_headers.push((n.as_bytes(), value.as_bytes()));
         }
 
-        if !has_ua {
-            let ua = default_user_agent.unwrap_or(DEFAULT_USER_AGENT);
-            if ua.bytes().any(|b| b == b'\r' || b == b'\n') {
-                return Err(H2Error::InvalidHeader("User-Agent 包含非法换行控制字符"));
-            }
+        if let Some(ua) = default_user_agent {
             req_headers.push((b"user-agent", ua.as_bytes()));
+        } else if !has_custom_ua {
+            req_headers.push((b"user-agent", DEFAULT_USER_AGENT.as_bytes()));
         }
 
-        if !has_cookie
-            && let Some(cookie) = cookie_header
-            && !cookie.is_empty()
-        {
+        if let Some(cookie) = jar_cookie {
             req_headers.push((b"cookie", cookie));
         }
 
@@ -644,5 +652,89 @@ mod tests {
         unsafe { (&mut *shared.get()).proto.close_or_cancel_stream(sid) };
         let mut fut2 = pin!(wait_driver_wakeup(&shared));
         assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[test]
+    fn h2_send_request_enforces_builtin_header_overrides() {
+        use crate::transport::h2::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, parse_frame};
+        use crate::transport::h2::hpack::HpackDecoder;
+
+        let mut proto = H2Proto::new(H2Config::default());
+        let _ = proto.take_tx(); // 清空前言与初始 SETTINGS
+
+        let shared = Rc::new(UnsafeCell::new(H2Shared {
+            proto: Box::new(proto),
+            stream_wakers: HashMap::new(),
+            slot_waiters: Vec::new(),
+            wakes_scratch: Vec::with_capacity(8),
+            driver_waker: None,
+            shutdown: false,
+            driver_exited: false,
+        }));
+        let handle = H2ClientHandle {
+            shared: Rc::clone(&shared),
+        };
+        let uri: Uri = "https://real.example.com:8443/path?q=1".parse().unwrap();
+        let custom = vec![
+            (http::header::HOST, HeaderValue::from_static("spoof.example.com")),
+            (http::header::CONNECTION, HeaderValue::from_static("keep-alive")),
+            (http::header::TE, HeaderValue::from_static("gzip")),
+            (http::header::TE, HeaderValue::from_static("trailers")),
+            (http::header::USER_AGENT, HeaderValue::from_static("CustomUA/1.0")),
+            (http::header::COOKIE, HeaderValue::from_static("custom=1")),
+            (HeaderName::from_static("x-trace"), HeaderValue::from_static("t1")),
+        ];
+
+        let mut dec = HpackDecoder::default();
+
+        // 1. 显式 UA 与非空 CookieJar 值必须强制覆盖自定义头
+        let _s1 = handle
+            .send_request(&uri, &custom, Some(b"jar=42"), Some("ExplicitUA/2.0"))
+            .unwrap();
+        let tx1 = unsafe { (&mut *shared.get()).proto.take_tx() };
+        let hdr1 = FrameHeader::parse(tx1[..FRAME_HEADER_LEN].try_into().unwrap());
+        let Frame::Headers {
+            header_block_fragment,
+            ..
+        } = parse_frame(hdr1, &tx1[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr1.length as usize])
+            .unwrap()
+        else {
+            panic!("预期 HEADERS 帧");
+        };
+        let decoded1 = dec.decode(header_block_fragment).unwrap();
+        assert!(decoded1.contains(&(b":authority".to_vec(), b"real.example.com:8443".to_vec())));
+        assert!(!decoded1.iter().any(|(k, _)| k == b"host" || k == b"connection"));
+        assert!(decoded1.contains(&(b"te".to_vec(), b"trailers".to_vec())));
+        assert!(!decoded1.contains(&(b"te".to_vec(), b"gzip".to_vec())));
+        assert_eq!(
+            decoded1.iter().filter(|(k, _)| k == b"user-agent").count(),
+            1
+        );
+        assert!(decoded1.contains(&(b"user-agent".to_vec(), b"ExplicitUA/2.0".to_vec())));
+        assert_eq!(decoded1.iter().filter(|(k, _)| k == b"cookie").count(), 1);
+        assert!(decoded1.contains(&(b"cookie".to_vec(), b"jar=42".to_vec())));
+        assert!(decoded1.contains(&(b"x-trace".to_vec(), b"t1".to_vec())));
+
+        // 2. 未配置显式 UA 且无 CookieJar 值时，允许保留自定义 UA 与 Cookie
+        let _s2 = handle.send_request(&uri, &custom, None, None).unwrap();
+        let tx2 = unsafe { (&mut *shared.get()).proto.take_tx() };
+        let hdr2 = FrameHeader::parse(tx2[..FRAME_HEADER_LEN].try_into().unwrap());
+        let Frame::Headers {
+            header_block_fragment,
+            ..
+        } = parse_frame(hdr2, &tx2[FRAME_HEADER_LEN..FRAME_HEADER_LEN + hdr2.length as usize])
+            .unwrap()
+        else {
+            panic!("预期 HEADERS 帧");
+        };
+        let decoded2 = dec.decode(header_block_fragment).unwrap();
+        assert!(decoded2.contains(&(b"user-agent".to_vec(), b"CustomUA/1.0".to_vec())));
+        assert!(decoded2.contains(&(b"cookie".to_vec(), b"custom=1".to_vec())));
+
+        // 3. 含控制字符的 Cookie 必须拒绝
+        assert!(matches!(
+            handle.send_request(&uri, &[], Some(b"bad\r\ncookie"), None),
+            Err(H2Error::InvalidHeader(_))
+        ));
     }
 }

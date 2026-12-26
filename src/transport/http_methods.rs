@@ -81,7 +81,7 @@ pub(crate) fn put_header(buf: &mut Vec<u8>, name: &HeaderName, value: &HeaderVal
     buf.extend_from_slice(b"\r\n");
 }
 
-/// 构造 HTTP/1.1 GET 请求报文（自动附加 `Host`、`Connection`、缺省 `User-Agent` 及可选 `Cookie`）。
+/// 构造 HTTP/1.1 GET 请求报文（内置协议头强制覆盖：`Host`、`Connection`/逐跳头、非空 `CookieJar` 的 `Cookie` 及显式配置的 `default_user_agent`）。
 pub(crate) fn build_request_with_cookies<C: CookieJar>(
     url: &Uri,
     extra_headers: &[(HeaderName, HeaderValue)],
@@ -91,51 +91,13 @@ pub(crate) fn build_request_with_cookies<C: CookieJar>(
     let authority = url.authority().ok_or(H1Error::InvalidUrl)?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
 
-    let has_custom_host = extra_headers
-        .iter()
-        .any(|(name, _)| *name == http::header::HOST);
-
-    let mut req = Vec::with_capacity(256);
-    if has_custom_host {
-        write!(req, "GET {path} HTTP/1.1\r\nConnection: keep-alive\r\n")?;
-    } else {
-        write!(
-            req,
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
-            authority.as_str()
-        )?;
-    }
-
-    let mut has_ua = false;
-    let mut has_cookie = false;
-    let mut wrote_host = !has_custom_host;
-    for (name, value) in extra_headers {
-        if *name == http::header::HOST {
-            if wrote_host {
-                continue;
-            }
-            wrote_host = true;
-        }
-        if *name == http::header::USER_AGENT {
-            has_ua = true;
-        }
-        if *name == http::header::COOKIE {
-            has_cookie = true;
-        }
-        put_header(&mut req, name, value);
-    }
-
-    if !has_ua {
-        let ua = default_user_agent.unwrap_or(DEFAULT_USER_AGENT);
-        if ua.bytes().any(|b| b == b'\r' || b == b'\n') {
-            return Err(H1Error::BadResponse("User-Agent 包含非法换行控制字符"));
-        }
-        write!(req, "User-Agent: {ua}\r\n")?;
-    }
-
-    if !has_cookie
-        && let Some(jar) = cookie_jar
+    if let Some(ua) = default_user_agent
+        && ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
     {
+        return Err(H1Error::BadResponse("User-Agent 包含非法控制字符"));
+    }
+
+    let jar_cookie = if let Some(jar) = cookie_jar {
         let mut cookie_buf = Vec::new();
         let written = jar.get_cookie(url, &mut cookie_buf)?;
         if written > 0 {
@@ -145,10 +107,61 @@ pub(crate) fn build_request_with_cookies<C: CookieJar>(
             {
                 return Err(H1Error::BadResponse("Cookie 包含非法换行控制字符"));
             }
-            req.extend_from_slice(b"Cookie: ");
-            req.extend_from_slice(&cookie_buf);
-            req.extend_from_slice(b"\r\n");
+            Some(cookie_buf)
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    let mut req = Vec::with_capacity(256);
+    // `Host` 与 `Connection: keep-alive` 为协议内置头，始终强制覆盖自定义头
+    write!(
+        req,
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
+        authority.as_str()
+    )?;
+
+    let has_explicit_ua = default_user_agent.is_some();
+    let has_jar_cookie = jar_cookie.is_some();
+    let mut has_custom_ua = false;
+
+    for (name, value) in extra_headers {
+        let n = name.as_str();
+        // 强制覆盖并剥离 `Host` 与逐跳连接头，避免重复或破坏 HTTP/1.1 连接语义
+        if n.eq_ignore_ascii_case("host")
+            || n.eq_ignore_ascii_case("connection")
+            || n.eq_ignore_ascii_case("keep-alive")
+            || n.eq_ignore_ascii_case("proxy-connection")
+            || n.eq_ignore_ascii_case("transfer-encoding")
+            || n.eq_ignore_ascii_case("upgrade")
+            || n.eq_ignore_ascii_case("te")
+        {
+            continue;
+        }
+        if *name == http::header::USER_AGENT {
+            if has_explicit_ua {
+                continue;
+            }
+            has_custom_ua = true;
+        }
+        if *name == http::header::COOKIE && has_jar_cookie {
+            continue;
+        }
+        put_header(&mut req, name, value);
+    }
+
+    if let Some(ua) = default_user_agent {
+        write!(req, "User-Agent: {ua}\r\n")?;
+    } else if !has_custom_ua {
+        write!(req, "User-Agent: {DEFAULT_USER_AGENT}\r\n")?;
+    }
+
+    if let Some(cookie_buf) = jar_cookie {
+        req.extend_from_slice(b"Cookie: ");
+        req.extend_from_slice(&cookie_buf);
+        req.extend_from_slice(b"\r\n");
     }
 
     req.extend_from_slice(b"\r\n");
@@ -593,28 +606,58 @@ mod tests {
     }
 
     #[test]
-    fn build_request_dedup_host_rejects_crlf_ua_and_origin_check() {
-        let u1: Uri = "http://example.com/a".parse().unwrap();
-        let u2: Uri = "http://EXAMPLE.COM:80/b".parse().unwrap();
+    fn build_request_enforces_builtin_overrides_and_rejects_control_chars() {
+        let u1: Uri = "http://example.com:8080/a".parse().unwrap();
+        let u2: Uri = "http://EXAMPLE.COM:8080/b".parse().unwrap();
         let u3: Uri = "http://cdn.example.com/b".parse().unwrap();
         assert!(is_same_origin(&u1, &u2));
         assert!(!is_same_origin(&u1, &u3));
 
-        // 自定义 Host 不得重复生成两条 Host 头
-        let custom_host = vec![(
-            http::header::HOST,
-            HeaderValue::from_static("override.example.com"),
-        )];
-        let raw = build_request(&u1, &custom_host).unwrap();
+        // 1. 内置 Host 与 Connection/逐跳头必须强制覆盖自定义头；未配置 default_user_agent 时允许自定义 UA；
+        //    无 CookieJar 值时保留自定义 Cookie
+        let custom = vec![
+            (http::header::HOST, HeaderValue::from_static("evil.example.com")),
+            (http::header::CONNECTION, HeaderValue::from_static("close")),
+            (http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked")),
+            (http::header::USER_AGENT, HeaderValue::from_static("CustomUA/1.0")),
+            (http::header::COOKIE, HeaderValue::from_static("custom=1")),
+            (HeaderName::from_static("x-custom"), HeaderValue::from_static("ok")),
+        ];
+        let raw = build_request(&u1, &custom).unwrap();
         let text = String::from_utf8(raw).unwrap();
-        let host_lines = text
+        let host_lines: Vec<&str> = text
             .lines()
             .filter(|l| l.to_ascii_lowercase().starts_with("host:"))
-            .count();
-        assert_eq!(host_lines, 1);
-        assert!(text.contains("host: override.example.com\r\n"));
+            .collect();
+        assert_eq!(host_lines, vec!["Host: example.com:8080"]);
+        let conn_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("connection:"))
+            .collect();
+        assert_eq!(conn_lines, vec!["Connection: keep-alive"]);
+        assert!(!text.to_ascii_lowercase().contains("transfer-encoding:"));
+        assert!(text.contains("user-agent: CustomUA/1.0\r\n"));
+        assert!(text.contains("cookie: custom=1\r\n"));
+        assert!(text.contains("x-custom: ok\r\n"));
 
-        // 含 CRLF 的 User-Agent 必须拒绝以防止请求头注入
+        // 2. 显式配置 default_user_agent 且 CookieJar 有值时，必须强制覆盖自定义 UA 与 Cookie
+        let mut jar = crate::transport::cookie_interface::MemoryCookieJar::new();
+        jar.set_cookie(&u1, b"session=from-jar; Path=/").unwrap();
+        let raw_override =
+            build_request_with_cookies(&u1, &custom, Some(&jar), Some("ExplicitUA/2.0")).unwrap();
+        let text_override = String::from_utf8(raw_override).unwrap();
+        let ua_lines: Vec<&str> = text_override
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+            .collect();
+        assert_eq!(ua_lines, vec!["User-Agent: ExplicitUA/2.0"]);
+        let cookie_lines: Vec<&str> = text_override
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+            .collect();
+        assert_eq!(cookie_lines, vec!["Cookie: session=from-jar"]);
+
+        // 3. 含 CRLF 或 NUL 的 User-Agent 必须拒绝以防止请求头注入
         let err = build_request_with_cookies::<crate::transport::cookie_interface::NoopCookie>(
             &u1,
             &[],

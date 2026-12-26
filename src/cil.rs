@@ -235,7 +235,7 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
                 DownloadRequest::from_checkpoint(meta, path.join(inferred)).with_part_file(true)
             } else {
                 DownloadRequest::to_dir(&args.url, path.clone())?
-                    .with_headers(parsed_headers)
+                    .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v)))
                     .with_part_file(args.resume)
             }
         }
@@ -244,12 +244,12 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
                 DownloadRequest::from_checkpoint(meta, path.clone()).with_part_file(true)
             } else {
                 DownloadRequest::to_file(&args.url, path.clone())?
-                    .with_headers(parsed_headers)
+                    .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v)))
                     .with_part_file(true)
             }
         }
         Some(path) => DownloadRequest::to_file(&args.url, path.clone())?
-            .with_headers(parsed_headers),
+            .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v))),
         None => {
             let cwd = std::env::current_dir()?;
             if args.resume
@@ -259,7 +259,7 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
                 DownloadRequest::from_checkpoint(meta, cwd.join(inferred)).with_part_file(true)
             } else {
                 DownloadRequest::to_dir(&args.url, cwd)?
-                    .with_headers(parsed_headers)
+                    .with_headers(&mut parsed_headers.iter().map(|(k, v)| (k, v)))
                     .with_part_file(args.resume)
             }
         }

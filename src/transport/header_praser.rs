@@ -385,7 +385,13 @@ impl HeaderStrategy for DefaultHeaderStrategy {
     type Error = HeaderError;
 
     fn resume_download(packed: &Self::Packed) -> (Uri, Vec<(HeaderName, HeaderValue)>) {
-        let mut headers = packed.custom_headers.clone();
+        // Range / If-Range 属于下载器分段与续传内置控制头，始终强制覆盖，剔除自定义头中的同名项
+        let mut headers: Vec<(HeaderName, HeaderValue)> = packed
+            .custom_headers
+            .iter()
+            .filter(|(name, _)| *name != http::header::RANGE && *name != http::header::IF_RANGE)
+            .cloned()
+            .collect();
         let range_spec = if let Some(&(s0, e0)) = packed.unfinished_ranges.first()
             && e0 > s0
         {
@@ -595,21 +601,26 @@ impl HeaderStrategy for DefaultHeaderStrategy {
     fn build_part_header(&self, start: u64, end: u64) -> (Uri, Vec<(HeaderName, HeaderValue)>) {
         debug_assert!(end > start, "分段请求区间必须非空");
         let last_inclusive = end - 1;
-        let mut headers: Vec<(HeaderName, HeaderValue)> = if self.crossed_origin {
-            self.packed
-                .custom_headers
-                .iter()
-                .filter(|(name, _)| {
+        // Range / If-Range 始终由内置分段调度强制覆盖；跨域重定向时额外剥离原站敏感鉴权头
+        let mut headers: Vec<(HeaderName, HeaderValue)> = self
+            .packed
+            .custom_headers
+            .iter()
+            .filter(|(name, _)| {
+                if *name == http::header::RANGE || *name == http::header::IF_RANGE {
+                    return false;
+                }
+                if self.crossed_origin {
                     *name != http::header::AUTHORIZATION
                         && *name != http::header::PROXY_AUTHORIZATION
                         && *name != http::header::COOKIE
                         && *name != http::header::HOST
-                })
-                .cloned()
-                .collect()
-        } else {
-            self.packed.custom_headers.clone()
-        };
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
         if let Ok(val) = HeaderValue::from_str(&format!("bytes={start}-{last_inclusive}")) {
             headers.push((http::header::RANGE, val));
         }
@@ -1122,5 +1133,73 @@ mod tests {
         .unwrap();
         assert_eq!(strat.effective_start_offset(), 65536);
         assert_eq!(strat.file_size(), Some(65536));
+    }
+
+    #[test]
+    fn header_strategy_force_overrides_custom_range_and_if_range() {
+        let u: Uri = "http://example.com/file.bin".parse().unwrap();
+        let custom = vec![
+            (http::header::RANGE, HeaderValue::from_static("bytes=0-10")),
+            (http::header::IF_RANGE, HeaderValue::from_static("\"fake\"")),
+            (HeaderName::from_static("x-keep"), HeaderValue::from_static("1")),
+        ];
+
+        // 1. 全新下载：自定义 Range 与 If-Range 必须被剥离
+        let fresh = PackedTaskMeta::new(u.clone()).with_headers(custom.clone());
+        let (_, fresh_hdrs) = DefaultHeaderStrategy::resume_download(&fresh);
+        assert!(!fresh_hdrs.iter().any(|(k, _)| *k == http::header::RANGE));
+        assert!(!fresh_hdrs.iter().any(|(k, _)| *k == http::header::IF_RANGE));
+        assert!(fresh_hdrs.iter().any(|(k, v)| k == "x-keep" && v == "1"));
+
+        // 2. 断点续传：仅发送内置 Range 与 If-Range，不得与自定义头重复
+        let resumed = PackedTaskMeta::new(u.clone())
+            .with_headers(custom)
+            .with_resume(4096, Some("\"real-etag\"".to_string()), None, Some(16384));
+        let (_, resume_hdrs) = DefaultHeaderStrategy::resume_download(&resumed);
+        let range_vals: Vec<&[u8]> = resume_hdrs
+            .iter()
+            .filter(|(k, _)| *k == http::header::RANGE)
+            .map(|(_, v)| v.as_bytes())
+            .collect();
+        assert_eq!(range_vals, vec![b"bytes=4096-".as_slice()]);
+        let if_range_vals: Vec<&[u8]> = resume_hdrs
+            .iter()
+            .filter(|(k, _)| *k == http::header::IF_RANGE)
+            .map(|(_, v)| v.as_bytes())
+            .collect();
+        assert_eq!(if_range_vals, vec![b"\"real-etag\"".as_slice()]);
+
+        // 3. 分段请求：仅发送内置分段 Range，剥离自定义 Range 与 If-Range
+        let resp_headers = [
+            Header {
+                name: "Content-Length",
+                value: b"16384",
+            },
+            Header {
+                name: "Accept-Ranges",
+                value: b"bytes",
+            },
+            Header {
+                name: "ETag",
+                value: b"\"real-etag\"",
+            },
+        ];
+        let strat = DefaultHeaderStrategy::from_full_response_header(
+            fresh,
+            u.clone(),
+            u,
+            200,
+            &resp_headers,
+        )
+        .unwrap();
+        let (_, part_hdrs) = strat.build_part_header(4096, 8192);
+        let part_ranges: Vec<&[u8]> = part_hdrs
+            .iter()
+            .filter(|(k, _)| *k == http::header::RANGE)
+            .map(|(_, v)| v.as_bytes())
+            .collect();
+        assert_eq!(part_ranges, vec![b"bytes=4096-8191".as_slice()]);
+        assert!(!part_hdrs.iter().any(|(k, _)| *k == http::header::IF_RANGE));
+        assert!(part_hdrs.iter().any(|(k, v)| k == "x-keep" && v == "1"));
     }
 }

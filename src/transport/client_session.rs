@@ -603,22 +603,16 @@ where
     let origin = OriginKey::from_uri(url)?;
     let is_https = origin.scheme == "https";
 
-    // 同步从 CookieJar 提取匹配当前 URL 的 Cookie 头字节（绝不跨 `.await` 持有借用）
+    // 同步从 CookieJar 提取匹配当前 URL 的 Cookie 头字节（绝不跨 `.await` 持有借用）；
+    // 当 CookieJar 返回非空 Cookie 时将强制覆盖自定义请求头中的 Cookie，为空时才保留自定义 Cookie。
     let cookie_header: Option<Vec<u8>> = {
-        let has_explicit_cookie = send_headers
-            .iter()
-            .any(|(name, _)| *name == http::header::COOKIE);
-        if has_explicit_cookie {
-            None
-        } else {
-            // SAFETY: 单线程同步只读查询 CookieJar。
-            let jar = unsafe { &*ctx.cookie_jar.get() };
-            let mut buf = Vec::new();
-            let written = jar
-                .get_cookie(url, &mut buf)
-                .map_err(|e| DownloadError::Transport(TransportError::H1(H1Error::Io(e))))?;
-            (written > 0).then_some(buf)
-        }
+        // SAFETY: 单线程同步只读查询 CookieJar。
+        let jar = unsafe { &*ctx.cookie_jar.get() };
+        let mut buf = Vec::new();
+        let written = jar
+            .get_cookie(url, &mut buf)
+            .map_err(|e| DownloadError::Transport(TransportError::H1(H1Error::Io(e))))?;
+        (written > 0).then_some(buf)
     };
 
     // ---------- 路径 1：HTTP/3（Http3Only 或 Http3 且未在该 Origin 触发过回退） ----------

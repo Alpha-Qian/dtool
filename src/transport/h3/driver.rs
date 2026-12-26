@@ -194,6 +194,12 @@ impl H3ClientHandle {
     }
 
     /// 在本 HTTP/3 连接上发起 GET 请求并返回响应流句柄。
+    ///
+    /// 内置协议头始终强制覆盖自定义头：
+    /// - 强制按 URI 构造 `:method` / `:scheme` / `:authority` / `:path` 伪头；
+    /// - 剥离 `host` 与逐跳连接头（`connection`/`keep-alive`/`proxy-connection`/`transfer-encoding`/`upgrade` 及非 `trailers` 的 `te`）；
+    /// - 当 `default_user_agent` 为 `Some` 时强制覆盖自定义 `user-agent`（为 `None` 时允许自定义 UA，均缺省则补 `DEFAULT_USER_AGENT`）；
+    /// - 当 `cookie_header` 非空时强制覆盖自定义 `cookie`（为空或 `None` 时保留自定义 `cookie`）。
     pub fn send_request(
         &self,
         uri: &Uri,
@@ -201,64 +207,72 @@ impl H3ClientHandle {
         cookie_header: Option<&[u8]>,
         default_user_agent: Option<&str>,
     ) -> Result<H3ResponseStream, H3Error> {
-        let authority: Vec<u8> = if let Some((_, custom_host)) = extra_headers
-            .iter()
-            .find(|(name, _)| *name == http::header::HOST)
-        {
-            custom_host.as_bytes().to_vec()
-        } else {
-            uri.authority()
-                .ok_or(H3Error::InvalidUrl)?
-                .as_str()
-                .as_bytes()
-                .to_vec()
-        };
+        let authority: &[u8] = uri
+            .authority()
+            .ok_or(H3Error::InvalidUrl)?
+            .as_str()
+            .as_bytes();
         let path = uri
             .path_and_query()
             .map_or("/", |pq| pq.as_str())
             .as_bytes();
 
+        if let Some(ua) = default_user_agent
+            && ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(H3Error::InvalidHeader("User-Agent 包含非法控制字符"));
+        }
+        let jar_cookie = cookie_header.filter(|c| !c.is_empty());
+        if let Some(cookie) = jar_cookie
+            && cookie.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(H3Error::InvalidHeader("Cookie 包含非法控制字符"));
+        }
+
         let mut h3_headers = Vec::with_capacity(extra_headers.len() + 6);
         h3_headers.push(quiche::h3::Header::new(b":method", b"GET"));
         h3_headers.push(quiche::h3::Header::new(b":scheme", b"https"));
-        h3_headers.push(quiche::h3::Header::new(b":authority", &authority));
+        h3_headers.push(quiche::h3::Header::new(b":authority", authority));
         h3_headers.push(quiche::h3::Header::new(b":path", path));
 
-        let mut has_ua = false;
-        let mut has_cookie = false;
+        let has_explicit_ua = default_user_agent.is_some();
+        let has_jar_cookie = jar_cookie.is_some();
+        let mut has_custom_ua = false;
         for (name, value) in extra_headers {
             let n = name.as_str();
-            // RFC 9114 §4.2：HTTP/3 禁止逐跳连接头；`host` 由 `:authority` 取代
+            // RFC 9114 §4.2：HTTP/3 禁止逐跳连接头（`te` 仅允许 `trailers`）；`host` 强制由 `:authority` 取代
             if n.eq_ignore_ascii_case("host")
                 || n.eq_ignore_ascii_case("connection")
                 || n.eq_ignore_ascii_case("keep-alive")
                 || n.eq_ignore_ascii_case("proxy-connection")
                 || n.eq_ignore_ascii_case("transfer-encoding")
                 || n.eq_ignore_ascii_case("upgrade")
+                || (n.eq_ignore_ascii_case("te") && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
             {
                 continue;
             }
             if *name == http::header::USER_AGENT {
-                has_ua = true;
+                if has_explicit_ua {
+                    continue;
+                }
+                has_custom_ua = true;
             }
-            if *name == http::header::COOKIE {
-                has_cookie = true;
+            if *name == http::header::COOKIE && has_jar_cookie {
+                continue;
             }
             h3_headers.push(quiche::h3::Header::new(n.as_bytes(), value.as_bytes()));
         }
 
-        if !has_ua {
-            let ua = default_user_agent.unwrap_or(DEFAULT_USER_AGENT);
-            if ua.bytes().any(|b| b == b'\r' || b == b'\n') {
-                return Err(H3Error::InvalidHeader("User-Agent 包含非法换行控制字符"));
-            }
+        if let Some(ua) = default_user_agent {
             h3_headers.push(quiche::h3::Header::new(b"user-agent", ua.as_bytes()));
+        } else if !has_custom_ua {
+            h3_headers.push(quiche::h3::Header::new(
+                b"user-agent",
+                DEFAULT_USER_AGENT.as_bytes(),
+            ));
         }
 
-        if !has_cookie
-            && let Some(cookie) = cookie_header
-            && !cookie.is_empty()
-        {
+        if let Some(cookie) = jar_cookie {
             h3_headers.push(quiche::h3::Header::new(b"cookie", cookie));
         }
 
@@ -1268,5 +1282,75 @@ mod tests {
         }
         let mut hdr_fut = pin!(stream_b.read_headers());
         assert!(matches!(hdr_fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+    }
+
+    #[test]
+    fn h3_send_request_enforces_builtin_header_overrides() {
+        let shared = Rc::new(UnsafeCell::new(H3Shared {
+            slots: Slab::new(),
+            next_generation: 1,
+            stream_to_slot: HashMap::new(),
+            pending_opens: VecDeque::new(),
+            pending_opens_blocked: false,
+            pending_cancels: Vec::new(),
+            peer_streams_left_bidi: 4,
+            goaway_received: false,
+            shutdown: false,
+            driver_exited: false,
+            fatal_error: None,
+            driver_waker: None,
+        }));
+        let handle = H3ClientHandle {
+            shared: Rc::clone(&shared),
+        };
+        let uri: Uri = "https://real.h3.test:8443/data.bin".parse().unwrap();
+        let custom = vec![
+            (http::header::HOST, HeaderValue::from_static("spoof.h3.test")),
+            (http::header::CONNECTION, HeaderValue::from_static("close")),
+            (http::header::TE, HeaderValue::from_static("deflate")),
+            (http::header::TE, HeaderValue::from_static("trailers")),
+            (http::header::USER_AGENT, HeaderValue::from_static("CustomUA/1.0")),
+            (http::header::COOKIE, HeaderValue::from_static("custom=1")),
+            (HeaderName::from_static("x-req-id"), HeaderValue::from_static("abc")),
+        ];
+
+        // 1. 显式 UA 与非空 Cookie 强制覆盖
+        let _s1 = handle
+            .send_request(&uri, &custom, Some(b"jar=99"), Some("ExplicitH3/2.0"))
+            .unwrap();
+        let headers1: Vec<(Vec<u8>, Vec<u8>)> = unsafe {
+            (&*shared.get()).pending_opens[0]
+                .headers
+                .iter()
+                .map(|h| (h.name().to_vec(), h.value().to_vec()))
+                .collect()
+        };
+        assert!(headers1.contains(&(b":authority".to_vec(), b"real.h3.test:8443".to_vec())));
+        assert!(!headers1.iter().any(|(k, _)| k == b"host" || k == b"connection"));
+        assert!(headers1.contains(&(b"te".to_vec(), b"trailers".to_vec())));
+        assert!(!headers1.contains(&(b"te".to_vec(), b"deflate".to_vec())));
+        assert_eq!(headers1.iter().filter(|(k, _)| k == b"user-agent").count(), 1);
+        assert!(headers1.contains(&(b"user-agent".to_vec(), b"ExplicitH3/2.0".to_vec())));
+        assert_eq!(headers1.iter().filter(|(k, _)| k == b"cookie").count(), 1);
+        assert!(headers1.contains(&(b"cookie".to_vec(), b"jar=99".to_vec())));
+        assert!(headers1.contains(&(b"x-req-id".to_vec(), b"abc".to_vec())));
+
+        // 2. 未配置显式 UA 且无 CookieJar 值时保留自定义 UA 与 Cookie
+        let _s2 = handle.send_request(&uri, &custom, None, None).unwrap();
+        let headers2: Vec<(Vec<u8>, Vec<u8>)> = unsafe {
+            (&*shared.get()).pending_opens[1]
+                .headers
+                .iter()
+                .map(|h| (h.name().to_vec(), h.value().to_vec()))
+                .collect()
+        };
+        assert!(headers2.contains(&(b"user-agent".to_vec(), b"CustomUA/1.0".to_vec())));
+        assert!(headers2.contains(&(b"cookie".to_vec(), b"custom=1".to_vec())));
+
+        // 3. 非法控制字符 Cookie 必须拒绝
+        assert!(matches!(
+            handle.send_request(&uri, &[], Some(b"bad\ncookie"), None),
+            Err(H3Error::InvalidHeader(_))
+        ));
     }
 }

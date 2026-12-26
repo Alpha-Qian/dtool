@@ -50,8 +50,10 @@ pub struct DownloadConfig {
     pub max_redirects: usize,
     /// 单分段失败最大重试次数（默认 `3`）
     pub max_retries: usize,
-    /// 可选自定义 `User-Agent`
+    /// 可选自定义 `User-Agent`（显式设置为 `Some(...)` 时强制覆盖自定义请求头中的 `User-Agent`；为 `None` 时允许自定义 `User-Agent`，均未指定则使用默认 `dtool/<version>`）
     pub user_agent: Option<String>,
+    /// 客户端级默认自定义请求头（应用于所有下载任务；同任务同名自定义头会覆盖此处默认头，内置协议与分段头始终强制覆盖）
+    pub default_headers: Vec<(HeaderName, HeaderValue)>,
     /// 单次连接建立（含 DNS 与响应头读取）超时时间（默认 `30s`，`None` 或 `0` 表示不限制）
     pub connect_timeout: Option<Duration>,
     /// 响应体单次网络读取空闲超时时间（默认 `30s`，`None` 或 `0` 表示不限制）
@@ -83,6 +85,7 @@ impl Default for DownloadConfig {
             max_redirects: 10,
             max_retries: 3,
             user_agent: None,
+            default_headers: Vec::new(),
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Some(Duration::from_secs(30)),
             retry_initial_backoff: Duration::from_millis(200),
@@ -106,6 +109,7 @@ impl DownloadConfig {
             max_redirects: self.max_redirects,
             max_retries: self.max_retries,
             user_agent: self.user_agent.clone(),
+            default_headers: self.default_headers.clone(),
             connect_timeout: self.connect_timeout.filter(|d| !d.is_zero()),
             read_timeout: self.read_timeout.filter(|d| !d.is_zero()),
             retry_initial_backoff: self.retry_initial_backoff,
@@ -114,6 +118,25 @@ impl DownloadConfig {
             h2_max_tcp_connections: self.h2_max_tcp_connections.map(|n| n.max(1)),
             tls: self.tls.clone(),
         }
+    }
+
+    /// 追加单个客户端默认自定义请求头。
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.default_headers.push((name, value));
+        self
+    }
+
+    /// 通过动态分发迭代器批量追加客户端默认自定义请求头（避免泛型单态化膨胀）。
+    ///
+    /// 内置协议与分段头（`Host`/`:authority`、`Connection`/逐跳头、`Range`、`If-Range`）、
+    /// 非空 `CookieJar` 的 `Cookie` 以及显式配置的 `user_agent` 将在发送时强制覆盖同名自定义头。
+    pub fn with_headers<'a>(
+        mut self,
+        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    ) -> Self {
+        self.default_headers
+            .extend(headers.map(|(k, v)| (k.clone(), v.clone())));
+        self
     }
 }
 
@@ -187,15 +210,20 @@ impl DownloadRequest {
         }
     }
 
-    /// 追加单个自定义请求头。
+    /// 追加单个自定义请求头（内置协议与分段头始终强制覆盖）。
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.packed.custom_headers.push((name, value));
         self
     }
 
-    /// 批量设置自定义请求头。
-    pub fn with_headers(mut self, headers: Vec<(HeaderName, HeaderValue)>) -> Self {
-        self.packed.custom_headers.extend(headers);
+    /// 通过动态分发迭代器批量追加自定义请求头（避免泛型单态化膨胀；内置协议与分段头始终强制覆盖）。
+    pub fn with_headers<'a>(
+        mut self,
+        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    ) -> Self {
+        self.packed
+            .custom_headers
+            .extend(headers.map(|(k, v)| (k.clone(), v.clone())));
         self
     }
 
@@ -377,6 +405,27 @@ where
             .map_err(TaskFailure::into_download_error)
     }
 
+    /// 便捷异步入口：通过 `dyn Iterator` 携带自定义请求头下载 `url` 并保存至指定文件路径 `path`。
+    ///
+    /// 迭代器在创建 `Future` 时同步消费，既避免泛型单态化膨胀，也不会跨 `.await` 持有迭代器借用；
+    /// 内置协议与分段头（`Host`/`:authority`、`Connection`/逐跳头、`Range`、`If-Range`）、
+    /// 非空 `CookieJar` 的 `Cookie` 以及显式配置的 `user_agent` 将强制覆盖同名自定义头。
+    pub fn download_to_path_with_headers<'a>(
+        &self,
+        url: &str,
+        path: impl AsRef<Path>,
+        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    ) -> impl Future<Output = Result<DownloadReport, DownloadError>> + '_ {
+        let req_res =
+            DownloadRequest::to_file(url, path.as_ref().to_path_buf()).map(|r| r.with_headers(headers));
+        async move {
+            let req = req_res?;
+            self.download_request(req)
+                .await
+                .map_err(TaskFailure::into_download_error)
+        }
+    }
+
     /// 异步执行完整的 [`DownloadRequest`]（使用默认空操作钩子）。
     pub async fn download_request(
         &self,
@@ -386,6 +435,18 @@ where
         let prog = RefCell::new(NoopProgressHook);
         self.download_request_with_shared_hooks(req, &hook, &prog)
             .await
+    }
+
+    /// 异步执行 [`DownloadRequest`] 并通过 `dyn Iterator` 额外附加自定义请求头（使用默认空操作钩子）。
+    ///
+    /// 迭代器在构造 `Future` 时同步消费，不跨 `.await` 持有借用；内置协议与分段头始终强制覆盖。
+    pub fn download_request_with_headers<'a>(
+        &self,
+        req: DownloadRequest,
+        headers: &mut dyn Iterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    ) -> impl Future<Output = Result<DownloadReport, TaskFailure>> + '_ {
+        let req = req.with_headers(headers);
+        self.download_request(req)
     }
 
     /// 异步执行 [`DownloadRequest`] 并通过自定义 `hook` 收集内部非致命事件（如嗅探回退、H3 回退、单段重试）。
@@ -458,13 +519,25 @@ where
             cfg.tls = tls;
         }
         let cfg = cfg.normalized();
+        let mut packed = req.packed;
+        if !cfg.default_headers.is_empty() {
+            let mut merged =
+                Vec::with_capacity(cfg.default_headers.len() + packed.custom_headers.len());
+            for (name, value) in &cfg.default_headers {
+                if !packed.custom_headers.iter().any(|(k, _)| k == name) {
+                    merged.push((name.clone(), value.clone()));
+                }
+            }
+            merged.extend(packed.custom_headers);
+            packed.custom_headers = merged;
+        }
 
         execute_download_task(
             &self.inner,
             error_hook,
             progress_hook,
             &cfg,
-            req.packed,
+            packed,
             req.output,
         )
         .await
@@ -518,8 +591,18 @@ mod tests {
         let (client, writer_fut) = Client::with_defaults();
         let req = DownloadRequest::to_file("https://127.0.0.1:443/a.bin", "a.bin").unwrap();
         let dl_fut = client.download_request(req);
+        let custom = [(
+            HeaderName::from_static("x-test"),
+            HeaderValue::from_static("1"),
+        )];
+        let dl_hdr_fut = client.download_to_path_with_headers(
+            "https://127.0.0.1:443/a.bin",
+            "a.bin",
+            &mut custom.iter().map(|(k, v)| (k, v)),
+        );
         let writer_sz = std::mem::size_of_val(&writer_fut);
         let dl_sz = std::mem::size_of_val(&dl_fut);
+        let dl_hdr_sz = std::mem::size_of_val(&dl_hdr_fut);
         assert!(
             writer_sz <= 2048,
             "writer_fut 过大 ({writer_sz} B)，可能加剧 Windows debug 栈压力"
@@ -528,6 +611,11 @@ mod tests {
             dl_sz <= 4096,
             "download_request future 过大 ({dl_sz} B)，请检查是否在热/顶层 Future 中内联了大型状态机"
         );
+        assert!(
+            dl_hdr_sz <= 4096,
+            "download_to_path_with_headers future 过大 ({dl_hdr_sz} B)"
+        );
+        drop(dl_hdr_fut);
         #[cfg(feature = "cli")]
         {
             use clap::Parser;
