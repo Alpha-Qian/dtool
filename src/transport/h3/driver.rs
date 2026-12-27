@@ -101,8 +101,8 @@ struct PendingRequest {
 pub(crate) struct H3Shared {
     slots: Slab<H3StreamSlot>,
     next_generation: u64,
-    /// QUIC Stream ID -> `slots` 槽位索引
-    stream_to_slot: HashMap<u64, usize>,
+    /// QUIC Stream ID -> `(slots 槽位索引, 槽位代数)`（代数校验防止 Slab 复用 ABA 串流）
+    stream_to_slot: HashMap<u64, (usize, u64)>,
     pending_opens: VecDeque<PendingRequest>,
     /// 当 `h3_conn.send_request` 触发 `StreamBlocked` / `StreamLimit` 时置位，
     /// 直到收到新 UDP 数据报、超时或流结束释放信用后再清零，防止单线程执行器 100% CPU 活锁
@@ -215,17 +215,47 @@ impl H3Shared {
         }
     }
 
+    /// 按 `stream_id` 查找仍存活且代数匹配的槽位索引；若槽位已释放或被新流复用，顺手清理陈旧映射。
+    fn lookup_slot(&mut self, stream_id: u64) -> Option<usize> {
+        let &(slot_id, expected_gen) = self.stream_to_slot.get(&stream_id)?;
+        if self
+            .slots
+            .get(slot_id)
+            .is_some_and(|slot| slot.generation == expected_gen)
+        {
+            Some(slot_id)
+        } else {
+            self.stream_to_slot.remove(&stream_id);
+            None
+        }
+    }
+
+    /// 将指定 `stream_id` 对应槽位转入 `Failed` 态、立即解除 `stream_to_slot` 映射并唤醒读取协程。
+    fn fail_stream_by_id(&mut self, stream_id: u64, err: H3Error) -> bool {
+        let Some(slot_id) = self.lookup_slot(stream_id) else {
+            return false;
+        };
+        self.stream_to_slot.remove(&stream_id);
+        if let Some(slot) = self.slots.get_mut(slot_id) {
+            slot.state = StreamState::Failed(err);
+            slot.readable_pending = false;
+        }
+        self.wake_slot(slot_id)
+    }
+
     fn fail_all_active(&mut self, err: H3Error) {
         if self.fatal_error.is_none() {
             self.fatal_error = Some(err.clone());
         }
         self.pending_opens.clear();
+        self.stream_to_slot.clear();
         for (_, slot) in self.slots.iter_mut() {
             if !matches!(
                 slot.state,
                 StreamState::RemoteFinished { .. } | StreamState::Failed(_)
             ) {
                 slot.state = StreamState::Failed(err.clone());
+                slot.readable_pending = false;
             }
         }
         self.driver_exited = true;
@@ -711,6 +741,10 @@ impl H3ResponseStream {
                         }
                     }
                     StreamState::Failed(_) => {
+                        let removed_gen = slot.generation;
+                        st.stream_to_slot.retain(|_, &mut (sid, slot_gen)| {
+                            !(sid == self.slot_id && slot_gen == removed_gen)
+                        });
                         st.pending_opens_blocked = false;
                         if (st.shutdown || st.goaway_received) && st.slots.is_empty() {
                             st.wake_driver();
@@ -1325,7 +1359,8 @@ fn process_client_commands(
         match h3_conn.send_request(quic_conn, &req.headers, true) {
             Ok(stream_id) => {
                 st.pending_opens_blocked = false;
-                st.stream_to_slot.insert(stream_id, req.slot_id);
+                st.stream_to_slot
+                    .insert(stream_id, (req.slot_id, req.generation));
                 if let Some(slot) = st.slots.get_mut(req.slot_id) {
                     slot.state = StreamState::AwaitingHeaders { stream_id };
                 }
@@ -1367,10 +1402,11 @@ fn poll_h3_events(
                 woke_any |= woke;
             }
             Ok((stream_id, quiche::h3::Event::Finished)) => {
-                // SAFETY: 单线程同步更新流完成状态并唤醒读取协程（绝不覆盖既有的 Failed 状态）。
+                // SAFETY: 单线程同步更新流完成状态、解除映射并唤醒读取协程（绝不覆盖既有的 Failed 状态）。
                 let st = unsafe { &mut *shared.get() };
                 st.pending_opens_blocked = false;
-                if let Some(&slot_id) = st.stream_to_slot.get(&stream_id) {
+                if let Some(slot_id) = st.lookup_slot(stream_id) {
+                    st.stream_to_slot.remove(&stream_id);
                     if let Some(slot) = st.slots.get_mut(slot_id) {
                         match &slot.state {
                             StreamState::Failed(_) => {}
@@ -1389,22 +1425,19 @@ fn poll_h3_events(
                 }
             }
             Ok((stream_id, quiche::h3::Event::Reset(err_code))) => {
-                // SAFETY: 单线程同步标记流重置错误并唤醒等待协程。
+                // SAFETY: 单线程同步标记流重置错误、解除映射并唤醒等待协程。
                 let st = unsafe { &mut *shared.get() };
                 st.pending_opens_blocked = false;
-                if let Some(&slot_id) = st.stream_to_slot.get(&stream_id) {
-                    if let Some(slot) = st.slots.get_mut(slot_id) {
-                        slot.state = StreamState::Failed(H3Error::StreamReset {
-                            stream_id,
-                            error_code: err_code,
-                        });
-                        slot.readable_pending = false;
-                    }
-                    woke_any |= st.wake_slot(slot_id);
-                }
+                woke_any |= st.fail_stream_by_id(
+                    stream_id,
+                    H3Error::StreamReset {
+                        stream_id,
+                        error_code: err_code,
+                    },
+                );
             }
             Ok((goaway_id, quiche::h3::Event::GoAway)) => {
-                // SAFETY: 单线程同步标记收到 GOAWAY，拒绝所有未发出及 >= goaway_id 的流。
+                // SAFETY: 单线程同步标记收到 GOAWAY，拒绝所有未发出及 >= goaway_id 的流并解除其映射。
                 let st = unsafe { &mut *shared.get() };
                 st.goaway_received = true;
                 st.pending_opens_blocked = false;
@@ -1420,23 +1453,22 @@ fn poll_h3_events(
                         }
                     }
                 }
-                let affected: Vec<usize> = st
+                let affected: Vec<u64> = st
                     .stream_to_slot
-                    .iter()
-                    .filter_map(|(&sid, &slot_id)| (sid >= goaway_id).then_some(slot_id))
+                    .keys()
+                    .copied()
+                    .filter(|&sid| sid >= goaway_id)
                     .collect();
-                for slot_id in affected {
-                    if let Some(slot) = st.slots.get_mut(slot_id)
-                        && !matches!(
-                            slot.state,
-                            StreamState::RemoteFinished { .. } | StreamState::Failed(_)
-                        )
-                    {
-                        slot.state = StreamState::Failed(H3Error::GoAway);
-                        slot.readable_pending = false;
-                        if let Some(w) = slot.waker.take() {
-                            w.wake();
-                            woke_any = true;
+                for sid in affected {
+                    if let Some(slot_id) = st.lookup_slot(sid) {
+                        let should_fail = st.slots.get(slot_id).is_some_and(|slot| {
+                            !matches!(
+                                slot.state,
+                                StreamState::RemoteFinished { .. } | StreamState::Failed(_)
+                            )
+                        });
+                        if should_fail {
+                            woke_any |= st.fail_stream_by_id(sid, H3Error::GoAway);
                         }
                     }
                 }
@@ -1455,7 +1487,7 @@ fn handle_h3_headers(
 ) -> bool {
     // SAFETY: 单线程同步解析响应头并唤醒对应流。
     let st = unsafe { &mut *shared.get() };
-    let Some(&slot_id) = st.stream_to_slot.get(&stream_id) else {
+    let Some(slot_id) = st.lookup_slot(stream_id) else {
         return false;
     };
     let Some(slot) = st.slots.get_mut(slot_id) else {
@@ -1486,8 +1518,10 @@ fn handle_h3_headers(
     }
 
     let Some(code) = status else {
-        slot.state = StreamState::Failed(H3Error::Protocol("HTTP/3 响应缺少 :status 伪头".into()));
-        return st.wake_slot(slot_id);
+        return st.fail_stream_by_id(
+            stream_id,
+            H3Error::Protocol("HTTP/3 响应缺少 :status 伪头".into()),
+        );
     };
 
     // RFC 9114 §4.1：跳过 1xx 临时响应头，等待最终响应头
@@ -1535,8 +1569,8 @@ fn drain_single_stream_body(
 ) -> (bool, bool) {
     // SAFETY: 纯同步函数，无 `.await`。
     let st = unsafe { &mut *shared.get() };
-    let Some(&slot_id) = st.stream_to_slot.get(&stream_id) else {
-        // 已取消流：发送 STOP_SENDING 停止接收
+    let Some(slot_id) = st.lookup_slot(stream_id) else {
+        // 已取消或已失败流：发送 STOP_SENDING 停止接收
         let _ = quic_conn.stream_shutdown(stream_id, quiche::Shutdown::Read, H3_REQUEST_CANCELLED);
         return (false, false);
     };
@@ -1622,6 +1656,7 @@ fn drain_single_stream_body(
                 if let Some(page) = new_page_opt {
                     st.recycle_free_page(page);
                 }
+                st.stream_to_slot.remove(&stream_id);
                 if let Some(slot) = st.slots.get_mut(slot_id) {
                     slot.state = StreamState::Failed(H3Error::Protocol(format!("{e:?}")));
                     if slot.readable_pending {
@@ -2029,5 +2064,96 @@ mod tests {
         );
         slot.buffered_bytes = 8192;
         assert!(should_wake_slot_for_body(&slot));
+    }
+
+    #[test]
+    fn h3_failed_stream_clears_stream_to_slot_and_blocks_aba_reuse() {
+        let shared = Rc::new(UnsafeCell::new(H3Shared {
+            slots: Slab::new(),
+            next_generation: 1,
+            stream_to_slot: HashMap::new(),
+            pending_opens: VecDeque::new(),
+            pending_opens_blocked: false,
+            pending_cancels: Vec::new(),
+            peer_streams_left_bidi: 4,
+            page_size: DEFAULT_BUFFER_SIZE,
+            free_pages: Vec::new(),
+            goaway_received: false,
+            shutdown: false,
+            driver_exited: false,
+            fatal_error: None,
+            driver_waker: None,
+        }));
+        let handle = H3ClientHandle {
+            shared: Rc::clone(&shared),
+        };
+        let uri: Uri = "https://127.0.0.1:443/aba.bin".parse().unwrap();
+        let req = RequestHeaders::default();
+
+        // 1. 流 A 绑定 stream_id=0，收到缺少 :status 的响应头进入 Failed 时必须立即移除 stream_to_slot
+        let stream_a = handle.send_request(&uri, &req, None, None).unwrap();
+        let slot_a = stream_a.slot_id;
+        let gen_a = unsafe {
+            let st = &mut *shared.get();
+            let g = st.slots[slot_a].generation;
+            st.slots[slot_a].state = StreamState::AwaitingHeaders { stream_id: 0 };
+            st.stream_to_slot.insert(0, (slot_a, g));
+            g
+        };
+
+        let bad_headers = vec![quiche::h3::Header::new(b"content-type", b"text/plain")];
+        handle_h3_headers(&shared, 0, bad_headers);
+        unsafe {
+            let st = &*shared.get();
+            assert!(matches!(st.slots[slot_a].state, StreamState::Failed(_)));
+            assert!(
+                !st.stream_to_slot.contains_key(&0),
+                "流进入 Failed 态后必须立即移除 stream_to_slot 映射"
+            );
+        }
+
+        // 2. 释放流 A 后新建流 B 复用相同 Slab 索引，即使人为注入旧代数映射，迟到事件也不得串流到流 B
+        drop(stream_a);
+        let stream_b = handle.send_request(&uri, &req, None, None).unwrap();
+        assert_eq!(stream_b.slot_id, slot_a, "Slab 应复用槽位索引");
+        unsafe {
+            let st = &mut *shared.get();
+            let gen_b = st.slots[slot_a].generation;
+            assert_ne!(gen_a, gen_b);
+            st.slots[slot_a].state = StreamState::AwaitingHeaders { stream_id: 4 };
+            st.stream_to_slot.insert(4, (slot_a, gen_b));
+            // 模拟陈旧 (slot_a, gen_a) 映射仍存在
+            st.stream_to_slot.insert(0, (slot_a, gen_a));
+        }
+
+        // 旧流 0 的迟到响应头与重置事件均不得影响新流 B，且陈旧映射会被自动清理
+        let stale_headers = vec![quiche::h3::Header::new(b":status", b"500")];
+        assert!(!handle_h3_headers(&shared, 0, stale_headers));
+        unsafe {
+            let st = &mut *shared.get();
+            assert!(!st.stream_to_slot.contains_key(&0));
+            assert!(matches!(
+                st.slots[slot_a].state,
+                StreamState::AwaitingHeaders { stream_id: 4 }
+            ));
+            assert!(st.slots[slot_a].response_head.is_none());
+
+            // 3. 对活跃流 B 触发 fail_stream_by_id（模拟 Reset/GoAway），同样必须立即清理映射
+            st.slots[slot_a].waker = Some(Waker::noop().clone());
+            assert!(st.fail_stream_by_id(
+                4,
+                H3Error::StreamReset {
+                    stream_id: 4,
+                    error_code: 0x010c,
+                }
+            ));
+            assert!(!st.stream_to_slot.contains_key(&4));
+            assert!(matches!(st.slots[slot_a].state, StreamState::Failed(_)));
+        }
+
+        drop(stream_b);
+        unsafe {
+            assert!((&*shared.get()).stream_to_slot.is_empty());
+        }
     }
 }

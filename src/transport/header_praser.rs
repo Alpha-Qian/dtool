@@ -450,7 +450,7 @@ impl HeaderStrategy for DefaultHeaderStrategy {
                     };
                     let range_ok = meta
                         .content_range
-                        .is_some_and(|cr| cr.start == s0 && cr.end + 1 == e0);
+                        .is_some_and(|cr| cr.start == s0 && cr.end.checked_add(1) == Some(e0));
                     let cl_ok = meta.content_length.is_none_or(|cl| cl == e0 - s0);
 
                     if !etag_ok
@@ -1259,5 +1259,56 @@ mod tests {
         assert_eq!(part_ranges, vec![b"bytes=4096-8191".as_slice()]);
         assert!(!part_hdrs.iter().any(|(k, _)| *k == http::header::IF_RANGE));
         assert!(part_hdrs.iter().any(|(k, v)| k == "x-keep" && v == "1"));
+    }
+
+    #[test]
+    fn from_full_response_header_handles_content_range_u64_max_without_overflow() {
+        let u: Uri = "http://example.com/huge.bin".parse().unwrap();
+        let packed = PackedTaskMeta::new(u.clone())
+            .with_resume(0, None, None, Some(8192))
+            .with_unfinished_ranges(vec![(0, 4096)]);
+        let overflow_headers = [
+            Header {
+                name: "Content-Range",
+                value: b"bytes 0-18446744073709551615/*",
+            },
+            Header {
+                name: "Content-Length",
+                value: b"4096",
+            },
+        ];
+        assert_eq!(
+            DefaultHeaderStrategy::from_full_response_header(
+                packed,
+                u.clone(),
+                u,
+                206,
+                &overflow_headers,
+            )
+            .unwrap_err(),
+            HeaderError::ValidatorMismatch
+        );
+    }
+
+    #[test]
+    fn packed_task_meta_from_text_rejects_malicious_slot_inner_case_override() {
+        let url_hex = hex_encode(b"http://example.com/a.bin");
+        let crlf_hex = hex_encode(b"Host\r\nX-Injected: 1");
+        let meta_crlf = format!(
+            "DTOOL_META_V1\nurl={url_hex}\noffset=0\nslot_inner=1:host:{crlf_hex}\n"
+        );
+        assert!(
+            PackedTaskMeta::from_text(&meta_crlf).is_err(),
+            "包含 CRLF 的 slot_inner case_override 必须在反序列化阶段拒绝"
+        );
+
+        let mismatch_hex = hex_encode(b"X-Other");
+        let meta_mismatch = format!(
+            "DTOOL_META_V1\nurl={url_hex}\noffset=0\nslot_inner=1:host:{mismatch_hex}\n"
+        );
+        assert!(
+            PackedTaskMeta::from_text(&meta_mismatch).is_err(),
+            "与 kind 规范名不匹配的 slot_inner case_override 必须在反序列化阶段拒绝"
+        );
     }
 }

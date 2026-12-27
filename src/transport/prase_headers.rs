@@ -166,6 +166,11 @@ fn parse_content_range(v: &[u8]) -> Option<ContentRange> {
     if end < start {
         return None;
     }
+    if let Some(total) = total
+        && end >= total
+    {
+        return None;
+    }
     Some(ContentRange { start, end, total })
 }
 
@@ -422,5 +427,22 @@ mod tests {
         assert_eq!(sanitize_filename("fié.pdf").as_deref(), Some("fié.pdf"));
         assert_eq!(parse_content_range("字节0-10/20".as_bytes()), None);
         assert_eq!(parse_unsatisfied_content_range("字节*/20".as_bytes()), None);
+
+        // RFC 9110 §14.4：存在 total 时必须严格满足 end < total（且自动排除 u64::MAX / u64::MAX）
+        assert_eq!(parse_content_range(b"bytes 0-10/10"), None);
+        assert_eq!(parse_content_range(b"bytes 0-11/10"), None);
+        assert_eq!(parse_content_range(b"bytes 0-0/0"), None);
+        assert_eq!(
+            parse_content_range(b"bytes 0-18446744073709551615/18446744073709551615"),
+            None
+        );
+        assert_eq!(
+            parse_content_range(b"bytes 0-9/10"),
+            Some(ContentRange {
+                start: 0,
+                end: 9,
+                total: Some(10),
+            })
+        );
     }
 }

@@ -416,4 +416,65 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn case_override_validates_header_name_and_blocks_crlf_injection() {
+        use std::borrow::Cow;
+
+        // 1. try_with_h11_case 仅接受同规范名的合法 HeaderName
+        assert!(inner(InnerHeader::Host).try_with_h11_case("HOST").is_ok());
+        assert!(
+            inner(InnerHeader::Host)
+                .try_with_h11_case("Host\r\nX-Injected: 1")
+                .is_err()
+        );
+        assert!(
+            inner(InnerHeader::Host)
+                .try_with_h11_case("X-Other")
+                .is_err()
+        );
+        assert!(
+            inner(InnerHeader::RemainingInner)
+                .try_with_h11_case("Host")
+                .is_err()
+        );
+
+        // 2. with_h11_case 遇到非法覆盖时安全忽略，不写入脏字符串
+        let safe_slot = inner(InnerHeader::Host).with_h11_case("Host\r\nX-Evil: 1");
+        assert!(matches!(
+            safe_slot,
+            HeaderSlot::Inner {
+                case_override: None,
+                ..
+            }
+        ));
+
+        // 3. 即使绕过构造器直接拼出含 CRLF 或异名的 HeaderSlot::Inner，编译期也会安全回退到默认头名
+        let tampered_plan = HeaderPlan::builder()
+            .slots([
+                HeaderSlot::Inner {
+                    kind: InnerHeader::Host,
+                    case_override: Some(Cow::Borrowed("Host\r\nX-Injected: 1")),
+                    proto: Proto::H11,
+                },
+                HeaderSlot::Inner {
+                    kind: InnerHeader::Connection,
+                    case_override: Some(Cow::Borrowed("X-Spoof")),
+                    proto: Proto::H11,
+                },
+                inner(InnerHeader::ContentLength).with_h11_case("CONTENT-LENGTH"),
+            ])
+            .build();
+        let compiled = tampered_plan
+            .compile(TargetProto::H11, &sample_context())
+            .unwrap();
+        let CompiledHeaders::H11 { headers } = compiled else {
+            panic!("expected H11");
+        };
+        let names: Vec<&str> = headers
+            .iter()
+            .map(|(k, _)| std::str::from_utf8(k).unwrap())
+            .collect();
+        assert_eq!(names, vec!["Host", "Connection", "CONTENT-LENGTH"]);
+    }
 }

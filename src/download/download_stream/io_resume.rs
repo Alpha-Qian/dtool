@@ -14,17 +14,47 @@ pub(crate) fn part_file_path(output: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+#[cfg(windows)]
+fn encode_wide_nul(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "路径包含非法 NUL 字符",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 /// 将 `.dtool.part` 临时文件原子重命名为最终目标路径（兼容目标已存在的 Windows 场景）。
 pub(super) fn rename_part_to_target(part: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::rename(part, target) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if target.exists() {
-                let _ = std::fs::remove_file(target);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        let src = encode_wide_nul(part)?;
+        let dst = encode_wide_nul(target)?;
+        // SAFETY: `src` 与 `dst` 均为以 NUL 结尾的合法 UTF-16 路径缓冲区，在调用期间保持存活。
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok != 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(windows))]
+    {
+        // POSIX `rename(2)` 在目标文件已存在时本身即具备原子替换语义；
+        // 仅在极端非标准文件系统返回 `AlreadyExists` 且源文件确实存在时才回退清理目标后重试。
+        match std::fs::rename(part, target) {
+            Ok(()) => Ok(()),
+            Err(first_err)
+                if first_err.kind() == std::io::ErrorKind::AlreadyExists && part.exists() =>
+            {
+                std::fs::remove_file(target)?;
                 std::fs::rename(part, target)
-            } else {
-                Err(first_err)
             }
+            Err(first_err) => Err(first_err),
         }
     }
 }
@@ -159,5 +189,46 @@ mod tests {
             required_resume_file_len(32768, &[(32768, 65536)], Some(65536)),
             32768
         );
+    }
+
+    #[test]
+    fn rename_part_to_target_atomically_replaces_and_preserves_target_on_error() {
+        let unique = format!(
+            "dtool_rename_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("output.bin");
+        let part = part_file_path(&target);
+
+        // 1. 目标已存在且 part 存在：原子替换为新内容
+        std::fs::write(&target, b"old-data").unwrap();
+        std::fs::write(&part, b"new-data").unwrap();
+        rename_part_to_target(&part, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-data");
+        assert!(!part.exists());
+
+        // 2. part 缺失但 target 完好：必须返回错误且绝不能误删已有 target
+        let err = rename_part_to_target(&part, &target).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(target.exists(), "rename 失败时绝不能误删已有目标文件");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-data");
+
+        // 3. target 是已存在目录：必须返回错误且保留目录与 part
+        let target_dir = dir.join("existing_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let part_for_dir = part_file_path(&target_dir);
+        std::fs::write(&part_for_dir, b"file-data").unwrap();
+        assert!(rename_part_to_target(&part_for_dir, &target_dir).is_err());
+        assert!(target_dir.is_dir());
+        assert!(part_for_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

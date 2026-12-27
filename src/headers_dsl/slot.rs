@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use http::header::{self, HeaderName, HeaderValue};
 
+use crate::headers_dsl::error::HeaderDslError;
 use crate::headers_dsl::header_name::CaseHeaderName;
 use crate::headers_dsl::proto::{Proto, TargetProto};
 
@@ -90,6 +91,25 @@ impl InnerHeader {
             Self::Priority => Some(HeaderName::from_static("priority")),
             Self::RemainingInner => None,
         }
+    }
+
+    /// 校验 HTTP/1.1 大小写覆写串是否为合法 `HeaderName` 且规范小写名与本内置头一致。
+    pub(crate) fn validate_h11_case_override(self, raw: &str) -> Result<(), HeaderDslError> {
+        let Some(expected) = self.canonical_name() else {
+            return Err(HeaderDslError::InvalidName(format!(
+                "{self:?} 不支持自定义 HTTP/1.1 头名大小写"
+            )));
+        };
+        let parsed = HeaderName::from_bytes(raw.as_bytes())?;
+        if parsed != expected {
+            return Err(HeaderDslError::InvalidName(format!(
+                "case_override {:?} 与内置头 {:?} ({}) 不匹配",
+                raw,
+                self,
+                expected.as_str()
+            )));
+        }
+        Ok(())
     }
 
     /// 在目标协议下是否属于协议必需头（当对应上下文值存在时不可静默丢弃）。
@@ -248,10 +268,43 @@ impl HeaderSlot {
         self
     }
 
+    /// 校验并覆盖 `Inner` 槽位在 HTTP/1.1 下的大小写形式（对其他变体无效果）。
+    ///
+    /// 要求 `raw` 为合法 HTTP Header 名称且其规范小写名与当前 `InnerHeader` 一致，防止注入非法字符或 CRLF。
+    pub fn try_with_h11_case(
+        mut self,
+        raw: impl Into<Cow<'static, str>>,
+    ) -> Result<Self, HeaderDslError> {
+        if let Self::Inner {
+            kind,
+            case_override,
+            ..
+        } = &mut self
+        {
+            let raw = raw.into();
+            kind.validate_h11_case_override(&raw)?;
+            *case_override = Some(raw);
+        }
+        Ok(self)
+    }
+
     /// 覆盖 `Inner` 槽位在 HTTP/1.1 下的大小写形式（对其他变体无效果）。
+    ///
+    /// 若传入名称非法或与当前 `InnerHeader` 规范名不匹配，将忽略该覆盖并安全回退到默认大小写；
+    /// 如需显式获取校验错误，请使用 [`Self::try_with_h11_case`]。
     pub fn with_h11_case(mut self, raw: impl Into<Cow<'static, str>>) -> Self {
-        if let Self::Inner { case_override, .. } = &mut self {
-            *case_override = Some(raw.into());
+        if let Self::Inner {
+            kind,
+            case_override,
+            ..
+        } = &mut self
+        {
+            let raw = raw.into();
+            if kind.validate_h11_case_override(&raw).is_ok() {
+                *case_override = Some(raw);
+            } else {
+                *case_override = None;
+            }
         }
         self
     }

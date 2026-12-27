@@ -494,6 +494,8 @@ impl HeaderPlan {
                     let bytes = hex_decode(case_hex)?;
                     let s = String::from_utf8(bytes)
                         .map_err(|e| format!("slot_inner case_override 非法 UTF-8: {e}"))?;
+                    kind.validate_h11_case_override(&s)
+                        .map_err(|e| format!("slot_inner case_override 非法: {e}"))?;
                     Some(Cow::Owned(s))
                 };
                 self.slots.push(HeaderSlot::Inner {

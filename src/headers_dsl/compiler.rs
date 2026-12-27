@@ -513,8 +513,10 @@ fn emit_inner_header(
     }
 
     let h11_name = match case_override {
-        Some(raw) => Bytes::copy_from_slice(raw.as_bytes()),
-        None => Bytes::from_static(
+        Some(raw) if kind.validate_h11_case_override(raw).is_ok() => {
+            Bytes::copy_from_slice(raw.as_bytes())
+        }
+        _ => Bytes::from_static(
             kind.default_h11_name()
                 .expect("concrete inner header has default h11 name")
                 .as_bytes(),
