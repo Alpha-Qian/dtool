@@ -36,6 +36,7 @@
 cargo check --all-targets        # 全目标编译检查（库 + 二进制 + 测试）
 cargo clippy --all-targets       # 静态检查（零警告要求）
 cargo test -- --nocapture        # 运行全部单元测试与本地 HTTP/1.1 集成测试
+cargo bench --bench download_pipeline # 运行 H1.1 / H2 / H3 端到端下载链路性能基准测试（支持 --quick / --filter / --size-mb / --json）
 cargo build                      # 构建 dtool 库与可执行文件
 jj status                        # 查看工作区变更（colocated jj + git）
 ```
@@ -112,6 +113,9 @@ src/
 tests/
 ├── integration_test.rs         # 本地可控 HTTP/1.1 服务端端到端集成测试（多流 4K、回退、chunked、重定向/Cookie、重试窃取、断点续传、CLI）
 └── h2_h3_integration_test.rs   # 本地自签名 CA 端到端集成测试（BoringSSL HTTPS H1、H2 单连多流/RST/WINDOW_UPDATE/扩容、h2c、跨协议重定向、H3 QUIC、H3 回退与 CLI）
+benches/
+├── download_pipeline.rs        # H1.1 / H2（h2c & TLS）/ H3（QUIC）端到端下载链路性能基准测试入口（无外部 bench 依赖，支持 --quick / --filter / --size-mb / --json）
+└── download_pipeline/          # 高吞吐本地非阻塞基准服务端与统计模块（pki.rs / h1_server.rs / h2_server.rs / h3_server.rs / stats.rs）
 ```
 
 > **命名提示**：现有源码中包含若干历史拼写（如 `cil.rs`、`header_praser.rs`、`prase_headers.rs`、`write_executer.rs`、`MutiConnect`、`flush_quene`）。在未获用户明确指示前，请保持现有模块路径与标识符一致，避免无故重命名破坏引用。

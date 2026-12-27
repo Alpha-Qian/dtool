@@ -44,3 +44,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 compio = { version = "0.19.2", features = ["macros"] }
+
+[[bench]]
+name = "download_pipeline"
+harness = false
