@@ -18,6 +18,7 @@ use crate::transport::header_praser::PackedTaskMeta;
 use crate::transport::interface::HttpVersionPref;
 use crate::transport::prase_headers::infer_filename_from_uri;
 use crate::transport::tls::TlsConfig;
+use crate::write_client::handle_client::DEFAULT_MAX_BUFFERED_SIZE;
 
 /// `dtool` — 基于 `compio` 完成式异步 I/O 的高性能 4KB 对齐多流 HTTP/1.1 / HTTP/2 / HTTP/3 下载器。
 #[derive(Debug, Clone, Parser)]
@@ -185,11 +186,13 @@ pub async fn run_cli(args: CliArgs) -> Result<DownloadReport, Box<dyn Error>> {
     let read_timeout =
         (args.read_timeout_secs > 0).then(|| Duration::from_secs(args.read_timeout_secs));
 
+    let suggest_flush_size = args.flush_kb.saturating_mul(1024);
     let config = DownloadConfig {
         max_connections: args.connections.max(1),
         buffer_size: args.buffer_kb.saturating_mul(1024),
         pool_initial_buffers: args.connections.saturating_mul(2).max(8),
-        suggest_flush_size: args.flush_kb.saturating_mul(1024),
+        suggest_flush_size,
+        max_buffered_size: DEFAULT_MAX_BUFFERED_SIZE.max(suggest_flush_size.saturating_mul(2)),
         min_segment_size: args.min_segment_kb.saturating_mul(1024),
         max_redirects: args.max_redirects,
         max_retries: args.retries,

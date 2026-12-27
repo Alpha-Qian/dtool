@@ -18,7 +18,7 @@ use crate::transport::header_praser::{DefaultHeaderStrategy, HeaderStrategy};
 use crate::transport::http_methods::H1Error;
 use crate::transport::interface::{HttpVersion, TransportProvider};
 use crate::utils::type_alias::TaskId;
-use crate::write_client::handle_client::{WriteHandleGuard, push_buffer_and_maybe_wake};
+use crate::write_client::handle_client::WriteHandleGuard;
 
 use super::context::{SharedRuntime, TaskSlotGuard, report_direct_progress, with_opt_timeout};
 use super::io_resume::rename_part_to_target;
@@ -236,38 +236,28 @@ where
             };
 
             let mut work_buf: Option<PinData> = None;
-            let mut initial_slice = if head_len <= head_buf.len() {
-                &head_buf[head_len..]
-            } else {
-                &[]
-            };
+            let mut initial_offset = head_len.min(head_buf.len());
             let mut init_err: Option<DownloadError> = None;
 
-            while !initial_slice.is_empty() {
+            while initial_offset < head_buf.len() {
                 let wb = work_buf.get_or_insert_with(|| {
                     // SAFETY: 单线程同步从池取 4KB 地址对齐页。
                     unsafe { (&mut *rt.client.mem_pool.get()).aligned_page_with_capacity(buf_size) }
                 });
                 let target_cap = first_align_target.unwrap_or_else(|| wb.capacity());
                 let space = target_cap.saturating_sub(wb.len());
-                let take = space.min(initial_slice.len());
+                let avail_init = head_buf.len() - initial_offset;
+                let take = space.min(avail_init);
                 if take > 0 {
-                    let copied = wb.try_extend_from_slice(&initial_slice[..take]);
+                    let copied =
+                        wb.try_extend_from_slice(&head_buf[initial_offset..initial_offset + take]);
                     debug_assert!(copied, "首包拷贝长度绝不应超出 PinData 剩余容量");
-                    initial_slice = &initial_slice[take..];
+                    initial_offset += take;
                 }
                 if wb.len() >= target_cap {
                     let to_push = work_buf.take().expect("work_buf 已初始化");
                     let n = to_push.len() as u64;
-                    if let Err(e) = unsafe {
-                        push_buffer_and_maybe_wake(
-                            &rt.client.writer.handles,
-                            &rt.client.writer.channel,
-                            &rt.client.mem_pool,
-                            handle_guard.index(),
-                            WriteBuf::Aligned(to_push),
-                        )
-                    } {
+                    if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(to_push)).await {
                         init_err = Some(DownloadError::Io(e));
                         break;
                     }

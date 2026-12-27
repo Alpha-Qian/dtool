@@ -15,7 +15,9 @@ use crate::headers_dsl::{CompiledHeaders, HeaderDslError, RequestHeaders, Target
 use crate::page_alloc::MemPool;
 use crate::page_alloc::io_vector::WriteBuf;
 use crate::transport::cookie_interface::CookieJar;
-use crate::write_client::handle_client::{HandleClient, WriteChannel, push_buffer_and_maybe_wake};
+use crate::write_client::handle_client::{
+    HandleClient, WriteChannel, push_buffer_and_apply_backpressure,
+};
 
 /// 单次响应最多解析的头部条目数
 pub const MAX_HEADERS: usize = 64;
@@ -502,15 +504,16 @@ where
                 Ok(0) => {
                     total_read += page.len() as u64;
                     if !page.is_empty() {
-                        // SAFETY: 单线程同步推入尾块并释放借用。
+                        // SAFETY: 单线程协程推入尾块并按集中缓冲软上限应用背压。
                         unsafe {
-                            push_buffer_and_maybe_wake(
+                            push_buffer_and_apply_backpressure(
                                 handle_client,
                                 write_channel,
                                 mem_pool,
                                 handle_index,
                                 WriteBuf::Aligned(page),
-                            )?;
+                            )
+                            .await?;
                         }
                     } else {
                         // SAFETY: 单线程同步归还空对齐页。
@@ -529,15 +532,16 @@ where
         }
 
         total_read += page.len() as u64;
-        // SAFETY: 单线程同步将满页 4KB 对齐缓冲推入写入句柄并在超阈值时唤醒写盘协程。
+        // SAFETY: 单线程协程将满页 4KB 对齐缓冲推入写入句柄并按集中缓冲软上限应用背压。
         unsafe {
-            push_buffer_and_maybe_wake(
+            push_buffer_and_apply_backpressure(
                 handle_client,
                 write_channel,
                 mem_pool,
                 handle_index,
                 WriteBuf::Aligned(page),
-            )?;
+            )
+            .await?;
         }
     }
 }

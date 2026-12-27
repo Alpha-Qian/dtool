@@ -31,7 +31,9 @@ use crate::transport::interface::{
 };
 use crate::transport::tls::TlsConfig;
 use crate::utils::future::{EitherFuture, JoinWithCleanup, merge_writer_and_futures};
-use crate::write_client::handle_client::{DEFAULT_SUGGEST_FLUSH_SIZE, WriterCore};
+use crate::write_client::handle_client::{
+    DEFAULT_MAX_BUFFERED_SIZE, DEFAULT_SUGGEST_FLUSH_SIZE, WriterCore,
+};
 use crate::write_client::write_executer::execute_forever;
 
 /// 下载器运行参数配置。
@@ -45,6 +47,8 @@ pub struct DownloadConfig {
     pub pool_initial_buffers: usize,
     /// 单写入句柄触发后台向量化刷盘的积压阈值（默认 `1MB`）
     pub suggest_flush_size: usize,
+    /// 集中写入缓冲区的全局总积压软上限（默认 `16MB`；写端先推入再按需挂起，后台写盘降回上限以下后唤醒）
+    pub max_buffered_size: usize,
     /// 最小分段大小（字节，自动向上对齐到 4KB，默认 `64KB`）
     pub min_segment_size: u64,
     /// 最大 HTTP 重定向跳转次数（默认 `10`）
@@ -83,6 +87,7 @@ impl Default for DownloadConfig {
             buffer_size: DEFAULT_BUFFER_SIZE,
             pool_initial_buffers: 16,
             suggest_flush_size: DEFAULT_SUGGEST_FLUSH_SIZE,
+            max_buffered_size: DEFAULT_MAX_BUFFERED_SIZE,
             min_segment_size: 64 * 1024,
             max_redirects: 10,
             max_retries: 3,
@@ -107,6 +112,7 @@ impl DownloadConfig {
             buffer_size: align_up_4k(self.buffer_size.max(PAGE_SIZE)),
             pool_initial_buffers: self.pool_initial_buffers,
             suggest_flush_size: self.suggest_flush_size.max(PAGE_SIZE),
+            max_buffered_size: self.max_buffered_size.max(PAGE_SIZE),
             min_segment_size: (self.min_segment_size.max(ALIGN)).div_ceil(ALIGN) * ALIGN,
             max_redirects: self.max_redirects,
             max_retries: self.max_retries,
@@ -343,7 +349,7 @@ where
                 config.pool_initial_buffers,
                 config.buffer_size,
             )),
-            writer: WriterCore::new(config.suggest_flush_size),
+            writer: WriterCore::new(config.suggest_flush_size, config.max_buffered_size),
             config,
         });
 

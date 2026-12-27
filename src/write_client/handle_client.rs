@@ -21,6 +21,9 @@ use crate::utils::type_alias::{HandleIndex, TaskId};
 /// 默认单句柄建议刷盘阈值（1MB）
 pub const DEFAULT_SUGGEST_FLUSH_SIZE: usize = 1024 * 1024;
 
+/// 默认集中写入缓冲区全局总积压软上限（16MB）
+pub const DEFAULT_MAX_BUFFERED_SIZE: usize = 16 * 1024 * 1024;
+
 /// 单次定位向量化写入（`write_vectored_all_at`）允许提交的最大缓冲区数量（低于 Linux `UIO_MAXIOV = 1024`）
 pub const MAX_IOV_BUFFERS_PER_BATCH: usize = 512;
 
@@ -111,18 +114,18 @@ pub struct WriteHandle {
     pub(crate) vector_iobuf: Vec<WriteBuf>,
     /// 句柄生命周期与并发协作状态机
     pub(crate) state: HandleState,
-    /// 句柄积压达到背压上限时挂起的下载协程唤醒器（由后台写入协程在取走批次或落盘结束时唤醒）
+    /// 集中缓冲区达到软上限时挂起当前下载协程的唤醒器（每个句柄独享一个，由后台写入协程在总积压低于上限后顺便唤醒）
     pub(crate) backpressure_waker: Option<Waker>,
 }
 
 /// 向集中写入句柄推入缓冲区后的调度协作提示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PushHint {
-    /// 尚未触及刷盘阈值，继续接收
+    /// 尚未触及刷盘阈值与集中缓冲软上限，继续接收
     Continue,
     /// 刚触发边缘入队并唤醒后台写入协程，建议主动让出一次轮询以立即提交异步落盘
     Yield,
-    /// 单句柄待写积压已达背压高水位，需等待后台写入协程消费一批后再继续推入
+    /// 集中写入缓冲区总积压已达软上限（当前缓冲已先推入），需挂起等待后台写入协程消费至上限以下
     Backpressure,
 }
 
@@ -130,6 +133,8 @@ pub(crate) enum PushHint {
 pub struct HandleClient {
     pub(crate) handlers: HandleSlab,
     pub(crate) total_len: usize,
+    /// 集中写入缓冲区的全局总积压软上限（字节）
+    pub(crate) max_buffered_size: usize,
 }
 
 /// 下载协程与后台写入执行器之间的边缘触发通信通道。
@@ -152,9 +157,9 @@ pub(crate) struct WriterCore {
 
 impl WriterCore {
     /// 创建一对绑定在一起的集中写入句柄管理器与边缘触发通道。
-    pub(crate) fn new(suggest_flush_size: usize) -> Self {
+    pub(crate) fn new(suggest_flush_size: usize, max_buffered_size: usize) -> Self {
         Self {
-            handles: UnsafeCell::new(HandleClient::new()),
+            handles: UnsafeCell::new(HandleClient::with_max_buffered_size(max_buffered_size)),
             channel: UnsafeCell::new(WriteChannel::with_flush_size(suggest_flush_size)),
         }
     }
@@ -175,11 +180,17 @@ impl Default for HandleClient {
 }
 
 impl HandleClient {
-    /// 创建空的集中写入管理器。
+    /// 创建空的集中写入管理器（使用默认全局软上限 [`DEFAULT_MAX_BUFFERED_SIZE`]）。
     pub fn new() -> Self {
+        Self::with_max_buffered_size(DEFAULT_MAX_BUFFERED_SIZE)
+    }
+
+    /// 使用自定义全局缓冲软上限创建空的集中写入管理器。
+    pub fn with_max_buffered_size(max_buffered_size: usize) -> Self {
         Self {
             handlers: Slab::new(),
             total_len: 0,
+            max_buffered_size: max_buffered_size.max(PAGE_SIZE),
         }
     }
 
@@ -209,9 +220,10 @@ impl HandleClient {
         }
         if let Some(err) = handle.take_error_and_discard() {
             let discarded = handle.total_len;
-            self.total_len = self.total_len.saturating_sub(discarded);
             handle.total_len = 0;
             handle.vector_iobuf.clear();
+            self.total_len = self.total_len.saturating_sub(discarded);
+            self.wake_backpressure_if_below_limit();
             return Err(err);
         }
         let len = buffer.len();
@@ -233,6 +245,7 @@ impl HandleClient {
         let len = handle.total_len;
         let bufs = handle.write_advance();
         self.total_len = self.total_len.saturating_sub(len);
+        self.wake_backpressure_if_below_limit();
         (pos, bufs, len)
     }
 
@@ -240,6 +253,34 @@ impl HandleClient {
     #[inline]
     pub fn total_buffered_len(&self) -> usize {
         self.total_len
+    }
+
+    /// 集中写入缓冲区的全局总积压软上限（字节）。
+    #[inline]
+    pub fn max_buffered_size(&self) -> usize {
+        self.max_buffered_size
+    }
+
+    /// 判断集中写入缓冲区总积压是否已达到或超过软上限。
+    #[inline]
+    pub fn is_over_soft_limit(&self) -> bool {
+        self.total_len >= self.max_buffered_size
+    }
+
+    /// 当集中缓冲区总积压严格小于软上限时，顺便唤醒所有因背压挂起的写入句柄。
+    #[inline]
+    pub(crate) fn wake_backpressure_if_below_limit(&mut self) {
+        if self.total_len < self.max_buffered_size {
+            self.wake_all_backpressure();
+        }
+    }
+
+    /// 唤醒当前所有登记了背压 `Waker` 的写入句柄。
+    #[inline]
+    pub(crate) fn wake_all_backpressure(&mut self) {
+        for (_, handle) in self.handlers.iter_mut() {
+            handle.wake_backpressure();
+        }
     }
 }
 
@@ -348,12 +389,13 @@ impl WriteHandle {
     }
 }
 
-/// 将缓冲区推入写入句柄；若达到刷盘阈值则按边缘触发入队并唤醒后台写入执行器。
+/// 将缓冲区推入写入句柄；若达到刷盘阈值或集中缓冲软上限则按边缘触发入队并唤醒后台写入执行器。
 ///
 /// 若缓冲区为空（`len == 0`），直接归还 `mem_pool` 不触发写入。
 ///
 /// # Safety
 /// 调用方必须保证在单线程 `compio` 协程中调用，且此刻无其他活跃的 `UnsafeCell` 借用。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn push_buffer_and_maybe_wake(
     handles: &UnsafeCell<HandleClient>,
     channel: &UnsafeCell<WriteChannel>,
@@ -403,6 +445,7 @@ pub(crate) unsafe fn push_buffer_with_hint(
         handle.total_len = 0;
         let stale_bufs = std::mem::take(&mut handle.vector_iobuf);
         hc.total_len = hc.total_len.saturating_sub(stale_len);
+        hc.wake_backpressure_if_below_limit();
         // SAFETY: `mem_pool` 与 `handles`/`channel` 指向不同对象。
         let pool = unsafe { &mut *mem_pool.get() };
         pool.extend_write_bufs(stale_bufs);
@@ -410,12 +453,15 @@ pub(crate) unsafe fn push_buffer_with_hint(
         return Err(err);
     }
 
+    // 集中缓冲区上限为软上限：无论是否已触及上限，写入端均先将本次缓冲区推入句柄
     let len = buf.len();
     hc.total_len += len;
     handle.push_buffer(buf);
 
+    let over_soft_limit = hc.total_len >= hc.max_buffered_size;
     let flush_triggered = handle.total_len >= ch.suggest_flush_size
-        || handle.vector_iobuf.len() >= MAX_IOV_BUFFERS_PER_BATCH;
+        || handle.vector_iobuf.len() >= MAX_IOV_BUFFERS_PER_BATCH
+        || over_soft_limit;
     if !flush_triggered {
         return Ok(PushHint::Continue);
     }
@@ -444,14 +490,7 @@ pub(crate) unsafe fn push_buffer_with_hint(
         | HandleState::Poisoned => {}
     }
 
-    let high_bytes = ch.suggest_flush_size.saturating_mul(2);
-    let high_bufs = MAX_IOV_BUFFERS_PER_BATCH.saturating_mul(2);
-    if (handle.total_len >= high_bytes || handle.vector_iobuf.len() >= high_bufs)
-        && matches!(
-            handle.state,
-            HandleState::Queued | HandleState::Writing { .. }
-        )
-    {
+    if over_soft_limit {
         ch.wake_write_executer();
         return Ok(PushHint::Backpressure);
     }
@@ -460,6 +499,35 @@ pub(crate) unsafe fn push_buffer_with_hint(
         Ok(PushHint::Yield)
     } else {
         Ok(PushHint::Continue)
+    }
+}
+
+/// 将缓冲区推入写入句柄，并在触发刷盘或集中缓冲软上限时执行协作让出或背压等待。
+///
+/// # Safety
+/// 调用方必须保证在单线程 `compio` 协程中调用，且跨 `.await` 期间不持有对这些 `UnsafeCell` 的借用。
+pub(crate) async unsafe fn push_buffer_and_apply_backpressure(
+    handles: &UnsafeCell<HandleClient>,
+    channel: &UnsafeCell<WriteChannel>,
+    mem_pool: &UnsafeCell<MemPool>,
+    handle_index: HandleIndex,
+    buf: impl Into<WriteBuf>,
+) -> io::Result<()> {
+    // SAFETY: 单线程同步推入缓冲并立即释放 `UnsafeCell` 借用。
+    let hint = unsafe { push_buffer_with_hint(handles, channel, mem_pool, handle_index, buf)? };
+    match hint {
+        PushHint::Continue => Ok(()),
+        PushHint::Yield => {
+            crate::utils::future::yield_now().await;
+            Ok(())
+        }
+        PushHint::Backpressure => {
+            // SAFETY: 单线程协程挂起等待集中缓冲区回落至软上限以下，不跨 `.await` 持有借用。
+            unsafe {
+                wait_for_write_backpressure(handles, channel, handle_index).await;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -709,42 +777,25 @@ impl<'a> WriteHandleGuard<'a> {
     }
 
     /// 获取底层 `Slab<WriteHandle>` 索引。
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn index(&self) -> HandleIndex {
         self.handle_index
     }
 
-    /// 推入缓冲区并在达到刷盘/背压阈值时协作让出或等待后台写入协程取走批次，
-    /// 保持「网络读 + Direct I/O 落盘」双缓冲并行流水线并限制峰值内存页膨胀。
+    /// 推入缓冲区并在达到刷盘/集中缓冲软上限时协作让出或等待后台写入协程消费至上限以下，
+    /// 保持「网络读 + Direct I/O 落盘」双缓冲并行流水线并限制集中缓冲区峰值内存膨胀。
     pub(crate) async fn push_buf(&self, buf: impl Into<WriteBuf>) -> io::Result<()> {
-        // SAFETY: 单线程同步推入缓冲并立即释放 `UnsafeCell` 借用。
-        let hint = unsafe {
-            push_buffer_with_hint(
+        // SAFETY: 单线程协程先推入缓冲再按需让出或背压挂起，不跨 `.await` 持有借用。
+        unsafe {
+            push_buffer_and_apply_backpressure(
                 &self.writer.handles,
                 &self.writer.channel,
                 self.mem_pool,
                 self.handle_index,
                 buf,
-            )?
-        };
-        match hint {
-            PushHint::Continue => Ok(()),
-            PushHint::Yield => {
-                crate::utils::future::yield_now().await;
-                Ok(())
-            }
-            PushHint::Backpressure => {
-                // SAFETY: 单线程协程等待后台写入协程消费本句柄积压批次，不跨 `.await` 持有借用。
-                unsafe {
-                    wait_for_write_backpressure(
-                        &self.writer.handles,
-                        &self.writer.channel,
-                        self.handle_index,
-                    )
-                    .await;
-                }
-                Ok(())
-            }
+            )
+            .await
         }
     }
 
@@ -799,11 +850,13 @@ impl Drop for WriteHandleGuard<'_> {
             | HandleState::Poisoned => {
                 let dead = hc.handlers.remove(self.handle_index);
                 hc.total_len = hc.total_len.saturating_sub(dead.total_len);
+                hc.wake_backpressure_if_below_limit();
                 // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还缓冲区。
                 unsafe { (&mut *self.mem_pool.get()).extend_write_bufs(dead.vector_iobuf) };
             }
             HandleState::Writing { .. } | HandleState::Closing(_) | HandleState::Aborted => {
                 // 后台协程正在对该句柄执行在途写入：转为 `Aborted` 交由后台写完后移除并回收缓冲
+                handle.backpressure_waker = None;
                 handle.state = HandleState::Aborted;
                 // SAFETY: 单线程同步唤醒后台写入协程。
                 unsafe { (&mut *self.writer.channel.get()).wake_write_executer() };
@@ -812,7 +865,7 @@ impl Drop for WriteHandleGuard<'_> {
     }
 }
 
-/// 等待后台写入协程消费当前句柄超额积压的待写批次（取消安全：不修改 `HandleState`）。
+/// 等待集中写入缓冲区总积压回落至软上限以下（取消安全：不修改 `HandleState`）。
 ///
 /// # Safety
 /// 调用方必须保证在单线程 `compio` 协程中调用，且无其他跨 `.await` 借用。
@@ -822,49 +875,53 @@ async unsafe fn wait_for_write_backpressure(
     handle_index: HandleIndex,
 ) {
     std::future::poll_fn(|cx| {
-        // SAFETY: 单线程同步检查积压量并登记背压唤醒器，闭包返回前释放借用。
+        // SAFETY: 单线程同步检查集中缓冲区总积压并登记当前句柄背压唤醒器，闭包返回前释放借用。
         let hc = unsafe { &mut *handles.get() };
         let ch = unsafe { &mut *channel.get() };
+        let over_soft_limit = hc.is_over_soft_limit();
         let Some(handle) = hc.handlers.get_mut(handle_index) else {
             return Poll::Ready(());
         };
-        let high_bytes = ch.suggest_flush_size.saturating_mul(2);
-        let high_bufs = MAX_IOV_BUFFERS_PER_BATCH.saturating_mul(2);
-        let overloaded = handle.total_len >= high_bytes || handle.vector_iobuf.len() >= high_bufs;
-        if !overloaded {
+        if !over_soft_limit {
             handle.backpressure_waker = None;
             return Poll::Ready(());
         }
-        match &mut handle.state {
-            HandleState::Queued | HandleState::Writing { requeued: true } => {
-                handle.backpressure_waker = Some(cx.waker().clone());
-                ch.wake_write_executer();
-                Poll::Pending
-            }
-            HandleState::Writing {
-                requeued: requeued @ false,
-            } => {
-                *requeued = true;
-                ch.flush_quene.push(handle_index);
-                handle.backpressure_waker = Some(cx.waker().clone());
-                ch.wake_write_executer();
-                Poll::Pending
-            }
-            HandleState::Idle => {
-                handle.state = HandleState::Queued;
-                ch.flush_quene.push(handle_index);
-                handle.backpressure_waker = Some(cx.waker().clone());
-                ch.wake_write_executer();
-                Poll::Pending
-            }
-            HandleState::Closing(_)
-            | HandleState::Aborted
-            | HandleState::Failed(_)
-            | HandleState::Poisoned => {
-                handle.backpressure_waker = None;
-                Poll::Ready(())
+        if ch.shutdown
+            || matches!(
+                handle.state,
+                HandleState::Closing(_)
+                    | HandleState::Aborted
+                    | HandleState::Failed(_)
+                    | HandleState::Poisoned
+            )
+        {
+            handle.backpressure_waker = None;
+            return Poll::Ready(());
+        }
+        // 确保本句柄若仍有未刷盘数据已被入队，防止因其他路径未入队导致后台休眠死锁
+        if handle.total_len > 0 {
+            match &mut handle.state {
+                HandleState::Idle => {
+                    handle.state = HandleState::Queued;
+                    ch.flush_quene.push(handle_index);
+                }
+                HandleState::Writing {
+                    requeued: requeued @ false,
+                } => {
+                    *requeued = true;
+                    ch.flush_quene.push(handle_index);
+                }
+                HandleState::Queued
+                | HandleState::Writing { requeued: true }
+                | HandleState::Closing(_)
+                | HandleState::Aborted
+                | HandleState::Failed(_)
+                | HandleState::Poisoned => {}
             }
         }
+        handle.backpressure_waker = Some(cx.waker().clone());
+        ch.wake_write_executer();
+        Poll::Pending
     })
     .await;
 }
@@ -916,6 +973,7 @@ async unsafe fn wait_and_remove_handle(
     if hc.handlers.contains(handle_index) {
         let handle = hc.handlers.remove(handle_index);
         hc.total_len = hc.total_len.saturating_sub(handle.total_len);
+        hc.wake_backpressure_if_below_limit();
         Some(handle)
     } else {
         None

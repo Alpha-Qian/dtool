@@ -19,7 +19,7 @@ use crate::transport::h3::H3ResponseStream;
 use crate::transport::http_methods::H1Error;
 use crate::transport::interface::TransportProvider;
 use crate::utils::type_alias::TaskId;
-use crate::write_client::handle_client::{WriteHandleGuard, push_buffer_and_maybe_wake};
+use crate::write_client::handle_client::WriteHandleGuard;
 
 use super::context::{
     ActiveConnGuard, SharedRuntime, SharedTaskRanges, report_progress, with_opt_timeout,
@@ -300,24 +300,19 @@ where
         task_id,
         start_pos,
     );
-    let handle_index = handle_guard.index();
 
     let mut work_buf: Option<PinData> = Some({
         // SAFETY: 单线程同步从池取精确 4KB 地址对齐内存页。
         unsafe { (&mut *rt.client.mem_pool.get()).aligned_page_with_capacity(buf_size) }
     });
 
-    let mut initial_slice = if head_len <= head_buf.len() {
-        &head_buf[head_len..]
-    } else {
-        &[]
-    };
-    let mut wire_body_bytes: u64 = initial_slice.len() as u64;
+    let mut initial_offset = head_len.min(head_buf.len());
+    let mut wire_body_bytes: u64 = (head_buf.len() - initial_offset) as u64;
     let mut committed_bytes: u64 = 0;
     let mut advanced_bytes: u64 = 0;
     let mut init_err: Option<DownloadError> = None;
 
-    while !initial_slice.is_empty() {
+    while initial_offset < head_buf.len() {
         let remain = {
             // SAFETY: 单线程同步查询当前剩余量。
             let st = unsafe { &*task_state.get() };
@@ -340,12 +335,14 @@ where
         let max_need = remain
             .saturating_sub(wb.len() as u64)
             .min(usize::MAX as u64) as usize;
-        let copy_len = space.min(initial_slice.len()).min(max_need);
+        let avail_init = head_buf.len() - initial_offset;
+        let copy_len = space.min(avail_init).min(max_need);
 
         if copy_len > 0 {
-            let copied = wb.try_extend_from_slice(&initial_slice[..copy_len]);
+            let copied =
+                wb.try_extend_from_slice(&head_buf[initial_offset..initial_offset + copy_len]);
             debug_assert!(copied, "首包拷贝长度绝不应超出 PinData 剩余容量");
-            initial_slice = &initial_slice[copy_len..];
+            initial_offset += copy_len;
         }
 
         if wb.len() as u64 >= remain {
@@ -361,15 +358,7 @@ where
             };
             advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    WriteBuf::Aligned(push_buf),
-                )
-            } {
+            if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(push_buf)).await {
                 init_err = Some(DownloadError::Io(e));
             } else if accepted > 0 {
                 committed_bytes += accepted;
@@ -391,15 +380,7 @@ where
             };
             advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    WriteBuf::Aligned(push_buf),
-                )
-            } {
+            if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(push_buf)).await {
                 init_err = Some(DownloadError::Io(e));
                 break;
             }

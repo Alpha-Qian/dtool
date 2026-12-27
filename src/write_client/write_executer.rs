@@ -49,12 +49,43 @@ pub(crate) async unsafe fn execute_until_shutdown(
         };
 
         if write_quene.is_empty() {
-            if shutdown {
-                break;
+            // 后台文件写入端轮询到队列为空时检查集中缓冲区水位：
+            // - 总积压严格小于软上限：顺便唤醒所有因背压挂起的写入句柄；
+            // - 总积压仍达到软上限（例如多个句柄各自未满 `suggest_flush_size` 但总和超限，或经低层路径推入）：
+            //   主动挑选积压最大的非空 `Idle` 句柄刷盘，彻底杜绝背压死锁。
+            let picked_idle = {
+                // SAFETY: 单线程同步检查并释放借用。
+                let hc = unsafe { &mut *handles.get() };
+                if hc.is_over_soft_limit() {
+                    let largest_idle = hc
+                        .handlers
+                        .iter()
+                        .filter(|(_, h)| matches!(h.state, HandleState::Idle) && h.total_len > 0)
+                        .max_by_key(|(_, h)| h.total_len)
+                        .map(|(idx, _)| idx);
+                    if let Some(idx) = largest_idle {
+                        hc.handlers[idx].state = HandleState::Queued;
+                        write_quene.push(idx);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    hc.wake_all_backpressure();
+                    false
+                }
+            };
+            if !picked_idle {
+                if shutdown {
+                    // 退出前唤醒所有可能挂起的背压句柄，防止关机时出现孤儿等待协程
+                    // SAFETY: 单线程同步唤醒并立即释放借用。
+                    unsafe { (&mut *handles.get()).wake_all_backpressure() };
+                    break;
+                }
+                // SAFETY: 单线程下休眠等待 `writer_waker` 唤醒。
+                unsafe { WriteChannel::wait_on_channel(channel).await };
+                continue;
             }
-            // SAFETY: 单线程下休眠等待 `writer_waker` 唤醒。
-            unsafe { WriteChannel::wait_on_channel(channel).await };
-            continue;
         }
 
         for handle_index in write_quene.drain(..) {
@@ -63,7 +94,7 @@ pub(crate) async unsafe fn execute_until_shutdown(
             let job = {
                 // SAFETY: 单线程同步访问 `HandleClient` 与 `Slab<Task>`，块结束即释放借用。
                 let hc = unsafe { &mut *handles.get() };
-                if let Some(handle) = hc.handlers.get_mut(handle_index) {
+                let job = if let Some(handle) = hc.handlers.get_mut(handle_index) {
                     if !matches!(handle.state, HandleState::Queued) {
                         None
                     } else if handle.total_len == 0 {
@@ -80,7 +111,6 @@ pub(crate) async unsafe fn execute_until_shutdown(
                             let batch_len = handle.total_len;
                             let bufs = handle.write_advance();
                             hc.total_len = hc.total_len.saturating_sub(batch_len);
-                            handle.wake_backpressure();
                             Some((file, direct_file, pos, bufs, batch_len))
                         } else {
                             // 防御性分支：若任务槽位已不存在，立即回收待写缓冲并记录错误，杜绝 panic 与泄漏
@@ -99,7 +129,10 @@ pub(crate) async unsafe fn execute_until_shutdown(
                     }
                 } else {
                     None
-                }
+                };
+                // 只要集中缓冲区总积压已回落至软上限以下，就在本次轮询中顺便唤醒所有挂起的写入句柄
+                hc.wake_backpressure_if_below_limit();
+                job
             };
 
             let Some((mut file, mut direct_file, pos, bufs, _batch_len)) = job else {
@@ -131,12 +164,13 @@ pub(crate) async unsafe fn execute_until_shutdown(
                     let prev = std::mem::replace(&mut handle.state, HandleState::Idle);
                     match prev {
                         HandleState::Writing { requeued } => {
+                            let failed = res.is_err();
                             handle.state = match res {
                                 Err(e) => HandleState::Failed(e),
                                 Ok(()) if requeued => HandleState::Queued,
                                 Ok(()) => HandleState::Idle,
                             };
-                            if !matches!(handle.state, HandleState::Queued) {
+                            if failed {
                                 handle.wake_backpressure();
                             }
                         }
@@ -166,6 +200,7 @@ pub(crate) async unsafe fn execute_until_shutdown(
                         }
                     }
                 }
+                hc.wake_backpressure_if_below_limit();
             }
         }
     }
@@ -179,17 +214,18 @@ mod tests {
     use crate::transport::interface::{NoopCookie, SystemDns, TcpConnector};
     use crate::utils::type_alias::TaskId;
     use crate::write_client::handle_client::{
-        MAX_IOV_BUFFERS_PER_BATCH, WriteHandleGuard, WriterCore, flush_and_close_handle,
-        push_buffer_and_maybe_wake,
+        DEFAULT_MAX_BUFFERED_SIZE, MAX_IOV_BUFFERS_PER_BATCH, WriteHandleGuard, WriterCore,
+        flush_and_close_handle, push_buffer_and_maybe_wake,
     };
     use compio::fs::{File, OpenOptions};
     use http::Uri;
     use std::time::Duration;
 
-    fn make_test_client_inner(
+    fn make_test_client_inner_with_limit(
         pool_initial_buffers: usize,
         buffer_size: usize,
         suggest_flush_size: usize,
+        max_buffered_size: usize,
     ) -> Rc<ClientInner<NoopCookie, SystemDns, TcpConnector>> {
         Rc::new(ClientInner {
             cookie_jar: UnsafeCell::new(NoopCookie),
@@ -200,9 +236,22 @@ mod tests {
                 pool_initial_buffers,
                 buffer_size,
             )),
-            writer: WriterCore::new(suggest_flush_size),
+            writer: WriterCore::new(suggest_flush_size, max_buffered_size),
             config: DownloadConfig::default(),
         })
+    }
+
+    fn make_test_client_inner(
+        pool_initial_buffers: usize,
+        buffer_size: usize,
+        suggest_flush_size: usize,
+    ) -> Rc<ClientInner<NoopCookie, SystemDns, TcpConnector>> {
+        make_test_client_inner_with_limit(
+            pool_initial_buffers,
+            buffer_size,
+            suggest_flush_size,
+            DEFAULT_MAX_BUFFERED_SIZE,
+        )
     }
 
     fn insert_test_task(
@@ -878,11 +927,12 @@ mod tests {
             .await
             .unwrap();
 
-        // 刷盘阈值 8 KiB（2 块 4 KiB），背压阈值 16 KiB（4 块 4 KiB）
-        let client = make_test_client_inner(4, 4096, 8192);
+        // 刷盘阈值 8 KiB（2 块 4 KiB），集中缓冲区软上限 16 KiB（4 块 4 KiB）
+        let client = make_test_client_inner_with_limit(4, 4096, 8192, 16384);
         let task_id = insert_test_task(&client, file.clone());
 
-        // 1. 同步校验 PushHint 跃迁：Continue -> Yield -> Continue -> Backpressure
+        // 1. 同步校验 PushHint 跃迁：Continue -> Yield -> Continue -> Backpressure -> Backpressure
+        //    同时校验软上限语义：即使已达到软上限，第 5 块仍先 push 进缓冲区
         let g_hint = WriteHandleGuard::new(
             &client.writer,
             &client.task_client,
@@ -891,7 +941,7 @@ mod tests {
             0,
         );
         let mut hints = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
             b.extend_from_slice(&[0x42u8; 4096]);
             let h = unsafe {
@@ -913,7 +963,14 @@ mod tests {
                 PushHint::Yield,
                 PushHint::Continue,
                 PushHint::Backpressure,
+                PushHint::Backpressure,
             ]
+        );
+        let buffered = unsafe { (&*client.writer.handles.get()).total_buffered_len() };
+        assert_eq!(
+            buffered,
+            5 * 4096,
+            "软上限下达到上限时也必须先 push 进集中缓冲区"
         );
         g_hint.abort_and_close().await;
 
@@ -949,6 +1006,234 @@ mod tests {
         }
         let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
         assert!(idle >= 4, "所有缓冲必须归还，当前空闲数: {idle}");
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[compio::test]
+    async fn centralized_soft_limit_parks_multiple_handles_and_writer_wakes_all_when_below_limit() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_central_backpressure_multi_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
+        file.set_len(16384).await.unwrap();
+
+        // 单句柄刷盘阈值故意大于集中软上限（32 KiB > 12 KiB），验证多句柄总积压共享同一个软上限
+        let client = make_test_client_inner_with_limit(8, 4096, 32768, 12288);
+        let task_id = insert_test_task(&client, file.clone());
+
+        let g0 = WriteHandleGuard::new(&client.writer, &client.task_client, &client.mem_pool, task_id, 0);
+        let g1 = WriteHandleGuard::new(&client.writer, &client.task_client, &client.mem_pool, task_id, 8192);
+
+        // 先向两个句柄各推入 4 KiB，总计 8 KiB < 12 KiB，均不触发背压
+        let mut b0a = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+        b0a.extend_from_slice(&[0x11u8; 4096]);
+        g0.push_buf(b0a).await.unwrap();
+
+        let mut b1a = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+        b1a.extend_from_slice(&[0x33u8; 4096]);
+        g1.push_buf(b1a).await.unwrap();
+        assert_eq!(unsafe { (&*client.writer.handles.get()).total_buffered_len() }, 8192);
+
+        // 句柄 0 与句柄 1 各自推入 4 KiB 触及/超过软上限并挂起，后台写入端消费至低于上限后顺便唤醒两者
+        {
+            let mut b0b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            b0b.extend_from_slice(&[0x22u8; 4096]);
+            let mut fut0 = pin!(g0.push_buf(b0b));
+            let w0_counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+            let w0 = Waker::from(Arc::clone(&w0_counter));
+            let mut cx0 = Context::from_waker(&w0);
+            assert!(matches!(fut0.as_mut().poll(&mut cx0), Poll::Pending));
+            unsafe {
+                let hc = &*client.writer.handles.get();
+                assert_eq!(hc.total_buffered_len(), 12288, "句柄 0 达到软上限时必须先 push 进缓");
+                assert!(hc.handlers[g0.index()].backpressure_waker.is_some());
+            }
+
+            let mut b1b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            b1b.extend_from_slice(&[0x44u8; 4096]);
+            let mut fut1 = pin!(g1.push_buf(b1b));
+            let w1_counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+            let w1 = Waker::from(Arc::clone(&w1_counter));
+            let mut cx1 = Context::from_waker(&w1);
+            assert!(matches!(fut1.as_mut().poll(&mut cx1), Poll::Pending));
+            unsafe {
+                let hc = &*client.writer.handles.get();
+                assert_eq!(hc.total_buffered_len(), 16384, "句柄 1 超过软上限时也必须先 push 进缓");
+                assert!(hc.handlers[g1.index()].backpressure_waker.is_some());
+            }
+
+            // 启动后台文件写入端：取走批次使集中缓冲区低于 12 KiB 后，在轮询时顺便唤醒全部挂起的句柄
+            let writer_fut = execute_forever(Rc::clone(&client));
+            futures::future::join(writer_fut, async {
+                // 先让后台写入协程至少消费一批数据并检查两个测试 Waker 已被顺便唤醒
+                compio::time::sleep(Duration::from_millis(10)).await;
+                assert!(
+                    w0_counter.0.load(Ordering::Relaxed) >= 1,
+                    "缓冲区低于上限后文件写入端必须唤醒句柄 0 的 backpressure_waker"
+                );
+                assert!(
+                    w1_counter.0.load(Ordering::Relaxed) >= 1,
+                    "缓冲区低于上限后文件写入端必须唤醒句柄 1 的 backpressure_waker"
+                );
+
+                fut0.await.unwrap();
+                fut1.await.unwrap();
+                unsafe { (&mut *client.writer.channel.get()).request_shutdown() };
+            })
+            .await;
+        }
+
+        g0.flush_and_close().await.unwrap();
+        g1.flush_and_close().await.unwrap();
+
+        file.sync_all().await.unwrap();
+        drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
+
+        let on_disk = std::fs::read(&tmp_path).unwrap();
+        assert_eq!(on_disk.len(), 16384);
+        assert_eq!(&on_disk[0..4096], &[0x11u8; 4096]);
+        assert_eq!(&on_disk[4096..8192], &[0x22u8; 4096]);
+        assert_eq!(&on_disk[8192..12288], &[0x33u8; 4096]);
+        assert_eq!(&on_disk[12288..16384], &[0x44u8; 4096]);
+
+        let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
+        assert!(idle >= 8, "所有缓冲必须归还，当前空闲数: {idle}");
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[compio::test]
+    async fn backpressure_recovers_on_idle_handles_and_guard_drop() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_backpressure_drop_idle_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
+
+        let client = make_test_client_inner_with_limit(8, 4096, 32768, 8192);
+        let task_id = insert_test_task(&client, file.clone());
+
+        // 1. 句柄 A 持有 4 KiB (Idle)，句柄 B 推入 4 KiB 触及 8 KiB 软上限并挂起；
+        //    丢弃句柄 A 释放其缓冲后，集中积压降回 4 KiB < 8 KiB，必须立即唤醒句柄 B
+        let g_a = WriteHandleGuard::new(&client.writer, &client.task_client, &client.mem_pool, task_id, 0);
+        let g_b = WriteHandleGuard::new(&client.writer, &client.task_client, &client.mem_pool, task_id, 4096);
+
+        let mut ba = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+        ba.extend_from_slice(&[0xAAu8; 4096]);
+        g_a.push_buf(ba).await.unwrap();
+
+        {
+            let mut bb = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            bb.extend_from_slice(&[0xBBu8; 4096]);
+            let mut fut_b = pin!(g_b.push_buf(bb));
+            let wb_counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+            let wb = Waker::from(Arc::clone(&wb_counter));
+            let mut cxb = Context::from_waker(&wb);
+            assert!(matches!(fut_b.as_mut().poll(&mut cxb), Poll::Pending));
+
+            drop(g_a);
+            assert!(
+                wb_counter.0.load(Ordering::Relaxed) >= 1,
+                "句柄 A Drop 使集中缓冲区低于软上限后必须唤醒挂起的句柄 B"
+            );
+            assert!(matches!(fut_b.as_mut().poll(&mut cxb), Poll::Ready(Ok(()))));
+        }
+        g_b.abort_and_close().await;
+
+        // 2. 验证 Idle 兜底刷盘：即使通过底层 HandleClient::push_buffer 直接塞满 8 KiB（未入队 flush_quene），
+        //    后台写入端轮询时也能主动刷出 Idle 句柄并唤醒因背压挂起的新句柄，杜绝死锁
+        let g_idle = WriteHandleGuard::new(&client.writer, &client.task_client, &client.mem_pool, task_id, 0);
+        unsafe {
+            let hc = &mut *client.writer.handles.get();
+            for _ in 0..2 {
+                let mut b = (&mut *client.mem_pool.get()).new_buffer();
+                b.extend_from_slice(&[0x77u8; 4096]);
+                hc.push_buffer(g_idle.index(), b).unwrap();
+            }
+            // 清空队列模拟极端场景，再手动唤醒后台写入协程
+            (&mut *client.writer.channel.get()).flush_quene.clear();
+        }
+
+        let writer_fut = execute_forever(Rc::clone(&client));
+        compio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::join(writer_fut, async {
+                let g_waiter = WriteHandleGuard::new(
+                    &client.writer,
+                    &client.task_client,
+                    &client.mem_pool,
+                    task_id,
+                    8192,
+                );
+                let mut bw = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+                bw.extend_from_slice(&[0x88u8; 4096]);
+                g_waiter.push_buf(bw).await.unwrap();
+                g_waiter.flush_and_close().await.unwrap();
+                g_idle.flush_and_close().await.unwrap();
+                unsafe { (&mut *client.writer.channel.get()).request_shutdown() };
+            }),
+        )
+        .await
+        .expect("Idle 句柄兜底刷盘机制必须解除集中缓冲背压，绝不死锁");
+
+        file.sync_all().await.unwrap();
+        drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
+
+        let on_disk = std::fs::read(&tmp_path).unwrap();
+        assert_eq!(on_disk.len(), 12288);
+        assert_eq!(&on_disk[0..8192], &[0x77u8; 8192]);
+        assert_eq!(&on_disk[8192..12288], &[0x88u8; 4096]);
+
+        let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
+        assert!(idle >= 8, "所有缓冲必须归还，当前空闲数: {idle}");
         let _ = std::fs::remove_file(&tmp_path);
     }
 }
