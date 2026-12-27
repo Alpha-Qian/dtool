@@ -115,16 +115,25 @@ impl MemPool {
         self.default_buf_size
     }
 
+    /// 仅尝试从 4KB 对齐页池中弹出精确容量为 `align_up_4k(cap.max(PAGE_SIZE))` 的已缓存空闲页，
+    /// 不触发新的堆分配（用于按需批量转移既有池化页给 H2/H3 连接而不过度预分配）。
+    pub fn try_pop_aligned_page_with_capacity(&mut self, cap: usize) -> Option<PinData> {
+        let target = align_up_4k(cap.max(PAGE_SIZE));
+        let pos = self
+            .aligned_pages
+            .iter()
+            .rposition(|p| p.capacity() == target)?;
+        let mut page = self.aligned_pages.swap_remove(pos);
+        self.aligned_total_len = self.aligned_total_len.saturating_sub(page.capacity());
+        page.clear();
+        Some(page)
+    }
+
     /// 从 4KB 对齐页池获取一块精确容量为 `align_up_4k(cap.max(PAGE_SIZE))` 的空闲页（已清零、地址 4096 对齐）。
     pub fn aligned_page_with_capacity(&mut self, cap: usize) -> PinData {
         let target = align_up_4k(cap.max(PAGE_SIZE));
-        if let Some(pos) = self.aligned_pages.iter().rposition(|p| p.capacity() == target) {
-            let mut page = self.aligned_pages.swap_remove(pos);
-            self.aligned_total_len = self.aligned_total_len.saturating_sub(page.capacity());
-            page.clear();
-            return page;
-        }
-        PinData::new_zeroed(target)
+        self.try_pop_aligned_page_with_capacity(target)
+            .unwrap_or_else(|| PinData::new_zeroed(target))
     }
 
     /// 获取一块默认容量（`default_buf_size`）的 4KB 地址对齐空闲页。

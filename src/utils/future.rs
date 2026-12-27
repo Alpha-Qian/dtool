@@ -131,6 +131,22 @@ impl<B, F: Future, C: FnMut()> Drop for JoinWithCleanup<B, F, C> {
     }
 }
 
+/// 在单线程完成式异步执行器中主动让出一次轮询机会，
+/// 避免同步就绪的 IOCP / 回环 I/O 连续霸占主线程饿死集中写入或协议消费协程。
+pub(crate) async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 /// 将一个首项 `Future` 与一组同类型 `Future` 合并为静态分发的同构迭代器
 /// （元素类型为 [`EitherFuture`]，零 `dyn Future`、零 `spawn`）。
 pub fn merge_either_futures<F1, F2, I>(

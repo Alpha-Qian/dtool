@@ -135,6 +135,8 @@ struct StreamEntry {
     consumed_unacked: u32,
     /// 对端可接收的流发送窗口（GET 请求无请求体，但按规范随 SETTINGS 追踪）
     peer_send_window: i64,
+    /// 当前挂起读协程期望的最小可读字节阈值（用于精准唤醒，避免 TLS 16 KiB 记录多次空唤醒 64 KiB 页消费者）
+    wait_min_bytes: usize,
 }
 
 /// 头部块字节来源：单帧 `HEADERS` 直接零拷贝借用 `ctrl_buf` 切片，`CONTINUATION` 拼装完毕走临时拥有缓冲。
@@ -282,33 +284,61 @@ impl H2Proto {
             self.drain_free_pages_into(mem_pool);
             self.page_size = aligned;
         }
-        self.replenish_from_mem_pool(mem_pool, prefill_pages);
+        let soft = self.recommended_soft_free_pages();
+        self.replenish_from_mem_pool_tiered(mem_pool, prefill_pages, soft);
     }
 
-    /// 确保本连接空闲对齐页池中至少有 `min_pages` 块与当前 `page_size` 匹配的 4KB 对齐页。
-    pub(crate) fn replenish_from_mem_pool(
+    #[inline]
+    fn recommended_soft_free_pages(&self) -> usize {
+        self.streams
+            .len()
+            .max(1)
+            .saturating_mul(8)
+            .clamp(24, MAX_LOCAL_FREE_PAGES)
+    }
+
+    /// 检查本地空闲页是否见底且存在已写满的就绪页，提示驱动协作让出以便消费者消费并补页。
+    #[inline]
+    pub(crate) fn should_yield_for_free_pages(&self) -> bool {
+        self.free_pages.len() <= 4
+            && self
+                .streams
+                .values()
+                .any(|s| s.data_queue.front().is_some_and(PinData::is_full))
+    }
+
+    /// 确保本连接空闲对齐页池中至少有 `min_pages` 块（不足允许新分配），
+    /// 并尽量从外部 [`MemPool`] 零分配转移已有空闲对齐页直至 `soft_target`。
+    pub(crate) fn replenish_from_mem_pool_tiered(
         &mut self,
         mem_pool: &UnsafeCell<MemPool>,
         min_pages: usize,
+        soft_target: usize,
     ) {
         let target = self.page_size;
-        let matching = self
+        let mut matching = self
             .free_pages
             .iter()
             .filter(|p| p.capacity() == target)
             .count();
-        if matching >= min_pages {
+        let soft_cap = soft_target.min(MAX_LOCAL_FREE_PAGES);
+        let hard_cap = min_pages.min(soft_cap);
+        if matching >= soft_cap {
             return;
         }
-        let need = min_pages - matching;
         // SAFETY: `mem_pool` 与 `H2Proto` 指向不同对象，单线程同步申请 4KB 对齐页后立即释放借用。
         let pool = unsafe { &mut *mem_pool.get() };
-        for _ in 0..need {
-            if self.free_pages.len() >= MAX_LOCAL_FREE_PAGES {
-                break;
-            }
+        while matching < hard_cap && self.free_pages.len() < MAX_LOCAL_FREE_PAGES {
             self.free_pages
                 .push(pool.aligned_page_with_capacity(target));
+            matching += 1;
+        }
+        while matching < soft_cap && self.free_pages.len() < MAX_LOCAL_FREE_PAGES {
+            let Some(page) = pool.try_pop_aligned_page_with_capacity(target) else {
+                break;
+            };
+            self.free_pages.push(page);
+            matching += 1;
         }
     }
 
@@ -461,6 +491,7 @@ impl H2Proto {
                 local_recv_window: self.config.initial_stream_window_size as i64,
                 consumed_unacked: 0,
                 peer_send_window: self.peer_initial_window_size,
+                wait_min_bytes: 0,
             },
         );
 
@@ -672,12 +703,26 @@ impl H2Proto {
 
                             match read_res {
                                 Ok(n) if n > 0 => {
-                                    if let Some(st) = self.streams.get_mut(&stream_id) {
+                                    let should_wake = if let Some(st) = self.streams.get_mut(&stream_id)
+                                    {
                                         st.buffered_bytes += n;
-                                    }
+                                        let min_bytes = st.wait_min_bytes.max(1);
+                                        if st.front_offset == 0 {
+                                            st.data_queue.len() > 1
+                                                || st.data_queue.front().is_some_and(|f| {
+                                                    f.is_full() || f.len() >= min_bytes
+                                                })
+                                        } else {
+                                            st.buffered_bytes >= min_bytes
+                                        }
+                                    } else {
+                                        false
+                                    };
                                     data_remaining -= n;
                                     frame_remaining -= n;
-                                    Self::push_wake(wakes, ProtoWake::Stream(stream_id));
+                                    if should_wake {
+                                        Self::push_wake(wakes, ProtoWake::Stream(stream_id));
+                                    }
                                 }
                                 Ok(_) => {
                                     if pushed_new
@@ -1379,6 +1424,7 @@ impl H2Proto {
                 if let Some(err) = &self.fatal_error {
                     Err(err.clone())
                 } else {
+                    st.wait_min_bytes = 1;
                     Ok(None)
                 }
             }
@@ -1398,7 +1444,8 @@ impl H2Proto {
         is_exact_tail: bool,
         driver_exited: bool,
     ) -> Result<AlignedPagePoll, H2Error> {
-        self.replenish_from_mem_pool(mem_pool, 4);
+        let soft = self.recommended_soft_free_pages();
+        self.replenish_from_mem_pool_tiered(mem_pool, 4, soft);
 
         let page_size = self.page_size;
         let conn_window_tight = self.local_conn_window < page_size as i64;
@@ -1424,6 +1471,7 @@ impl H2Proto {
                     } else if driver_exited {
                         Err(H2Error::ConnectionClosed)
                     } else {
+                        st.wait_min_bytes = max_bytes.min(page_size).max(1);
                         Ok(AlignedPagePoll::Pending)
                     }
                 }
@@ -1445,6 +1493,7 @@ impl H2Proto {
         };
 
         if !ready {
+            st.wait_min_bytes = target.max(1);
             return Ok(AlignedPagePoll::Pending);
         }
 

@@ -80,6 +80,7 @@ pub(crate) async unsafe fn execute_until_shutdown(
                             let batch_len = handle.total_len;
                             let bufs = handle.write_advance();
                             hc.total_len = hc.total_len.saturating_sub(batch_len);
+                            handle.wake_backpressure();
                             Some((file, direct_file, pos, bufs, batch_len))
                         } else {
                             // 防御性分支：若任务槽位已不存在，立即回收待写缓冲并记录错误，杜绝 panic 与泄漏
@@ -92,6 +93,7 @@ pub(crate) async unsafe fn execute_until_shutdown(
                                 std::io::ErrorKind::NotFound,
                                 format!("写入任务槽位 {} 已不存在", handle.task_id),
                             ));
+                            handle.wake_backpressure();
                             None
                         }
                     }
@@ -134,18 +136,23 @@ pub(crate) async unsafe fn execute_until_shutdown(
                                 Ok(()) if requeued => HandleState::Queued,
                                 Ok(()) => HandleState::Idle,
                             };
+                            if !matches!(handle.state, HandleState::Queued) {
+                                handle.wake_backpressure();
+                            }
                         }
                         HandleState::Closing(waker) => {
                             handle.state = match res {
                                 Err(e) => HandleState::Failed(e),
                                 Ok(()) => HandleState::Idle,
                             };
+                            handle.wake_backpressure();
                             if let Some(w) = waker {
                                 w.wake();
                             }
                         }
                         HandleState::Aborted => {
-                            let dead = hc.handlers.remove(handle_index);
+                            let mut dead = hc.handlers.remove(handle_index);
+                            dead.wake_backpressure();
                             hc.total_len = hc.total_len.saturating_sub(dead.total_len);
                             // SAFETY: `mem_pool` 与 `handles` 指向不同对象，单线程同步归还残留缓冲。
                             unsafe { (&mut *mem_pool.get()).extend_write_bufs(dead.vector_iobuf) };
@@ -851,6 +858,97 @@ mod tests {
         expected.extend_from_slice(&part2);
         assert_eq!(on_disk, expected);
 
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[compio::test]
+    async fn push_buf_backpressure_yields_and_unblocks_when_writer_drains() {
+        use crate::write_client::handle_client::{PushHint, push_buffer_with_hint};
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dtool_write_backpressure_test_{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&tmp_path)
+            .await
+            .unwrap();
+
+        // 刷盘阈值 8 KiB（2 块 4 KiB），背压阈值 16 KiB（4 块 4 KiB）
+        let client = make_test_client_inner(4, 4096, 8192);
+        let task_id = insert_test_task(&client, file.clone());
+
+        // 1. 同步校验 PushHint 跃迁：Continue -> Yield -> Continue -> Backpressure
+        let g_hint = WriteHandleGuard::new(
+            &client.writer,
+            &client.task_client,
+            &client.mem_pool,
+            task_id,
+            0,
+        );
+        let mut hints = Vec::new();
+        for _ in 0..4 {
+            let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+            b.extend_from_slice(&[0x42u8; 4096]);
+            let h = unsafe {
+                push_buffer_with_hint(
+                    &client.writer.handles,
+                    &client.writer.channel,
+                    &client.mem_pool,
+                    g_hint.index(),
+                    b,
+                )
+                .unwrap()
+            };
+            hints.push(h);
+        }
+        assert_eq!(
+            hints,
+            vec![
+                PushHint::Continue,
+                PushHint::Yield,
+                PushHint::Continue,
+                PushHint::Backpressure,
+            ]
+        );
+        g_hint.abort_and_close().await;
+
+        // 2. 端到端异步校验：通过 WriteHandleGuard::push_buf 连续写入 64 KiB 触发多次 Yield / Backpressure，
+        //    与后台 execute_forever 协同完成落盘且无死锁、无缓冲泄漏
+        let writer_fut = execute_forever(Rc::clone(&client));
+        futures::future::join(writer_fut, async {
+            let guard = WriteHandleGuard::new(
+                &client.writer,
+                &client.task_client,
+                &client.mem_pool,
+                task_id,
+                0,
+            );
+            for i in 0..16u8 {
+                let mut b = unsafe { (&mut *client.mem_pool.get()).new_buffer() };
+                b.extend_from_slice(&[i; 4096]);
+                guard.push_buf(b).await.unwrap();
+            }
+            guard.flush_and_close().await.unwrap();
+            unsafe { (&mut *client.writer.channel.get()).request_shutdown() };
+        })
+        .await;
+
+        file.sync_all().await.unwrap();
+        drop(file);
+        unsafe { (&mut *client.task_client.get()).remove(task_id) };
+
+        let on_disk = std::fs::read(&tmp_path).unwrap();
+        assert_eq!(on_disk.len(), 64 * 1024);
+        for i in 0..16usize {
+            assert_eq!(on_disk[i * 4096], i as u8);
+        }
+        let idle = unsafe { (&*client.mem_pool.get()).idle_count() };
+        assert!(idle >= 4, "所有缓冲必须归还，当前空闲数: {idle}");
         let _ = std::fs::remove_file(&tmp_path);
     }
 }

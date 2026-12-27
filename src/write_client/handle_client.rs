@@ -111,6 +111,19 @@ pub struct WriteHandle {
     pub(crate) vector_iobuf: Vec<WriteBuf>,
     /// 句柄生命周期与并发协作状态机
     pub(crate) state: HandleState,
+    /// 句柄积压达到背压上限时挂起的下载协程唤醒器（由后台写入协程在取走批次或落盘结束时唤醒）
+    pub(crate) backpressure_waker: Option<Waker>,
+}
+
+/// 向集中写入句柄推入缓冲区后的调度协作提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushHint {
+    /// 尚未触及刷盘阈值，继续接收
+    Continue,
+    /// 刚触发边缘入队并唤醒后台写入协程，建议主动让出一次轮询以立即提交异步落盘
+    Yield,
+    /// 单句柄待写积压已达背压高水位，需等待后台写入协程消费一批后再继续推入
+    Backpressure,
 }
 
 /// 集中管理所有活跃写入句柄的 Slab 容器，便于下载协程与写入协程共享访问。
@@ -297,6 +310,15 @@ impl WriteHandle {
             total_len: 0,
             vector_iobuf: Vec::new(),
             state: HandleState::Idle,
+            backpressure_waker: None,
+        }
+    }
+
+    /// 唤醒因背压高水位挂起的下载协程（如有）。
+    #[inline]
+    pub(crate) fn wake_backpressure(&mut self) {
+        if let Some(w) = self.backpressure_waker.take() {
+            w.wake();
         }
     }
 
@@ -339,11 +361,26 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     handle_index: HandleIndex,
     buf: impl Into<WriteBuf>,
 ) -> io::Result<()> {
+    // SAFETY: 透传相同的单线程借用契约。
+    unsafe { push_buffer_with_hint(handles, channel, mem_pool, handle_index, buf).map(|_| ()) }
+}
+
+/// 将缓冲区推入写入句柄并返回调度协作提示（[`PushHint`]），供流式接收协程在单线程下避免饿死后台写入协程。
+///
+/// # Safety
+/// 调用方必须保证在单线程 `compio` 协程中调用，且此刻无其他活跃的 `UnsafeCell` 借用。
+pub(crate) unsafe fn push_buffer_with_hint(
+    handles: &UnsafeCell<HandleClient>,
+    channel: &UnsafeCell<WriteChannel>,
+    mem_pool: &UnsafeCell<MemPool>,
+    handle_index: HandleIndex,
+    buf: impl Into<WriteBuf>,
+) -> io::Result<PushHint> {
     let buf = buf.into();
     if buf.is_empty() {
         // SAFETY: 单线程同步归还空缓冲区。
         unsafe { (&mut *mem_pool.get()).recycle_write_buf(buf) };
-        return Ok(());
+        return Ok(PushHint::Continue);
     }
 
     // SAFETY: 单线程同步代码块内访问，执行完毕立即释放借用。
@@ -377,31 +414,53 @@ pub(crate) unsafe fn push_buffer_and_maybe_wake(
     hc.total_len += len;
     handle.push_buffer(buf);
 
-    if handle.total_len >= ch.suggest_flush_size
-        || handle.vector_iobuf.len() >= MAX_IOV_BUFFERS_PER_BATCH
-    {
-        match &mut handle.state {
-            HandleState::Idle => {
-                handle.state = HandleState::Queued;
-                ch.flush_quene.push(handle_index);
-                ch.wake_write_executer();
-            }
-            HandleState::Writing {
-                requeued: requeued @ false,
-            } => {
-                *requeued = true;
-                ch.flush_quene.push(handle_index);
-                ch.wake_write_executer();
-            }
-            HandleState::Queued
-            | HandleState::Writing { requeued: true }
-            | HandleState::Closing(_)
-            | HandleState::Aborted
-            | HandleState::Failed(_)
-            | HandleState::Poisoned => {}
-        }
+    let flush_triggered = handle.total_len >= ch.suggest_flush_size
+        || handle.vector_iobuf.len() >= MAX_IOV_BUFFERS_PER_BATCH;
+    if !flush_triggered {
+        return Ok(PushHint::Continue);
     }
-    Ok(())
+
+    let mut just_enqueued = false;
+    match &mut handle.state {
+        HandleState::Idle => {
+            handle.state = HandleState::Queued;
+            ch.flush_quene.push(handle_index);
+            ch.wake_write_executer();
+            just_enqueued = true;
+        }
+        HandleState::Writing {
+            requeued: requeued @ false,
+        } => {
+            *requeued = true;
+            ch.flush_quene.push(handle_index);
+            ch.wake_write_executer();
+            just_enqueued = true;
+        }
+        HandleState::Queued
+        | HandleState::Writing { requeued: true }
+        | HandleState::Closing(_)
+        | HandleState::Aborted
+        | HandleState::Failed(_)
+        | HandleState::Poisoned => {}
+    }
+
+    let high_bytes = ch.suggest_flush_size.saturating_mul(2);
+    let high_bufs = MAX_IOV_BUFFERS_PER_BATCH.saturating_mul(2);
+    if (handle.total_len >= high_bytes || handle.vector_iobuf.len() >= high_bufs)
+        && matches!(
+            handle.state,
+            HandleState::Queued | HandleState::Writing { .. }
+        )
+    {
+        ch.wake_write_executer();
+        return Ok(PushHint::Backpressure);
+    }
+
+    if just_enqueued {
+        Ok(PushHint::Yield)
+    } else {
+        Ok(PushHint::Continue)
+    }
 }
 
 /// 将缓冲区列表按 [`MAX_IOV_BUFFERS_PER_BATCH`] 分批执行定位向量化落盘，并在每批完成或失败后立即归还 [`MemPool`]。
@@ -655,6 +714,40 @@ impl<'a> WriteHandleGuard<'a> {
         self.handle_index
     }
 
+    /// 推入缓冲区并在达到刷盘/背压阈值时协作让出或等待后台写入协程取走批次，
+    /// 保持「网络读 + Direct I/O 落盘」双缓冲并行流水线并限制峰值内存页膨胀。
+    pub(crate) async fn push_buf(&self, buf: impl Into<WriteBuf>) -> io::Result<()> {
+        // SAFETY: 单线程同步推入缓冲并立即释放 `UnsafeCell` 借用。
+        let hint = unsafe {
+            push_buffer_with_hint(
+                &self.writer.handles,
+                &self.writer.channel,
+                self.mem_pool,
+                self.handle_index,
+                buf,
+            )?
+        };
+        match hint {
+            PushHint::Continue => Ok(()),
+            PushHint::Yield => {
+                crate::utils::future::yield_now().await;
+                Ok(())
+            }
+            PushHint::Backpressure => {
+                // SAFETY: 单线程协程等待后台写入协程消费本句柄积压批次，不跨 `.await` 持有借用。
+                unsafe {
+                    wait_for_write_backpressure(
+                        &self.writer.handles,
+                        &self.writer.channel,
+                        self.handle_index,
+                    )
+                    .await;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// 等待在途写入完成，刷出全部尾块并安全释放句柄。
     pub(crate) async fn flush_and_close(mut self) -> io::Result<()> {
         // 先等待在途写入完成并从 Slab 移除句柄；若等待期间被外部取消，
@@ -717,6 +810,63 @@ impl Drop for WriteHandleGuard<'_> {
             }
         }
     }
+}
+
+/// 等待后台写入协程消费当前句柄超额积压的待写批次（取消安全：不修改 `HandleState`）。
+///
+/// # Safety
+/// 调用方必须保证在单线程 `compio` 协程中调用，且无其他跨 `.await` 借用。
+async unsafe fn wait_for_write_backpressure(
+    handles: &UnsafeCell<HandleClient>,
+    channel: &UnsafeCell<WriteChannel>,
+    handle_index: HandleIndex,
+) {
+    std::future::poll_fn(|cx| {
+        // SAFETY: 单线程同步检查积压量并登记背压唤醒器，闭包返回前释放借用。
+        let hc = unsafe { &mut *handles.get() };
+        let ch = unsafe { &mut *channel.get() };
+        let Some(handle) = hc.handlers.get_mut(handle_index) else {
+            return Poll::Ready(());
+        };
+        let high_bytes = ch.suggest_flush_size.saturating_mul(2);
+        let high_bufs = MAX_IOV_BUFFERS_PER_BATCH.saturating_mul(2);
+        let overloaded = handle.total_len >= high_bytes || handle.vector_iobuf.len() >= high_bufs;
+        if !overloaded {
+            handle.backpressure_waker = None;
+            return Poll::Ready(());
+        }
+        match &mut handle.state {
+            HandleState::Queued | HandleState::Writing { requeued: true } => {
+                handle.backpressure_waker = Some(cx.waker().clone());
+                ch.wake_write_executer();
+                Poll::Pending
+            }
+            HandleState::Writing {
+                requeued: requeued @ false,
+            } => {
+                *requeued = true;
+                ch.flush_quene.push(handle_index);
+                handle.backpressure_waker = Some(cx.waker().clone());
+                ch.wake_write_executer();
+                Poll::Pending
+            }
+            HandleState::Idle => {
+                handle.state = HandleState::Queued;
+                ch.flush_quene.push(handle_index);
+                handle.backpressure_waker = Some(cx.waker().clone());
+                ch.wake_write_executer();
+                Poll::Pending
+            }
+            HandleState::Closing(_)
+            | HandleState::Aborted
+            | HandleState::Failed(_)
+            | HandleState::Poisoned => {
+                handle.backpressure_waker = None;
+                Poll::Ready(())
+            }
+        }
+    })
+    .await;
 }
 
 /// 等待后台在途写入完成，并从 `Slab<WriteHandle>` 中同步移除该句柄。

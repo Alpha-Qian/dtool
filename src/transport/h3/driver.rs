@@ -9,9 +9,10 @@
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -38,6 +39,14 @@ const H3_REQUEST_CANCELLED: u64 = 0x010c;
 
 const MAX_UDP_RECV_SIZE: usize = 65_535;
 const MAX_UDP_SEND_SIZE: usize = 1350;
+/// 单轮驱动最多批量排空的已就绪入站 UDP 数据报数量（显著降低事件循环、定时器重建与 ACK 频次）
+const MAX_UDP_RECV_BATCH: usize = 128;
+/// HTTP/3 QUIC 客户端 UDP 接收缓冲区建议尺寸（4 MiB，防止 Windows 默认 64 KiB 接收缓冲在高速突发下丢包导致拥塞窗口退避）
+#[cfg(windows)]
+const CLIENT_UDP_RECV_BUF_BYTES: i32 = 4 * 1024 * 1024;
+/// HTTP/3 QUIC 客户端 UDP 发送缓冲区建议尺寸（512 KiB）
+#[cfg(windows)]
+const CLIENT_UDP_SEND_BUF_BYTES: i32 = 512 * 1024;
 /// 单条 H3 流应用层未读缓存高水位（达到时暂停 `recv_body`，利用 QUIC 原生流控向对端施加背压）
 const STREAM_HIGH_WATER_MARK: usize = 2 * 1024 * 1024;
 /// 单条 H3 连接本地暂存的空闲 4KB 对齐页数量上限（超出直接释放，避免单连接独占过多内存）
@@ -77,6 +86,8 @@ struct H3StreamSlot {
     buffered_bytes: usize,
     /// 因超过单流缓冲高水位暂缓调用 `recv_body` 的标记
     readable_pending: bool,
+    /// 当前挂起读协程期望的最小可读字节阈值（用于精准唤醒，避免每收 1 个 ~1.2 KiB UDP 包就空唤醒 64 KiB 对齐页消费者）
+    wait_min_bytes: usize,
     waker: Option<Waker>,
 }
 
@@ -131,25 +142,47 @@ impl H3Shared {
         }
     }
 
-    fn replenish_from_mem_pool(&mut self, mem_pool: &UnsafeCell<MemPool>, min_pages: usize) {
+    fn replenish_from_mem_pool(
+        &mut self,
+        mem_pool: &UnsafeCell<MemPool>,
+        min_pages: usize,
+        soft_target: usize,
+    ) {
         let target = self.page_size;
-        let matching = self
+        let mut matching = self
             .free_pages
             .iter()
             .filter(|p| p.capacity() == target)
             .count();
-        if matching >= min_pages {
+        let soft_cap = soft_target.min(MAX_LOCAL_FREE_PAGES);
+        let hard_cap = min_pages.min(soft_cap);
+        if matching >= soft_cap {
             return;
         }
-        let need = min_pages - matching;
         // SAFETY: `mem_pool` 与 `H3Shared` 指向不同对象，单线程同步取 4KB 对齐页后立即释放借用。
         let pool = unsafe { &mut *mem_pool.get() };
-        for _ in 0..need {
-            if self.free_pages.len() >= MAX_LOCAL_FREE_PAGES {
-                break;
-            }
+        // 1. 先确保达到硬下限 `hard_cap`（不足时允许新分配）
+        while matching < hard_cap && self.free_pages.len() < MAX_LOCAL_FREE_PAGES {
             self.free_pages.push(pool.aligned_page_with_capacity(target));
+            matching += 1;
         }
+        // 2. 其余目标水位仅零分配转移 `MemPool` 中已有空闲对齐页，兼顾小文件零过度预分配与大文件零逃逸分配
+        while matching < soft_cap && self.free_pages.len() < MAX_LOCAL_FREE_PAGES {
+            let Some(page) = pool.try_pop_aligned_page_with_capacity(target) else {
+                break;
+            };
+            self.free_pages.push(page);
+            matching += 1;
+        }
+    }
+
+    #[inline]
+    fn recommended_soft_free_pages(&self) -> usize {
+        self.slots
+            .len()
+            .max(1)
+            .saturating_mul(8)
+            .clamp(32, MAX_LOCAL_FREE_PAGES)
     }
 
     fn drain_free_pages_into(&mut self, mem_pool: &UnsafeCell<MemPool>) {
@@ -164,12 +197,14 @@ impl H3Shared {
         }
     }
 
-    fn wake_slot(&mut self, slot_id: usize) {
+    fn wake_slot(&mut self, slot_id: usize) -> bool {
         if let Some(slot) = self.slots.get_mut(slot_id)
             && let Some(w) = slot.waker.take()
         {
             w.wake();
+            return true;
         }
+        false
     }
 
     fn wake_all_slots(&mut self) {
@@ -267,7 +302,8 @@ impl H3ClientHandle {
             st.drain_free_pages_into(mem_pool);
             st.page_size = aligned;
         }
-        st.replenish_from_mem_pool(mem_pool, prefill_pages);
+        let soft = st.recommended_soft_free_pages();
+        st.replenish_from_mem_pool(mem_pool, prefill_pages, soft);
     }
 
     /// 将本连接空闲页池中暂存的所有 4KB 地址对齐页归还外部 [`MemPool`]，确保任务结束后零泄漏。
@@ -349,6 +385,7 @@ impl H3ClientHandle {
                 front_offset: 0,
                 buffered_bytes: 0,
                 readable_pending: false,
+                wait_min_bytes: 0,
                 waker: None,
             });
             st.pending_opens.push_back(PendingRequest {
@@ -474,6 +511,7 @@ impl H3ResponseStream {
                             if st.driver_exited {
                                 Poll::Ready(Err(H3Error::ConnectionClosed))
                             } else {
+                                slot.wait_min_bytes = 1;
                                 slot.waker = Some(cx.waker().clone());
                                 Poll::Pending
                             }
@@ -520,7 +558,8 @@ impl H3ResponseStream {
         let res = std::future::poll_fn(|cx| {
             // SAFETY: 单线程同步补充对齐页并零拷贝移交就绪页，返回前立即释放借用。
             let st = unsafe { &mut *shared.get() };
-            st.replenish_from_mem_pool(mem_pool, 4);
+            let soft = st.recommended_soft_free_pages();
+            st.replenish_from_mem_pool(mem_pool, 4, soft);
 
             let driver_exited = st.driver_exited;
             let page_size = st.page_size;
@@ -544,6 +583,7 @@ impl H3ResponseStream {
                         if driver_exited {
                             Poll::Ready(Err(H3Error::ConnectionClosed))
                         } else {
+                            slot.wait_min_bytes = max_bytes.min(page_size).max(1);
                             slot.waker = Some(cx.waker().clone());
                             Poll::Pending
                         }
@@ -559,6 +599,7 @@ impl H3ResponseStream {
                 || slot.readable_pending;
 
             if !ready {
+                slot.wait_min_bytes = max_bytes.min(page_size).max(1);
                 slot.waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -697,6 +738,16 @@ async fn recv_dgram(
     (res, sock, buf)
 }
 
+/// 尝试同步推进已固定的在途 `recv_fut` 一次（仅消费操作系统接收队列中已就绪的 UDP 数据报，
+/// 返回 `None` 时保留 `recv_fut` 在途，绝不取消底层 `recv_from`）。
+async fn try_poll_recv_once<F: Future>(mut fut: Pin<&mut F>) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(out) => Poll::Ready(Some(out)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
 async fn flush_quic_packets(
     sock: &UdpSocket,
     quic_conn: &mut quiche::Connection,
@@ -826,6 +877,41 @@ fn create_boxed_h3_connection(
     Ok(Box::new(h3_conn))
 }
 
+/// 为 QUIC 客户端 UDP 套接字尽力调大操作系统收发缓冲，减少高速突发下的内核队列丢包（失败静默忽略）。
+fn tune_udp_socket_buffers(sock: &UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, SOCKET, setsockopt,
+        };
+        let raw = sock.as_raw_socket() as SOCKET;
+        let rcv = CLIENT_UDP_RECV_BUF_BYTES;
+        let snd = CLIENT_UDP_SEND_BUF_BYTES;
+        // SAFETY: `raw` 为当前存活 `UdpSocket` 的合法 Windows 套接字句柄，`rcv`/`snd` 为有效 `i32` 指针。
+        unsafe {
+            let _ = setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&rcv as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            );
+            let _ = setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&snd as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sock;
+    }
+}
+
 async fn connect_h3_single(
     peer_addr: SocketAddr,
     sni_name: Option<&str>,
@@ -840,6 +926,7 @@ async fn connect_h3_single(
     let sock = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| H3Error::Io(e.to_string()))?;
+    tune_udp_socket_buffers(&sock);
     let local_addr = sock.local_addr().map_err(|e| H3Error::Io(e.to_string()))?;
 
     let mut quic_conn = create_boxed_quic_connection(
@@ -1001,18 +1088,31 @@ pub async fn drive_h3_connection(init: H3DriverInit) {
     let mut recv_fut = pin!(recv_dgram(sock.clone(), Vec::with_capacity(MAX_UDP_RECV_SIZE)));
 
     loop {
+        // 0. 推进已到期的 QUIC 定时器（防止高吞吐连续批量收包时遗漏延迟 ACK / PTO 超时）
+        if quic_conn.timeout() == Some(Duration::ZERO) {
+            quic_conn.on_timeout();
+            // SAFETY: 单线程同步更新阻塞标记。
+            unsafe { (&mut *shared.get()).pending_opens_blocked = false };
+        }
+
         // 1. 同步消费应用层提交的取消命令与新请求命令
         process_client_commands(&shared, &mut quic_conn, &mut h3_conn);
 
         // 2 & 3. 先排空因背压高水位暂停的流，再轮询 HTTP/3 事件，循环直至两者均无进展，
         // 避免排空当前 DATA 帧后滞留在 quic_conn 内的后续 DATA / Finished 事件未被及时消费而挂死
+        let mut woke_any_stream = false;
         loop {
-            let drained = drain_pending_readable_streams(&shared, &mut quic_conn, &mut h3_conn);
-            if let Err(e) = poll_h3_events(&shared, &mut quic_conn, &mut h3_conn) {
-                let _ = flush_quic_packets(&sock, &mut quic_conn, &mut out_buf).await;
-                // SAFETY: 单线程同步标记连接错误并唤醒所有流。
-                unsafe { (&mut *shared.get()).fail_all_active(e) };
-                return;
+            let (drained, w1) =
+                drain_pending_readable_streams(&shared, &mut quic_conn, &mut h3_conn);
+            woke_any_stream |= w1;
+            match poll_h3_events(&shared, &mut quic_conn, &mut h3_conn) {
+                Ok(w2) => woke_any_stream |= w2,
+                Err(e) => {
+                    let _ = flush_quic_packets(&sock, &mut quic_conn, &mut out_buf).await;
+                    // SAFETY: 单线程同步标记连接错误并唤醒所有流。
+                    unsafe { (&mut *shared.get()).fail_all_active(e) };
+                    return;
+                }
             }
             if !drained {
                 break;
@@ -1035,10 +1135,16 @@ pub async fn drive_h3_connection(init: H3DriverInit) {
         }
 
         // 6. 检查是否收到优雅关闭或 GOAWAY 且所有活跃流已完成，或底层 QUIC 连接已关闭
-        let should_exit = {
-            // SAFETY: 单线程同步读取关闭状态。
+        let (should_exit, low_free_pages) = {
+            // SAFETY: 单线程同步读取关闭状态与空闲页水位。
             let st = unsafe { &*shared.get() };
-            (st.shutdown || st.goaway_received) && st.slots.is_empty()
+            let exit = (st.shutdown || st.goaway_received) && st.slots.is_empty();
+            let low = st.free_pages.len() <= 4
+                && st
+                    .slots
+                    .iter()
+                    .any(|(_, s)| s.data_queue.front().is_some_and(PinData::is_full));
+            (exit, low)
         };
         if should_exit {
             let _ = quic_conn.close(true, H3_NO_ERROR, b"done");
@@ -1057,7 +1163,64 @@ pub async fn drive_h3_connection(init: H3DriverInit) {
             return;
         }
 
-        // 7. 等待 UDP 包到达、应用层新命令/水位回落或 QUIC 定时器到期（绝不取消 `recv_fut`！）
+        // 7. 若本轮已唤醒消费者（产生满 64 KiB 对齐页 / 响应头 / 流结束）或本地空闲页见底，
+        //    协作让出一次调度给下游消费协程与集中写入协程，及时消费对齐页并从 MemPool 补页，
+        //    避免 Windows IOCP 同步收包霸占主线程触发大量 PinData::new_zeroed 逃逸分配。
+        if woke_any_stream || low_free_pages {
+            crate::utils::future::yield_now().await;
+            let has_app_work = {
+                // SAFETY: 单线程同步检查让出期间消费者是否提交了新命令、高水位排空或关闭信号。
+                let st = unsafe { &*shared.get() };
+                (!st.pending_opens.is_empty() && !st.pending_opens_blocked)
+                    || !st.pending_cancels.is_empty()
+                    || ((st.shutdown || st.goaway_received) && st.slots.is_empty())
+                    || st.slots.iter().any(|(_, s)| {
+                        s.readable_pending && s.buffered_bytes <= STREAM_HIGH_WATER_MARK / 2
+                    })
+            };
+            if has_app_work {
+                continue;
+            }
+        }
+
+        // 8. 先尝试非阻塞批量排空已就绪的入站 UDP 数据报（最多 MAX_UDP_RECV_BATCH 个），
+        //    保持 `recv_fut` 持久化不取消，且在队列有包时完全避免构造 `compio::time::sleep` 定时器。
+        let mut recvd_batch = 0usize;
+        while recvd_batch < MAX_UDP_RECV_BATCH {
+            let Some((res, s, mut buf)) = try_poll_recv_once(recv_fut.as_mut()).await else {
+                break;
+            };
+            match res {
+                Ok((n, from)) => {
+                    if from == peer_addr {
+                        let recv_info = quiche::RecvInfo {
+                            from,
+                            to: local_addr,
+                        };
+                        // RFC 9000 §5.2：丢弃损坏/未认证数据报，不断开健康连接
+                        let _ = quic_conn.recv(&mut buf[..n], recv_info);
+                        // SAFETY: 单线程同步更新阻塞标记。
+                        unsafe { (&mut *shared.get()).pending_opens_blocked = false };
+                    }
+                    recv_fut.set(recv_dgram(s, buf));
+                    recvd_batch += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    recv_fut.set(recv_dgram(s, buf));
+                    recvd_batch += 1;
+                }
+                Err(e) => {
+                    // SAFETY: 单线程同步报错退出。
+                    unsafe { (&mut *shared.get()).fail_all_active(H3Error::Io(e.to_string())) };
+                    return;
+                }
+            }
+        }
+        if recvd_batch > 0 {
+            continue;
+        }
+
+        // 9. 操作系统接收队列暂时排空：挂起等待 UDP 包到达、应用层新命令/水位回落或 QUIC 定时器到期（绝不取消 `recv_fut`！）
         let timer = quic_conn.timeout();
         let wait_fut = pin!(wait_h3_wakeup_or_timeout(&shared, timer));
         match select(recv_fut.as_mut(), wait_fut).await {
@@ -1075,6 +1238,38 @@ pub async fn drive_h3_connection(init: H3DriverInit) {
                         unsafe { (&mut *shared.get()).pending_opens_blocked = false };
                     }
                     recv_fut.set(recv_dgram(s, buf));
+                    // 收到首包后顺带同步排空同一突发中其余已到达的 UDP 包，合并 ACK 与 H3 事件轮询
+                    for _ in 1..MAX_UDP_RECV_BATCH {
+                        let Some((res2, s2, mut buf2)) =
+                            try_poll_recv_once(recv_fut.as_mut()).await
+                        else {
+                            break;
+                        };
+                        match res2 {
+                            Ok((n2, from2)) => {
+                                if from2 == peer_addr {
+                                    let recv_info = quiche::RecvInfo {
+                                        from: from2,
+                                        to: local_addr,
+                                    };
+                                    let _ = quic_conn.recv(&mut buf2[..n2], recv_info);
+                                    // SAFETY: 单线程同步更新阻塞标记。
+                                    unsafe { (&mut *shared.get()).pending_opens_blocked = false };
+                                }
+                                recv_fut.set(recv_dgram(s2, buf2));
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                                recv_fut.set(recv_dgram(s2, buf2));
+                            }
+                            Err(e) => {
+                                // SAFETY: 单线程同步报错退出。
+                                unsafe {
+                                    (&mut *shared.get()).fail_all_active(H3Error::Io(e.to_string()))
+                                };
+                                return;
+                            }
+                        }
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
                     // Windows 上可能出现零星 ICMP Port Unreachable，若连接仍活跃继续接收，由 QUIC 超时判定死活
@@ -1160,14 +1355,16 @@ fn poll_h3_events(
     shared: &UnsafeCell<H3Shared>,
     quic_conn: &mut quiche::Connection,
     h3_conn: &mut quiche::h3::Connection,
-) -> Result<(), H3Error> {
+) -> Result<bool, H3Error> {
+    let mut woke_any = false;
     loop {
         match h3_conn.poll(quic_conn) {
             Ok((stream_id, quiche::h3::Event::Headers { list, .. })) => {
-                handle_h3_headers(shared, stream_id, list);
+                woke_any |= handle_h3_headers(shared, stream_id, list);
             }
             Ok((stream_id, quiche::h3::Event::Data)) => {
-                drain_single_stream_body(shared, quic_conn, h3_conn, stream_id);
+                let (_, woke) = drain_single_stream_body(shared, quic_conn, h3_conn, stream_id);
+                woke_any |= woke;
             }
             Ok((stream_id, quiche::h3::Event::Finished)) => {
                 // SAFETY: 单线程同步更新流完成状态并唤醒读取协程（绝不覆盖既有的 Failed 状态）。
@@ -1188,7 +1385,7 @@ fn poll_h3_events(
                         }
                         slot.readable_pending = false;
                     }
-                    st.wake_slot(slot_id);
+                    woke_any |= st.wake_slot(slot_id);
                 }
             }
             Ok((stream_id, quiche::h3::Event::Reset(err_code))) => {
@@ -1203,7 +1400,7 @@ fn poll_h3_events(
                         });
                         slot.readable_pending = false;
                     }
-                    st.wake_slot(slot_id);
+                    woke_any |= st.wake_slot(slot_id);
                 }
             }
             Ok((goaway_id, quiche::h3::Event::GoAway)) => {
@@ -1219,6 +1416,7 @@ fn poll_h3_events(
                         slot.state = StreamState::Failed(H3Error::GoAway);
                         if let Some(w) = slot.waker.take() {
                             w.wake();
+                            woke_any = true;
                         }
                     }
                 }
@@ -1238,12 +1436,13 @@ fn poll_h3_events(
                         slot.readable_pending = false;
                         if let Some(w) = slot.waker.take() {
                             w.wake();
+                            woke_any = true;
                         }
                     }
                 }
             }
             Ok((_, quiche::h3::Event::PriorityUpdate)) => {}
-            Err(quiche::h3::Error::Done) => return Ok(()),
+            Err(quiche::h3::Error::Done) => return Ok(woke_any),
             Err(e) => return Err(H3Error::Protocol(format!("{e:?}"))),
         }
     }
@@ -1253,19 +1452,19 @@ fn handle_h3_headers(
     shared: &UnsafeCell<H3Shared>,
     stream_id: u64,
     list: Vec<quiche::h3::Header>,
-) {
+) -> bool {
     // SAFETY: 单线程同步解析响应头并唤醒对应流。
     let st = unsafe { &mut *shared.get() };
     let Some(&slot_id) = st.stream_to_slot.get(&stream_id) else {
-        return;
+        return false;
     };
     let Some(slot) = st.slots.get_mut(slot_id) else {
-        return;
+        return false;
     };
 
     // 若已收过最终响应头，后续 HEADERS 帧为 Trailers，忽略即可
     if !matches!(slot.state, StreamState::AwaitingHeaders { .. }) {
-        return;
+        return false;
     }
 
     let mut status: Option<u16> = None;
@@ -1288,13 +1487,12 @@ fn handle_h3_headers(
 
     let Some(code) = status else {
         slot.state = StreamState::Failed(H3Error::Protocol("HTTP/3 响应缺少 :status 伪头".into()));
-        st.wake_slot(slot_id);
-        return;
+        return st.wake_slot(slot_id);
     };
 
     // RFC 9114 §4.1：跳过 1xx 临时响应头，等待最终响应头
     if (100..200).contains(&code) && code != 101 {
-        return;
+        return false;
     }
 
     slot.response_head = Some(H3ResponseHead {
@@ -1302,7 +1500,31 @@ fn handle_h3_headers(
         headers,
     });
     slot.state = StreamState::Streaming { stream_id };
-    st.wake_slot(slot_id);
+    st.wake_slot(slot_id)
+}
+
+#[inline]
+fn should_wake_slot_for_body(slot: &H3StreamSlot) -> bool {
+    if slot.waker.is_none() {
+        return false;
+    }
+    if matches!(
+        slot.state,
+        StreamState::RemoteFinished { .. } | StreamState::Failed(_)
+    ) || slot.readable_pending
+        || slot.data_queue.len() > 1
+    {
+        return true;
+    }
+    let Some(front) = slot.data_queue.front() else {
+        return false;
+    };
+    if front.is_full() {
+        return true;
+    }
+    let front_avail = front.len().saturating_sub(slot.front_offset);
+    let min_bytes = slot.wait_min_bytes.max(1);
+    front_avail >= min_bytes
 }
 
 fn drain_single_stream_body(
@@ -1310,13 +1532,13 @@ fn drain_single_stream_body(
     quic_conn: &mut quiche::Connection,
     h3_conn: &mut quiche::h3::Connection,
     stream_id: u64,
-) -> bool {
+) -> (bool, bool) {
     // SAFETY: 纯同步函数，无 `.await`。
     let st = unsafe { &mut *shared.get() };
     let Some(&slot_id) = st.stream_to_slot.get(&stream_id) else {
         // 已取消流：发送 STOP_SENDING 停止接收
         let _ = quic_conn.stream_shutdown(stream_id, quiche::Shutdown::Read, H3_REQUEST_CANCELLED);
-        return false;
+        return (false, false);
     };
 
     let mut received_any = false;
@@ -1413,17 +1635,24 @@ fn drain_single_stream_body(
         }
     }
 
-    if received_any {
-        st.wake_slot(slot_id);
-    }
-    received_any || cleared_pending
+    let woke = if received_any
+        && st
+            .slots
+            .get(slot_id)
+            .is_some_and(should_wake_slot_for_body)
+    {
+        st.wake_slot(slot_id)
+    } else {
+        false
+    };
+    (received_any || cleared_pending, woke)
 }
 
 fn drain_pending_readable_streams(
     shared: &UnsafeCell<H3Shared>,
     quic_conn: &mut quiche::Connection,
     h3_conn: &mut quiche::h3::Connection,
-) -> bool {
+) -> (bool, bool) {
     let stream_ids: SmallVec<[u64; 8]> = {
         // SAFETY: 单线程同步收集需要继续排空的流 ID（栈上 SmallVec，零堆分配）。
         let st = unsafe { &*shared.get() };
@@ -1444,12 +1673,13 @@ fn drain_pending_readable_streams(
     };
 
     let mut progressed = false;
+    let mut woke_any = false;
     for sid in stream_ids {
-        if drain_single_stream_body(shared, quic_conn, h3_conn, sid) {
-            progressed = true;
-        }
+        let (p, w) = drain_single_stream_body(shared, quic_conn, h3_conn, sid);
+        progressed |= p;
+        woke_any |= w;
     }
-    progressed
+    (progressed, woke_any)
 }
 
 #[cfg(test)]
@@ -1725,5 +1955,79 @@ mod tests {
                 "归还后 MemPool 应回收全部 4KB 对齐页"
             );
         }
+    }
+
+    #[test]
+    fn h3_tiered_replenish_and_precise_wakeup_avoid_over_alloc_and_spurious_wakes() {
+        let mem_pool = UnsafeCell::new(MemPool::new_with_capacity(0, 8192));
+        let shared = Rc::new(UnsafeCell::new(H3Shared {
+            slots: Slab::new(),
+            next_generation: 1,
+            stream_to_slot: HashMap::new(),
+            pending_opens: VecDeque::new(),
+            pending_opens_blocked: false,
+            pending_cancels: Vec::new(),
+            peer_streams_left_bidi: 4,
+            page_size: 8192,
+            free_pages: Vec::new(),
+            goaway_received: false,
+            shutdown: false,
+            driver_exited: false,
+            fatal_error: None,
+            driver_waker: None,
+        }));
+
+        // 1. 当 MemPool 为空时，tiered replenish 只硬分配到 hard_min(4)，绝不盲目分配到 soft_target(32)
+        unsafe {
+            let st = &mut *shared.get();
+            st.replenish_from_mem_pool(&mem_pool, 4, 32);
+            assert_eq!(st.free_pages.len(), 4);
+        }
+
+        // 2. 向 MemPool 归还 10 个既有空闲页后，tiered replenish 应零分配转移至 14 个（<= soft_target）
+        unsafe {
+            let pool = &mut *mem_pool.get();
+            for _ in 0..10 {
+                pool.recycle_aligned_page(PinData::new_zeroed(8192));
+            }
+            let st = &mut *shared.get();
+            st.replenish_from_mem_pool(&mem_pool, 4, 32);
+            assert_eq!(st.free_pages.len(), 14);
+            assert_eq!((&*mem_pool.get()).aligned_idle_count(), 0);
+        }
+
+        // 3. 精准唤醒：等待 8192B 整页时，仅收到 1200B 不应触发唤醒；写满 8192B 后立即触发唤醒
+        let mut p = PinData::new_zeroed(8192);
+        assert!(p.try_extend_from_slice(&[0xAAu8; 1200]));
+        let mut slot = H3StreamSlot {
+            generation: 1,
+            state: StreamState::Streaming { stream_id: 0 },
+            response_head: None,
+            data_queue: VecDeque::from([p]),
+            front_offset: 0,
+            buffered_bytes: 1200,
+            readable_pending: false,
+            wait_min_bytes: 8192,
+            waker: Some(Waker::noop().clone()),
+        };
+        assert!(
+            !should_wake_slot_for_body(&slot),
+            "1200B 未满足 8192B 整页需求，不应空唤醒消费者"
+        );
+
+        // read_into_buf 场景（wait_min_bytes = 1）应立即触发唤醒
+        slot.wait_min_bytes = 1;
+        assert!(should_wake_slot_for_body(&slot));
+
+        // 切回 8192B 并填满后应立即触发唤醒
+        slot.wait_min_bytes = 8192;
+        assert!(
+            slot.data_queue
+                .front_mut()
+                .unwrap()
+                .try_extend_from_slice(&[0xBBu8; 8192 - 1200])
+        );
+        slot.buffered_bytes = 8192;
+        assert!(should_wake_slot_for_body(&slot));
     }
 }

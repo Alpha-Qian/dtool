@@ -51,16 +51,21 @@ impl H2Shared {
         }
     }
 
-    fn wake_stream(&mut self, stream_id: u32) {
+    fn wake_stream(&mut self, stream_id: u32) -> bool {
         if let Some(w) = self.stream_wakers.remove(&stream_id) {
             w.wake();
+            return true;
         }
+        false
     }
 
-    fn wake_all_streams(&mut self) {
+    fn wake_all_streams(&mut self) -> bool {
+        let mut any = false;
         for (_, w) in self.stream_wakers.drain() {
             w.wake();
+            any = true;
         }
+        any
     }
 
     fn register_slot_waiter(&mut self, waker: &Waker) {
@@ -75,13 +80,15 @@ impl H2Shared {
         }
     }
 
-    fn apply_wakes(&mut self, wakes: &[ProtoWake]) {
+    fn apply_wakes(&mut self, wakes: &[ProtoWake]) -> bool {
+        let mut woke_any = false;
         for &w in wakes {
             match w {
-                ProtoWake::Stream(sid) => self.wake_stream(sid),
-                ProtoWake::AllStreams => self.wake_all_streams(),
+                ProtoWake::Stream(sid) => woke_any |= self.wake_stream(sid),
+                ProtoWake::AllStreams => woke_any |= self.wake_all_streams(),
             }
         }
+        woke_any
     }
 }
 
@@ -584,10 +591,19 @@ where
                     // 立即重置下一次读，避免下轮挂起漏收
                     rx_fut.set(read_net_chunk(rx_back, net_buf));
 
-                    if let Err(e) = feed_res {
-                        let _ = flush_h2_tx(&mut tx, &mut tls, &shared).await;
-                        finish_driver_with_error(&shared, e);
-                        return;
+                    match feed_res {
+                        Ok(should_yield) => {
+                            // 若本轮已唤醒流消费者（产出满 64 KiB 对齐页 / 响应头 / END_STREAM）或本地空闲页见底，
+                            // 协作让出一次给下载消费协程与集中写入协程，及时消费对齐页、从 MemPool 补页并合并 WINDOW_UPDATE
+                            if should_yield {
+                                crate::utils::future::yield_now().await;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = flush_h2_tx(&mut tx, &mut tls, &shared).await;
+                            finish_driver_with_error(&shared, e);
+                            return;
+                        }
                     }
                 }
                 Err(e) => {
@@ -607,7 +623,7 @@ where
 fn drain_tls_into_proto(
     codec: &mut TlsCodec,
     shared: &UnsafeCell<H2Shared>,
-) -> Result<(), H2Error> {
+) -> Result<bool, H2Error> {
     // SAFETY: 单线程同步解密并驱动 H2Proto，块结束即释放借用。
     let st = unsafe { &mut *shared.get() };
     let prev_can_open = st.proto.can_open_stream();
@@ -624,8 +640,9 @@ fn drain_tls_into_proto(
         }
     });
     // 即使随后遇到 EOF（如服务端末帧携带 END_STREAM 并紧接 TLS close_notify），也须先唤醒已就绪的流
+    let mut should_yield = false;
     if res.is_ok() {
-        st.apply_wakes(&wakes);
+        should_yield = st.apply_wakes(&wakes) || st.proto.should_yield_for_free_pages();
         if st.proto.can_open_stream() != prev_can_open
             || st.proto.is_closed_or_draining() != prev_draining
         {
@@ -637,20 +654,21 @@ fn drain_tls_into_proto(
 
     match res {
         Ok(true) => Err(H2Error::ConnectionClosed),
-        Ok(false) => Ok(()),
+        Ok(false) => Ok(should_yield),
         Err(e) => Err(e),
     }
 }
 
-fn feed_plaintext_to_proto(shared: &UnsafeCell<H2Shared>, bytes: &[u8]) -> Result<(), H2Error> {
+fn feed_plaintext_to_proto(shared: &UnsafeCell<H2Shared>, bytes: &[u8]) -> Result<bool, H2Error> {
     // SAFETY: 单线程同步喂入明文字节至 H2Proto 并复用 `wakes_scratch` 唤醒受影响的响应流，块结束即释放借用。
     let st = unsafe { &mut *shared.get() };
     let prev_can_open = st.proto.can_open_stream();
     let prev_draining = st.proto.is_closed_or_draining();
     let mut wakes = std::mem::take(&mut st.wakes_scratch);
     let res = st.proto.receive_bytes_into(bytes, &mut wakes);
+    let mut should_yield = false;
     if res.is_ok() {
-        st.apply_wakes(&wakes);
+        should_yield = st.apply_wakes(&wakes) || st.proto.should_yield_for_free_pages();
         if st.proto.can_open_stream() != prev_can_open
             || st.proto.is_closed_or_draining() != prev_draining
         {
@@ -659,7 +677,7 @@ fn feed_plaintext_to_proto(shared: &UnsafeCell<H2Shared>, bytes: &[u8]) -> Resul
     }
     wakes.clear();
     st.wakes_scratch = wakes;
-    res
+    res.map(|()| should_yield)
 }
 
 fn finish_driver_with_error(shared: &UnsafeCell<H2Shared>, err: H2Error) {

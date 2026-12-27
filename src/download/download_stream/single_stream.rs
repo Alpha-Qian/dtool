@@ -120,7 +120,6 @@ where
         task_id,
         start_pos,
     );
-    let handle_index = handle_guard.index();
     let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
 
     let mut first_align_remain: usize = if !start_pos.is_multiple_of(ALIGN) {
@@ -184,15 +183,7 @@ where
             }
         };
 
-        if let Err(e) = unsafe {
-            push_buffer_and_maybe_wake(
-                &rt.client.writer.handles,
-                &rt.client.writer.channel,
-                &rt.client.mem_pool,
-                handle_index,
-                WriteBuf::Aligned(page),
-            )
-        } {
+        if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(page)).await {
             let (_r, leftover) = decoder.into_parts();
             // SAFETY: 归还残余缓冲。
             unsafe { (&mut *rt.client.mem_pool.get()).recycle_buffer(leftover) };
@@ -228,7 +219,6 @@ where
         task_id,
         start_pos,
     );
-    let handle_index = handle_guard.index();
     let buf_size = align_up_4k(rt.config.buffer_size.max(ALIGN as usize));
 
     match body {
@@ -274,7 +264,7 @@ where
                             &rt.client.writer.handles,
                             &rt.client.writer.channel,
                             &rt.client.mem_pool,
-                            handle_index,
+                            handle_guard.index(),
                             WriteBuf::Aligned(to_push),
                         )
                     } {
@@ -322,15 +312,7 @@ where
                     };
                     to_push.truncate(align_target);
                     let n = to_push.len() as u64;
-                    if let Err(e) = unsafe {
-                        push_buffer_and_maybe_wake(
-                            &rt.client.writer.handles,
-                            &rt.client.writer.channel,
-                            &rt.client.mem_pool,
-                            handle_index,
-                            WriteBuf::Aligned(to_push),
-                        )
-                    } {
+                    if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(to_push)).await {
                         if let Some(c) = carry {
                             // SAFETY: 归还临时 4KB 对齐页。
                             unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(c) };
@@ -348,15 +330,7 @@ where
                 if work_buf.as_ref().is_some_and(PinData::is_full) {
                     let to_push = work_buf.take().expect("work_buf 非空");
                     let n = to_push.len() as u64;
-                    if let Err(e) = unsafe {
-                        push_buffer_and_maybe_wake(
-                            &rt.client.writer.handles,
-                            &rt.client.writer.channel,
-                            &rt.client.mem_pool,
-                            handle_index,
-                            WriteBuf::Aligned(to_push),
-                        )
-                    } {
+                    if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(to_push)).await {
                         handle_guard.abort_and_close().await;
                         return Err(DownloadError::Io(e));
                     }
@@ -405,15 +379,7 @@ where
             if let Some(wb) = work_buf {
                 if !wb.is_empty() {
                     let n = wb.len() as u64;
-                    if let Err(e) = unsafe {
-                        push_buffer_and_maybe_wake(
-                            &rt.client.writer.handles,
-                            &rt.client.writer.channel,
-                            &rt.client.mem_pool,
-                            handle_index,
-                            WriteBuf::Aligned(wb),
-                        )
-                    } {
+                    if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(wb)).await {
                         handle_guard.abort_and_close().await;
                         return Err(DownloadError::Io(e));
                     }
@@ -451,7 +417,6 @@ where
     P: ProgressHook,
     S: AlignedPageStream,
 {
-    let handle_index = handle_guard.index();
     let mut total_written = 0u64;
 
     loop {
@@ -481,18 +446,10 @@ where
         };
 
         let n = page.len() as u64;
-        if let Err(e) = unsafe {
-            push_buffer_and_maybe_wake(
-                &rt.client.writer.handles,
-                &rt.client.writer.channel,
-                &rt.client.mem_pool,
-                handle_index,
-                WriteBuf::Aligned(page),
-            )
-        } {
+        if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(page)).await {
             drop(page_stream);
             handle_guard.abort_and_close().await;
-            return Err(DownloadError::Io(e));
+            return Err(e.into());
         }
         total_written += n;
         report_direct_progress(rt, start_pos + total_written, None, 1);

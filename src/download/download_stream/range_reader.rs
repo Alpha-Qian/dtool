@@ -164,7 +164,6 @@ where
         task_id,
         start_pos,
     );
-    let handle_index = handle_guard.index();
     let mut advanced_bytes: u64 = 0;
 
     let loop_res: Result<(), DownloadError> = loop {
@@ -229,15 +228,7 @@ where
             break Ok(());
         }
 
-        if let Err(e) = unsafe {
-            push_buffer_and_maybe_wake(
-                &rt.client.writer.handles,
-                &rt.client.writer.channel,
-                &rt.client.mem_pool,
-                handle_index,
-                WriteBuf::Aligned(page),
-            )
-        } {
+        if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(page)).await {
             break Err(DownloadError::Io(e));
         }
 
@@ -468,15 +459,7 @@ where
             };
             advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    WriteBuf::Aligned(push_buf),
-                )
-            } {
+            if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(push_buf)).await {
                 break Err(DownloadError::Io(e));
             }
             if accepted > 0 {
@@ -511,15 +494,7 @@ where
             };
             advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    WriteBuf::Aligned(push_buf),
-                )
-            } {
+            if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(push_buf)).await {
                 // SAFETY: 归还临时 4KB 对齐页。
                 unsafe { (&mut *rt.client.mem_pool.get()).recycle_aligned_page(carry_buf) };
                 break Err(DownloadError::Io(e));
@@ -565,15 +540,7 @@ where
             };
             advanced_bytes = advanced_bytes.saturating_add(accepted);
             push_buf.truncate(accepted as usize);
-            if let Err(e) = unsafe {
-                push_buffer_and_maybe_wake(
-                    &rt.client.writer.handles,
-                    &rt.client.writer.channel,
-                    &rt.client.mem_pool,
-                    handle_index,
-                    WriteBuf::Aligned(push_buf),
-                )
-            } {
+            if let Err(e) = handle_guard.push_buf(WriteBuf::Aligned(push_buf)).await {
                 break Err(DownloadError::Io(e));
             }
             if accepted > 0 {
