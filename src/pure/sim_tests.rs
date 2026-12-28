@@ -1,0 +1,1182 @@
+//! 纯内存确定性仿真器与端到端测试套件。
+//!
+//! 零磁盘 I/O、零真实网络、零异步运行时、零 `sleep`：
+//! 通过实现一个小型纯内存 [`Effect`] 解释器，在单线程同步循环中驱动 [`DownloadEngine`]
+//! 与 [`WriterScheduler`]，以 100% 确定性验证所有正常与边界场景。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use http::Uri;
+
+use crate::download::interface::DownloadProgress;
+use crate::download::result::{ConnectionMode, DownloadReport};
+use crate::headers_dsl::HeaderPlan;
+use crate::headers_dsl::dsl::custom;
+use crate::pure::config::{OutputTarget, PureDownloadConfig};
+use crate::pure::effect::{
+    ChunkId, ChunkMeta, Effect, Event, FileId, FsEffect, FsEvent, HookEffect, NetEffect, NetEvent,
+    OpenedFile, RequestId, ResponseHeadEvent, StreamId, TimerEffect, TimerEvent, TimerId,
+    TimerKind, WriteEffect, WriteEvent, WriteHandleId,
+};
+use crate::pure::engine::{DownloadEngine, EnginePhase};
+use crate::pure::error::{PureError, PureIoError, PureTaskFailure};
+use crate::pure::resume::part_file_path;
+use crate::pure::writer::{PushOutcome, QueuedChunk, WriterEffect, WriterScheduler};
+use crate::transport::header_praser::PackedTaskMeta;
+use crate::transport::interface::HttpVersion;
+
+// ───────────────────────── 纯内存仿真运行时 ─────────────────────────
+
+#[derive(Debug, Clone)]
+struct SimStream {
+    data: Vec<u8>,
+    pos: usize,
+    chunk_step: usize,
+    fail_after_bytes: Option<usize>,
+    read_so_far: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SimRequest {
+    url: Uri,
+    range_header: Option<String>,
+    if_range_header: Option<String>,
+    has_auth_header: bool,
+}
+
+type HopHandler = Box<dyn FnMut(&SimRequest, &mut u64) -> Result<(ResponseHeadEvent, Option<SimStream>), PureError>>;
+
+struct SimRuntime {
+    fs: HashMap<PathBuf, Vec<u8>>,
+    open_files: HashMap<FileId, PathBuf>,
+    next_file_id: u64,
+    next_stream_id: u64,
+    next_chunk_id: u64,
+    streams: HashMap<StreamId, SimStream>,
+    chunks: HashMap<ChunkId, Vec<u8>>,
+    writer: WriterScheduler,
+    /// 挂起于背压的 (handle_id, chunk_id)
+    backpressured_acks: HashMap<WriteHandleId, Vec<ChunkId>>,
+    /// 模拟写盘失败开关（第 N 次 SubmitBatch 返回硬 IO 错误）
+    fail_write_on_batch: Option<usize>,
+    write_batch_count: usize,
+    /// 模拟 Direct I/O 首次不支持以触发降级重放
+    fail_first_direct_io: bool,
+    /// 记录观测指标
+    non_fatal_errors: Vec<PureError>,
+    progress_log: Vec<DownloadProgress>,
+    returned_idle_h1: Vec<StreamId>,
+    discarded_streams: Vec<StreamId>,
+    cancelled_requests: Vec<RequestId>,
+    stored_cookies: Vec<(Uri, Vec<Vec<u8>>)>,
+    active_timers: HashMap<TimerId, TimerKind>,
+    fs_trace: Vec<&'static str>,
+    sessions_shutdown: bool,
+    /// 延迟响应队列（用于精确控制嗅探与流 1 竞争顺序）
+    hold_requests_after_first: bool,
+    held_requests: VecDeque<(RequestId, SimRequest)>,
+    handler: HopHandler,
+}
+
+impl SimRuntime {
+    fn new(
+        suggest_flush: usize,
+        max_buffered: usize,
+        handler: impl FnMut(&SimRequest, &mut u64) -> Result<(ResponseHeadEvent, Option<SimStream>), PureError>
+        + 'static,
+    ) -> Self {
+        Self {
+            fs: HashMap::new(),
+            open_files: HashMap::new(),
+            next_file_id: 0,
+            next_stream_id: 0,
+            next_chunk_id: 0,
+            streams: HashMap::new(),
+            chunks: HashMap::new(),
+            writer: WriterScheduler::new(suggest_flush, max_buffered),
+            backpressured_acks: HashMap::new(),
+            fail_write_on_batch: None,
+            write_batch_count: 0,
+            fail_first_direct_io: false,
+            non_fatal_errors: Vec::new(),
+            progress_log: Vec::new(),
+            returned_idle_h1: Vec::new(),
+            discarded_streams: Vec::new(),
+            cancelled_requests: Vec::new(),
+            stored_cookies: Vec::new(),
+            active_timers: HashMap::new(),
+            fs_trace: Vec::new(),
+            sessions_shutdown: false,
+            hold_requests_after_first: false,
+            held_requests: VecDeque::new(),
+            handler: Box::new(handler),
+        }
+    }
+
+    fn execute_effect(&mut self, eff: Effect, events: &mut VecDeque<Event>) {
+        match eff {
+            Effect::Fs(fs_eff) => match fs_eff {
+                FsEffect::StatFile { op_id, path } => {
+                    self.fs_trace.push("stat");
+                    let size = self.fs.get(&path).map(|v| v.len() as u64);
+                    events.push_back(Event::Fs(FsEvent::StatResult {
+                        op_id,
+                        file_size: size,
+                    }));
+                }
+                FsEffect::CreateDirAll { op_id, .. } => {
+                    self.fs_trace.push("mkdir");
+                    events.push_back(Event::Fs(FsEvent::DirCreated {
+                        op_id,
+                        result: Ok(()),
+                    }));
+                }
+                FsEffect::OpenFile {
+                    op_id,
+                    path,
+                    truncate,
+                    try_direct_io,
+                } => {
+                    self.fs_trace.push("open");
+                    if truncate || !self.fs.contains_key(&path) {
+                        self.fs.insert(path.clone(), Vec::new());
+                    }
+                    self.next_file_id += 1;
+                    let file_id = FileId(self.next_file_id);
+                    self.open_files.insert(file_id, path);
+                    events.push_back(Event::Fs(FsEvent::FileOpened {
+                        op_id,
+                        result: Ok(OpenedFile {
+                            file_id,
+                            direct_io_enabled: try_direct_io,
+                        }),
+                    }));
+                }
+                FsEffect::SetFileLen {
+                    op_id,
+                    file_id,
+                    len,
+                } => {
+                    self.fs_trace.push("set_len");
+                    let path = self.open_files.get(&file_id).expect("file opened").clone();
+                    let buf = self.fs.entry(path).or_default();
+                    buf.resize(len as usize, 0);
+                    events.push_back(Event::Fs(FsEvent::FileLenSet {
+                        op_id,
+                        result: Ok(()),
+                    }));
+                }
+                FsEffect::SyncFile { op_id, .. } => {
+                    self.fs_trace.push("sync");
+                    events.push_back(Event::Fs(FsEvent::FileSynced {
+                        op_id,
+                        result: Ok(()),
+                    }));
+                }
+                FsEffect::CloseFile { op_id, file_id } => {
+                    self.fs_trace.push("close");
+                    self.open_files.remove(&file_id);
+                    events.push_back(Event::Fs(FsEvent::FileClosed { op_id }));
+                }
+                FsEffect::RenameFile { op_id, from, to } => {
+                    self.fs_trace.push("rename");
+                    assert!(
+                        !self.open_files.values().any(|p| p == &from),
+                        "Windows 安全红线：RenameFile 前必须先关闭源文件句柄"
+                    );
+                    let res = match self.fs.remove(&from) {
+                        Some(data) => {
+                            self.fs.insert(to, data);
+                            Ok(())
+                        }
+                        None => Err(PureIoError::new(io::ErrorKind::NotFound, "part missing")),
+                    };
+                    events.push_back(Event::Fs(FsEvent::FileRenamed { op_id, result: res }));
+                }
+            },
+            Effect::Net(net_eff) => match net_eff {
+                NetEffect::SendHop {
+                    req_id,
+                    url,
+                    headers,
+                    ..
+                } => {
+                    let has_auth = headers
+                        .plan
+                        .iter_custom_headers()
+                        .any(|(k, _)| k.canonical().as_str() == "authorization");
+                    let req = SimRequest {
+                        url,
+                        range_header: headers
+                            .range
+                            .as_ref()
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string),
+                        if_range_header: headers
+                            .if_range
+                            .as_ref()
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string),
+                        has_auth_header: has_auth,
+                    };
+                    if self.hold_requests_after_first && req_id.0 > 1 {
+                        self.held_requests.push_back((req_id, req));
+                        return;
+                    }
+                    self.dispatch_request(req_id, &req, events);
+                }
+                NetEffect::CancelRequest { req_id } => {
+                    self.cancelled_requests.push(req_id);
+                    self.held_requests.retain(|(id, _)| *id != req_id);
+                }
+                NetEffect::StoreCookies { url, set_cookies } => {
+                    self.stored_cookies.push((url, set_cookies));
+                }
+                NetEffect::ReadChunk {
+                    stream_id,
+                    max_bytes,
+                    ..
+                } => {
+                    let Some(st) = self.streams.get_mut(&stream_id) else {
+                        return;
+                    };
+                    if let Some(fail_at) = st.fail_after_bytes
+                        && st.read_so_far >= fail_at
+                    {
+                        events.push_back(Event::Net(NetEvent::StreamError {
+                            stream_id,
+                            error: PureError::Transport(
+                                crate::pure::error::PureTransportError::H1("simulated drop".into()),
+                            ),
+                        }));
+                        return;
+                    }
+                    if st.pos >= st.data.len() {
+                        events.push_back(Event::Net(NetEvent::StreamEof {
+                            stream_id,
+                            has_trailing_bytes: false,
+                        }));
+                        return;
+                    }
+                    let take = max_bytes.min(st.chunk_step).min(st.data.len() - st.pos);
+                    let bytes = st.data[st.pos..st.pos + take].to_vec();
+                    st.pos += take;
+                    st.read_so_far += take;
+                    self.next_chunk_id += 1;
+                    let cid = ChunkId(self.next_chunk_id);
+                    self.chunks.insert(cid, bytes);
+                    events.push_back(Event::Net(NetEvent::StreamChunk {
+                        stream_id,
+                        chunk: ChunkMeta::exact(cid, take),
+                    }));
+                }
+                NetEffect::DiscardStream { stream_id } => {
+                    self.discarded_streams.push(stream_id);
+                    self.streams.remove(&stream_id);
+                }
+                NetEffect::ReturnIdleH1 { stream_id } => {
+                    self.returned_idle_h1.push(stream_id);
+                    self.streams.remove(&stream_id);
+                }
+                NetEffect::ShutdownSessions => {
+                    self.sessions_shutdown = true;
+                }
+            },
+            Effect::Write(w_eff) => match w_eff {
+                WriteEffect::OpenHandle {
+                    handle_id,
+                    file_id,
+                    start_offset,
+                } => {
+                    self.writer.open_handle(handle_id, file_id, start_offset, true);
+                }
+                WriteEffect::PushChunk {
+                    handle_id,
+                    chunk_id,
+                    accept_len,
+                } => {
+                    if let Some(buf) = self.chunks.get_mut(&chunk_id) {
+                        buf.truncate(accept_len);
+                    }
+                    let mut w_out = Vec::new();
+                    let outcome = self.writer.push_chunk(
+                        handle_id,
+                        QueuedChunk {
+                            id: chunk_id,
+                            len: accept_len,
+                            addr_aligned_4k: true,
+                        },
+                        &mut w_out,
+                    );
+                    match outcome {
+                        PushOutcome::Accepted => {
+                            events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                handle_id,
+                                chunk_id,
+                                result: Ok(()),
+                            }));
+                        }
+                        PushOutcome::Backpressured => {
+                            self.backpressured_acks
+                                .entry(handle_id)
+                                .or_default()
+                                .push(chunk_id);
+                        }
+                        PushOutcome::Rejected(err) => {
+                            events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                handle_id,
+                                chunk_id,
+                                result: Err(err),
+                            }));
+                        }
+                    }
+                    self.drive_writer_effects(w_out, events);
+                }
+                WriteEffect::RecycleChunk { chunk_id } => {
+                    self.chunks.remove(&chunk_id);
+                }
+                WriteEffect::FlushAndClose { handle_id } => {
+                    let mut w_out = Vec::new();
+                    self.writer.flush_and_close(handle_id, &mut w_out);
+                    self.drive_writer_effects(w_out, events);
+                }
+                WriteEffect::AbortAndClose { handle_id } => {
+                    let mut w_out = Vec::new();
+                    self.writer.abort_handle(handle_id, &mut w_out);
+                    self.backpressured_acks.remove(&handle_id);
+                    self.drive_writer_effects(w_out, events);
+                    events.push_back(Event::Write(WriteEvent::HandleClosed {
+                        handle_id,
+                        result: Ok(()),
+                    }));
+                }
+            },
+            Effect::Timer(t_eff) => match t_eff {
+                TimerEffect::Start {
+                    timer_id, kind, ..
+                } => {
+                    self.active_timers.insert(timer_id, kind);
+                    if matches!(kind, TimerKind::RetryBackoff(_)) {
+                        // 确定性仿真中立即推进重试退避定时器
+                        self.active_timers.remove(&timer_id);
+                        events.push_back(Event::Timer(TimerEvent::Fired { timer_id }));
+                    }
+                }
+                TimerEffect::Cancel { timer_id } => {
+                    self.active_timers.remove(&timer_id);
+                }
+            },
+            Effect::Hook(h_eff) => match h_eff {
+                HookEffect::RecordNonFatalError(err) => self.non_fatal_errors.push(err),
+                HookEffect::ReportProgress(p) => self.progress_log.push(p),
+            },
+        }
+    }
+
+    fn dispatch_request(
+        &mut self,
+        req_id: RequestId,
+        req: &SimRequest,
+        events: &mut VecDeque<Event>,
+    ) {
+        let res = (self.handler)(req, &mut self.next_stream_id);
+        match res {
+            Ok((head, stream_opt)) => {
+                if let Some(st) = stream_opt {
+                    self.streams.insert(head.stream_id, st);
+                }
+                events.push_back(Event::Net(NetEvent::HopResponse {
+                    req_id,
+                    result: Ok(head),
+                }));
+            }
+            Err(err) => {
+                events.push_back(Event::Net(NetEvent::HopResponse {
+                    req_id,
+                    result: Err(err),
+                }));
+            }
+        }
+    }
+
+    fn drive_writer_effects(&mut self, initial: Vec<WriterEffect>, events: &mut VecDeque<Event>) {
+        let mut queue: VecDeque<WriterEffect> = initial.into();
+        while let Some(we) = queue.pop_front() {
+            match we {
+                WriterEffect::SubmitBatch {
+                    batch_id,
+                    file_id,
+                    offset,
+                    prefer_direct_io,
+                    chunks,
+                    ..
+                } => {
+                    self.write_batch_count += 1;
+                    let batch_res = if prefer_direct_io && self.fail_first_direct_io {
+                        self.fail_first_direct_io = false;
+                        Err(PureIoError::new(
+                            io::ErrorKind::InvalidInput,
+                            "direct io unsupported",
+                        ))
+                    } else if self.fail_write_on_batch == Some(self.write_batch_count) {
+                        Err(PureIoError::new(
+                            io::ErrorKind::WriteZero,
+                            "simulated disk full",
+                        ))
+                    } else {
+                        let path = self.open_files.get(&file_id).expect("open file").clone();
+                        let file_buf = self.fs.entry(path).or_default();
+                        let mut cur = offset as usize;
+                        for c in &chunks {
+                            let bytes = self.chunks.get(&c.id).expect("chunk live");
+                            let end = cur + bytes.len();
+                            if file_buf.len() < end {
+                                file_buf.resize(end, 0);
+                            }
+                            file_buf[cur..end].copy_from_slice(bytes);
+                            cur = end;
+                        }
+                        Ok(())
+                    };
+                    let mut next_out = Vec::new();
+                    self.writer
+                        .on_batch_completed(batch_id, batch_res, &mut next_out);
+                    queue.extend(next_out);
+                }
+                WriterEffect::RecycleChunks(ids) => {
+                    for id in ids {
+                        self.chunks.remove(&id);
+                    }
+                }
+                WriterEffect::WakeBackpressured(hids) => {
+                    for hid in hids {
+                        if let Some(cids) = self.backpressured_acks.remove(&hid) {
+                            for cid in cids {
+                                events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                    handle_id: hid,
+                                    chunk_id: cid,
+                                    result: Ok(()),
+                                }));
+                            }
+                        }
+                    }
+                }
+                WriterEffect::NotifyHandleClosed { handle_id, result } => {
+                    events.push_back(Event::Write(WriteEvent::HandleClosed {
+                        handle_id,
+                        result,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn run_to_completion(
+        &mut self,
+        engine: &mut DownloadEngine,
+    ) -> Result<DownloadReport, PureTaskFailure> {
+        let mut events = VecDeque::new();
+        for eff in engine.start() {
+            self.execute_effect(eff, &mut events);
+        }
+        let _ = engine.drain_effects();
+
+        let mut steps = 0usize;
+        while !engine.is_terminal() {
+            steps += 1;
+            assert!(steps < 50_000, "仿真超过最大步数，可能存在状态机死循环");
+            let Some(ev) = events.pop_front() else {
+                panic!(
+                    "引擎未到达终态（当前阶段 {:?}）但事件队列已空",
+                    engine.phase()
+                );
+            };
+            let emitted = engine.handle_event(ev);
+            let _ = engine.drain_effects();
+            for eff in emitted {
+                self.execute_effect(eff, &mut events);
+            }
+        }
+
+        // 零泄漏核心不变量检查
+        assert!(self.sessions_shutdown, "终态前必须发射 ShutdownSessions");
+        assert!(self.open_files.is_empty(), "终态不得残留未关闭文件句柄");
+        assert!(self.chunks.is_empty(), "终态不得泄漏零拷贝缓冲块");
+        assert_eq!(self.writer.total_buffered(), 0, "终态集中写入缓冲区应清空");
+        assert!(self.active_timers.is_empty(), "终态不得残留未取消定时器");
+
+        let cloned = engine.clone();
+        cloned.into_outcome().expect("engine is terminal")
+    }
+}
+
+fn make_payload(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect()
+}
+
+fn parse_range(spec: &str, total: usize) -> (usize, usize) {
+    let rest = spec.strip_prefix("bytes=").expect("bytes= prefix");
+    let (s, e) = rest.split_once('-').expect("dash");
+    let start: usize = s.parse().unwrap();
+    let end_incl: usize = if e.is_empty() {
+        total - 1
+    } else {
+        e.parse().unwrap()
+    };
+    (start, end_incl)
+}
+
+fn standard_range_handler(
+    payload: Vec<u8>,
+    etag: &'static str,
+    version: HttpVersion,
+    chunk_step: usize,
+    allow_range: bool,
+) -> impl FnMut(&SimRequest, &mut u64) -> Result<(ResponseHeadEvent, Option<SimStream>), PureError> {
+    move |req, next_sid| {
+        *next_sid += 1;
+        let sid = StreamId(*next_sid);
+        let total = payload.len();
+        if let Some(ref range_str) = req.range_header {
+            if !allow_range {
+                return Ok((
+                    ResponseHeadEvent {
+                        version,
+                        status: 200,
+                        headers: vec![
+                            ("Content-Length".into(), total.to_string().into_bytes()),
+                            ("ETag".into(), etag.as_bytes().to_vec()),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    Some(SimStream {
+                        data: payload.clone(),
+                        pos: 0,
+                        chunk_step,
+                        fail_after_bytes: None,
+                        read_so_far: 0,
+                    }),
+                ));
+            }
+            if let Some(ref ifr) = req.if_range_header
+                && ifr != etag
+            {
+                // If-Range 不匹配返回 200 全量
+                return Ok((
+                    ResponseHeadEvent {
+                        version,
+                        status: 200,
+                        headers: vec![
+                            ("Content-Length".into(), total.to_string().into_bytes()),
+                            ("ETag".into(), etag.as_bytes().to_vec()),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    Some(SimStream {
+                        data: payload.clone(),
+                        pos: 0,
+                        chunk_step,
+                        fail_after_bytes: None,
+                        read_so_far: 0,
+                    }),
+                ));
+            }
+            let (s, e_incl) = parse_range(range_str, total);
+            if s >= total {
+                return Ok((
+                    ResponseHeadEvent {
+                        version,
+                        status: 416,
+                        headers: vec![
+                            ("Content-Range".into(), format!("bytes */{total}").into_bytes()),
+                            ("ETag".into(), etag.as_bytes().to_vec()),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    None,
+                ));
+            }
+            let slice = payload[s..=e_incl].to_vec();
+            let cr = format!("bytes {s}-{e_incl}/{total}");
+            return Ok((
+                ResponseHeadEvent {
+                    version,
+                    status: 206,
+                    headers: vec![
+                        ("Content-Length".into(), slice.len().to_string().into_bytes()),
+                        ("Content-Range".into(), cr.into_bytes()),
+                        ("Accept-Ranges".into(), b"bytes".to_vec()),
+                        ("ETag".into(), etag.as_bytes().to_vec()),
+                    ],
+                    stream_id: sid,
+                    connection_close: false,
+                },
+                Some(SimStream {
+                    data: slice,
+                    pos: 0,
+                    chunk_step,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ));
+        }
+
+        let mut headers = vec![
+            ("Content-Length".into(), total.to_string().into_bytes()),
+            ("ETag".into(), etag.as_bytes().to_vec()),
+        ];
+        if allow_range {
+            headers.push(("Accept-Ranges".into(), b"bytes".to_vec()));
+        }
+        Ok((
+            ResponseHeadEvent {
+                version,
+                status: 200,
+                headers,
+                stream_id: sid,
+                connection_close: false,
+            },
+            Some(SimStream {
+                data: payload.clone(),
+                pos: 0,
+                chunk_step,
+                fail_after_bytes: None,
+                read_so_far: 0,
+            }),
+        ))
+    }
+}
+
+// ───────────────────────── 端到端确定性仿真用例 ─────────────────────────
+
+#[test]
+fn sim_sniff_multi_segment_with_part_file_backpressure_and_direct_io_fallback() {
+    let payload = make_payload(100_003);
+    let cfg = PureDownloadConfig {
+        max_connections: 4,
+        buffer_size: 8192,
+        min_segment_size: 8192,
+        use_part_file: true,
+        ..Default::default()
+    };
+
+    let packed = PackedTaskMeta::new("https://example.test/file.bin".parse().unwrap());
+    let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::File(PathBuf::from("/out/file.bin")));
+
+    // 刻意收紧集中写入软上限至 16KB 并注入首次 Direct I/O 降级，全链路联调背压与降级重放
+    let mut sim = SimRuntime::new(
+        8192,
+        16384,
+        standard_range_handler(payload.clone(), "\"v1\"", HttpVersion::Http11, 4096, true),
+    );
+    sim.fail_first_direct_io = true;
+
+    let report = sim.run_to_completion(&mut engine).expect("下载应成功");
+    assert_eq!(report.total_bytes, payload.len() as u64);
+    assert!(matches!(report.mode, ConnectionMode::MutiConnect(n) if n >= 2));
+    assert_eq!(sim.fs.get(Path::new("/out/file.bin")).unwrap(), &payload);
+    assert!(!sim.fs.contains_key(&part_file_path(Path::new("/out/file.bin"))));
+    // 严格校验落盘顺序：sync -> close -> rename
+    let tail = &sim.fs_trace[sim.fs_trace.len() - 3..];
+    assert_eq!(tail, &["sync", "close", "rename"]);
+    // 校验 H1 分段流在精确读满且非 close 时正确归还 Keep-Alive 池
+    assert!(!sim.returned_idle_h1.is_empty());
+}
+
+#[test]
+fn sim_sniff_fallback_to_single_when_range_rejected() {
+    let payload = make_payload(40_000);
+    let cfg = PureDownloadConfig {
+        max_connections: 4,
+        min_segment_size: 4096,
+        ..Default::default()
+    };
+
+    let packed = PackedTaskMeta::new("http://example.test/norange.bin".parse().unwrap());
+    let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::File(PathBuf::from("/out/nr.bin")));
+    let mut sim = SimRuntime::new(
+        8192,
+        65536,
+        standard_range_handler(payload.clone(), "\"v1\"", HttpVersion::Http11, 4096, false),
+    );
+
+    let report = sim.run_to_completion(&mut engine).expect("应平滑回退单流成功");
+    assert_eq!(report.mode, ConnectionMode::SingleConnect);
+    assert_eq!(sim.fs.get(Path::new("/out/nr.bin")).unwrap(), &payload);
+    assert!(!sim.non_fatal_errors.is_empty(), "嗅探失败应上报 ErrorHook");
+}
+
+#[test]
+fn sim_sniff_stream0_outruns_probe_start_and_uses_post_sniff_cutoff() {
+    let payload = make_payload(65_536);
+    let cfg = PureDownloadConfig {
+        max_connections: 4,
+        buffer_size: 8192,
+        min_segment_size: 8192,
+        ..Default::default()
+    };
+
+    let packed = PackedTaskMeta::new("https://example.test/fast0.bin".parse().unwrap());
+    let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::File(PathBuf::from("/out/f0.bin")));
+    let mut sim = SimRuntime::new(
+        16384,
+        65536,
+        standard_range_handler(payload.clone(), "\"v1\"", HttpVersion::Http2, 8192, true),
+    );
+    // 扣留嗅探探测请求（req_id > 1），先让流 1 跑过 probe_start (16384) 再放行探测响应
+    sim.hold_requests_after_first = true;
+
+    let mut events = VecDeque::new();
+    for eff in engine.start() {
+        sim.execute_effect(eff, &mut events);
+    }
+    let _ = engine.drain_effects();
+
+    let mut released_probe = false;
+    while !engine.is_terminal() {
+        if !released_probe
+            && engine.phase() == EnginePhase::Sniffing
+            && sim.progress_log.last().is_some_and(|p| p.downloaded_bytes >= 24_576)
+        {
+            sim.hold_requests_after_first = false;
+            while let Some((rid, req)) = sim.held_requests.pop_front() {
+                sim.dispatch_request(rid, &req, &mut events);
+            }
+            released_probe = true;
+        }
+        let ev = events.pop_front().expect("event");
+        let emitted = engine.handle_event(ev);
+        let _ = engine.drain_effects();
+        for eff in emitted {
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+
+    assert!(released_probe);
+    let report = engine.into_outcome().unwrap().expect("应通过 cutoff 切入多流完成");
+    assert!(matches!(report.mode, ConnectionMode::MutiConnect(n) if n >= 2));
+    assert_eq!(sim.fs.get(Path::new("/out/f0.bin")).unwrap(), &payload);
+}
+
+#[test]
+fn sim_cross_origin_redirect_cookies_and_dir_filename_resolution() {
+    let payload = make_payload(12_345);
+    let cfg = PureDownloadConfig {
+        max_connections: 1,
+        ..Default::default()
+    };
+
+    let plan = HeaderPlan::builder()
+        .slots([custom("Authorization", "Bearer top-secret")])
+        .build();
+    let packed = PackedTaskMeta::new("http://origin.test/download".parse().unwrap()).with_headers(plan);
+    let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::Dir(PathBuf::from("/downloads")));
+
+    let p_clone = payload.clone();
+    let mut sim = SimRuntime::new(8192, 65536, move |req, next_sid| {
+        *next_sid += 1;
+        let sid = StreamId(*next_sid);
+        match req.url.to_string().as_str() {
+            "http://origin.test/download" => {
+                assert!(req.has_auth_header, "同源首跳应携带 Authorization");
+                Ok((
+                    ResponseHeadEvent {
+                        version: HttpVersion::Http11,
+                        status: 301,
+                        headers: vec![
+                            ("Location".into(), b"/v2/download".to_vec()),
+                            ("Set-Cookie".into(), b"token=abc; Path=/".to_vec()),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    None,
+                ))
+            }
+            "http://origin.test/v2/download" => {
+                assert!(req.has_auth_header, "同源 301 跳转仍保留 Authorization");
+                Ok((
+                    ResponseHeadEvent {
+                        version: HttpVersion::Http11,
+                        status: 302,
+                        headers: vec![("Location".into(), b"https://cdn.other/blob".to_vec())],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    None,
+                ))
+            }
+            "https://cdn.other/blob" => {
+                assert!(!req.has_auth_header, "跨域重定向必须剥离 Authorization");
+                Ok((
+                    ResponseHeadEvent {
+                        version: HttpVersion::Http2,
+                        status: 200,
+                        headers: vec![
+                            ("Content-Length".into(), p_clone.len().to_string().into_bytes()),
+                            (
+                                "Content-Disposition".into(),
+                                b"attachment; filename=\"report.tar.gz\"".to_vec(),
+                            ),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    Some(SimStream {
+                        data: p_clone.clone(),
+                        pos: 0,
+                        chunk_step: 4096,
+                        fail_after_bytes: None,
+                        read_so_far: 0,
+                    }),
+                ))
+            }
+            other => panic!("unexpected url: {other}"),
+        }
+    });
+
+    let report = sim.run_to_completion(&mut engine).expect("重定向下载应成功");
+    assert_eq!(report.output_path, PathBuf::from("/downloads/report.tar.gz"));
+    assert_eq!(report.persistent_url.to_string(), "http://origin.test/v2/download");
+    assert_eq!(report.final_url.to_string(), "https://cdn.other/blob");
+    assert_eq!(sim.stored_cookies.len(), 1);
+    assert_eq!(
+        sim.fs.get(Path::new("/downloads/report.tar.gz")).unwrap(),
+        &payload
+    );
+}
+
+#[test]
+fn sim_chunked_and_unknown_eof_streams() {
+    for (is_chunked, ver) in [(true, HttpVersion::Http11), (false, HttpVersion::Http2)] {
+        let payload = make_payload(20_005);
+        let p_clone = payload.clone();
+        let mut engine = DownloadEngine::new(
+            PureDownloadConfig::default(),
+            PackedTaskMeta::new("https://example.test/stream".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/stream.bin")),
+        );
+        let mut sim = SimRuntime::new(8192, 65536, move |_req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            let mut headers = Vec::new();
+            if is_chunked {
+                headers.push(("Transfer-Encoding".into(), b"chunked".to_vec()));
+            }
+            Ok((
+                ResponseHeadEvent {
+                    version: ver,
+                    status: 200,
+                    headers,
+                    stream_id: sid,
+                    connection_close: true,
+                },
+                Some(SimStream {
+                    data: p_clone.clone(),
+                    pos: 0,
+                    chunk_step: 3000,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ))
+        });
+
+        let report = sim.run_to_completion(&mut engine).expect("未知长度下载应成功");
+        assert_eq!(report.total_bytes, payload.len() as u64);
+        assert_eq!(report.checkpoint.file_size, Some(payload.len() as u64));
+        assert_eq!(sim.fs.get(Path::new("/out/stream.bin")).unwrap(), &payload);
+    }
+}
+
+#[test]
+fn sim_resume_416_already_complete_and_validator_mismatch_restart() {
+    let payload = make_payload(32_768);
+    let path = PathBuf::from("/out/res.bin");
+
+    // 1. 416 已完整快速路径
+    {
+        let packed = PackedTaskMeta::new("https://example.test/res.bin".parse().unwrap())
+            .with_resume(32_768, Some("\"v1\"".into()), None, Some(32_768));
+        let mut engine = DownloadEngine::new(
+            PureDownloadConfig::default(),
+            packed,
+            OutputTarget::File(path.clone()),
+        );
+        let mut sim = SimRuntime::new(
+            8192,
+            65536,
+            standard_range_handler(payload.clone(), "\"v1\"", HttpVersion::Http2, 4096, true),
+        );
+        sim.fs.insert(path.clone(), payload.clone());
+        let report = sim.run_to_completion(&mut engine).expect("416 快速完成");
+        assert_eq!(report.total_bytes, 32_768);
+        assert!(!report.restarted_from_zero);
+    }
+
+    // 2. ETag 变更触发 ValidatorMismatch -> 自动从 0 重下
+    {
+        let packed = PackedTaskMeta::new("https://example.test/res.bin".parse().unwrap())
+            .with_resume(16_384, Some("\"old-etag\"".into()), None, Some(32_768));
+        let mut engine = DownloadEngine::new(
+            PureDownloadConfig::default(),
+            packed,
+            OutputTarget::File(path.clone()),
+        );
+        // 服务端返回 206 但携带新 ETag "\"new-etag\"" -> 触发 ValidatorMismatch 重下
+        let p_clone = payload.clone();
+        let mut sim = SimRuntime::new(8192, 65536, move |req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            if let Some(ref r) = req.range_header {
+                let (s, e) = parse_range(r, p_clone.len());
+                let slice = p_clone[s..=e].to_vec();
+                Ok((
+                    ResponseHeadEvent {
+                        version: HttpVersion::Http2,
+                        status: 206,
+                        headers: vec![
+                            ("Content-Length".into(), slice.len().to_string().into_bytes()),
+                            (
+                                "Content-Range".into(),
+                                format!("bytes {s}-{e}/{}", p_clone.len()).into_bytes(),
+                            ),
+                            ("ETag".into(), b"\"new-etag\"".to_vec()),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    Some(SimStream {
+                        data: slice,
+                        pos: 0,
+                        chunk_step: 4096,
+                        fail_after_bytes: None,
+                        read_so_far: 0,
+                    }),
+                ))
+            } else {
+                Ok((
+                    ResponseHeadEvent {
+                        version: HttpVersion::Http2,
+                        status: 200,
+                        headers: vec![
+                            ("Content-Length".into(), p_clone.len().to_string().into_bytes()),
+                            ("ETag".into(), b"\"new-etag\"".to_vec()),
+                            ("Accept-Ranges".into(), b"bytes".to_vec()),
+                        ],
+                        stream_id: sid,
+                        connection_close: false,
+                    },
+                    Some(SimStream {
+                        data: p_clone.clone(),
+                        pos: 0,
+                        chunk_step: 4096,
+                        fail_after_bytes: None,
+                        read_so_far: 0,
+                    }),
+                ))
+            }
+        });
+        sim.fs.insert(path.clone(), vec![0u8; 16_384]);
+        let report = sim.run_to_completion(&mut engine).expect("重下应成功");
+        assert!(report.restarted_from_zero);
+        assert_eq!(sim.fs.get(&path).unwrap(), &payload);
+        assert!(
+            sim.non_fatal_errors
+                .iter()
+                .any(|e| matches!(e, PureError::ValidatorMismatch))
+        );
+    }
+}
+
+#[test]
+fn sim_holes_resume_with_pending_ranges_and_retry_on_transient_drop() {
+    let payload = make_payload(65_536);
+    let path = PathBuf::from("/out/holes.bin");
+
+    // 构造已有部分落盘文件 + 4 个离散空洞，但 max_connections = 2，迫使后 2 个空洞进入 pending_ranges 并由空闲工作者认领
+    let mut disk = payload.clone();
+    let holes = vec![
+        (0u64, 8192u64),
+        (16384, 24576),
+        (32768, 40960),
+        (49152, 65536),
+    ];
+    for &(s, e) in &holes {
+        disk[s as usize..e as usize].fill(0);
+    }
+
+    let packed = PackedTaskMeta::new("https://example.test/holes.bin".parse().unwrap())
+        .with_resume(0, Some("\"h1\"".into()), None, Some(65_536))
+        .with_unfinished_ranges(holes);
+
+    let cfg = PureDownloadConfig {
+        max_connections: 2,
+        min_segment_size: 4096,
+        max_retries: 2,
+        retry_initial_backoff: Duration::from_millis(50),
+        ..Default::default()
+    };
+
+    let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::File(path.clone()));
+
+    // 模拟第 2 条分段流在读完 4096 字节后瞬断，验证指数退避重试续下剩余区间
+    let p_clone = payload.clone();
+    let mut dropped_once = false;
+    let mut sim = SimRuntime::new(8192, 65536, move |req, next_sid| {
+        *next_sid += 1;
+        let sid = StreamId(*next_sid);
+        let (s, e) = parse_range(req.range_header.as_deref().unwrap(), p_clone.len());
+        let slice = p_clone[s..=e].to_vec();
+        let fail_after = if !dropped_once && s == 16384 {
+            dropped_once = true;
+            Some(4096)
+        } else {
+            None
+        };
+        Ok((
+            ResponseHeadEvent {
+                version: HttpVersion::Http2,
+                status: 206,
+                headers: vec![
+                    ("Content-Length".into(), slice.len().to_string().into_bytes()),
+                    (
+                        "Content-Range".into(),
+                        format!("bytes {s}-{e}/{}", p_clone.len()).into_bytes(),
+                    ),
+                    ("ETag".into(), b"\"h1\"".to_vec()),
+                ],
+                stream_id: sid,
+                connection_close: false,
+            },
+            Some(SimStream {
+                data: slice,
+                pos: 0,
+                chunk_step: 4096,
+                fail_after_bytes: fail_after,
+                read_so_far: 0,
+            }),
+        ))
+    });
+    sim.fs.insert(path.clone(), disk);
+
+    let report = sim.run_to_completion(&mut engine).expect("空洞续传 + 重试应全部补齐");
+    assert_eq!(report.total_bytes, 65_536);
+    assert_eq!(sim.fs.get(&path).unwrap(), &payload);
+    assert!(!sim.non_fatal_errors.is_empty(), "瞬断重试应记录非致命错误");
+}
+
+#[test]
+fn sim_disk_write_failure_records_dirty_range_and_produces_safe_checkpoint() {
+    let payload = make_payload(32_768);
+    let cfg = PureDownloadConfig {
+        max_connections: 1,
+        buffer_size: 8192,
+        ..Default::default()
+    };
+
+    let packed = PackedTaskMeta::new("https://example.test/ioerr.bin".parse().unwrap());
+    let mut engine = DownloadEngine::new(
+        cfg,
+        packed,
+        OutputTarget::File(PathBuf::from("/out/ioerr.bin")),
+    );
+    let mut sim = SimRuntime::new(
+        8192,
+        65536,
+        standard_range_handler(payload, "\"v1\"", HttpVersion::Http11, 8192, true),
+    );
+    sim.fail_write_on_batch = Some(2);
+
+    let failure = sim
+        .run_to_completion(&mut engine)
+        .expect_err("写盘失败必须返回 TaskFailure::Inited");
+    let cp = failure.checkpoint().expect("已初始化阶段失败必须携带断点");
+    assert!(
+        cp.downloaded_offset < 32_768,
+        "写盘失败绝不能虚报 100% 完成，实际 offset={}",
+        cp.downloaded_offset
+    );
+}
+
+#[test]
+fn sim_external_cancel_before_and_after_init() {
+    // 1. 握手期间取消 -> Uninited
+    {
+        let mut engine = DownloadEngine::new(
+            PureDownloadConfig::default(),
+            PackedTaskMeta::new("https://example.test/cancel.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/c1.bin")),
+        );
+        let effs = engine.start();
+        assert!(!effs.is_empty());
+        assert_eq!(engine.phase(), EnginePhase::Handshaking);
+
+        let cancel_effs = engine.handle_event(Event::Cancel);
+        assert!(cancel_effs.iter().any(|e| matches!(e, Effect::Net(NetEffect::CancelRequest { .. }))));
+        assert!(cancel_effs.iter().any(|e| matches!(e, Effect::Net(NetEffect::ShutdownSessions))));
+        let fail = engine.into_outcome().unwrap().unwrap_err();
+        assert!(matches!(fail, PureTaskFailure::Uninited(_)));
+        assert_eq!(fail.pure_error(), &PureError::TaskCancelled);
+    }
+
+    // 2. 下载进行中取消 -> Inited + 安全断点 + 清理流/句柄/文件
+    {
+        let payload = make_payload(65_536);
+        let cfg = PureDownloadConfig {
+            max_connections: 2,
+            min_segment_size: 8192,
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(
+            cfg,
+            PackedTaskMeta::new("https://example.test/cancel2.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/c2.bin")),
+        );
+        let mut sim = SimRuntime::new(
+            8192,
+            65536,
+            standard_range_handler(payload, "\"c2\"", HttpVersion::Http2, 4096, true),
+        );
+        let mut events = VecDeque::new();
+        for eff in engine.start() {
+            sim.execute_effect(eff, &mut events);
+        }
+        let _ = engine.drain_effects();
+
+        let mut cancelled = false;
+        while !engine.is_terminal() {
+            if !cancelled && matches!(engine.phase(), EnginePhase::Sniffing | EnginePhase::RunningMulti) {
+                cancelled = true;
+                let emitted = engine.handle_event(Event::Cancel);
+                let _ = engine.drain_effects();
+                for eff in emitted {
+                    sim.execute_effect(eff, &mut events);
+                }
+                continue;
+            }
+            let ev = events.pop_front().expect("event");
+            let emitted = engine.handle_event(ev);
+            let _ = engine.drain_effects();
+            for eff in emitted {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert!(cancelled);
+        assert!(sim.open_files.is_empty());
+        assert!(sim.chunks.is_empty());
+        assert!(sim.active_timers.is_empty());
+        let fail = engine.into_outcome().unwrap().unwrap_err();
+        assert!(matches!(fail, PureTaskFailure::Inited(_)));
+        assert_eq!(fail.pure_error(), &PureError::TaskCancelled);
+        // 取消时尚未刷盘确认的区间已登记为脏区间，绝不虚报完成
+        let cp = fail.checkpoint().unwrap();
+        let covered: HashSet<u64> = cp.unfinished_ranges.iter().map(|&(s, _)| s).collect();
+        assert!(cp.downloaded_offset < 65_536 || !covered.is_empty());
+    }
+}

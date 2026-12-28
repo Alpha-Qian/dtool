@@ -13,6 +13,7 @@ pub mod download;
 pub mod error;
 pub mod headers_dsl;
 pub mod page_alloc;
+pub mod pure;
 pub mod transport;
 pub mod utils;
 pub(crate) mod write_client;
