@@ -2,7 +2,9 @@
 //!
 //! 与 [`crate::download::error::DownloadError`] 不同，本模块中的所有错误类型均满足
 //! `Clone + PartialEq + Eq`，不包含非纯 OS 句柄或不可比较的 `std::io::Error`，
-//! 便于 Sans-I/O 确定性状态机快照、重放与属性测试，同时提供与旧错误体系的无损互转。
+//! 便于 Sans-I/O 确定性状态机快照、重放与属性测试，同时提供与旧错误体系的映射
+//! （注：保留致命/可重试分类语义与可读错误消息，反向转换回旧类型时为**有损映射**——
+//! 部分细粒度变体与 `raw_os_error` 会降级为文本消息或通用 `io::Error`）。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,7 +52,7 @@ impl PureIoError {
         }
     }
 
-    /// 转换回标准 [`std::io::Error`]。
+    /// 转换回标准 [`std::io::Error`]（有损：不保留 `raw_os_error`）。
     pub fn to_io_error(&self) -> io::Error {
         io::Error::new(self.kind, self.message.clone())
     }
@@ -230,7 +232,10 @@ impl PureTaskFailure {
     }
 }
 
-// ───────────────────────── 与既有 DownloadError / TaskFailure 的无损映射 ─────────────────────────
+// ───────────────────────── 与既有 DownloadError / TaskFailure 的有损映射 ─────────────────────────
+// 说明：正向（旧 -> 纯）保留确定性重试分类所需的语义标签；反向（纯 -> 旧）因旧子错误类型
+// 部分字段不可无损重建（如 `H1Error`/`H2Error`/`H3Error`/`TlsError` 原变体、`HeaderDsl` 与
+// `raw_os_error`），会降级为 `Io`/`Handshake`/`Protocol`/`Connect` 消息变体。
 
 impl From<&DownloadError> for PureError {
     fn from(err: &DownloadError) -> Self {

@@ -295,7 +295,10 @@ impl SimRuntime {
                     file_id,
                     start_offset,
                 } => {
-                    self.writer.open_handle(handle_id, file_id, start_offset, true);
+                    let mut w_out = Vec::new();
+                    self.writer
+                        .open_handle(handle_id, file_id, start_offset, true, &mut w_out);
+                    self.drive_writer_effects(w_out, events);
                 }
                 WriteEffect::PushChunk {
                     handle_id,
@@ -555,17 +558,18 @@ fn standard_range_handler(
         let total = payload.len();
         if let Some(ref range_str) = req.range_header {
             if !allow_range {
+                let cl = total.to_string();
                 return Ok((
-                    ResponseHeadEvent {
+                    ResponseHeadEvent::from_pairs(
                         version,
-                        status: 200,
-                        headers: vec![
-                            ("Content-Length".into(), total.to_string().into_bytes()),
-                            ("ETag".into(), etag.as_bytes().to_vec()),
+                        200,
+                        sid,
+                        false,
+                        [
+                            (b"Content-Length".as_slice(), cl.as_bytes()),
+                            (b"ETag".as_slice(), etag.as_bytes()),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     Some(SimStream {
                         data: payload.clone(),
                         pos: 0,
@@ -578,18 +582,18 @@ fn standard_range_handler(
             if let Some(ref ifr) = req.if_range_header
                 && ifr != etag
             {
-                // If-Range 不匹配返回 200 全量
+                let cl = total.to_string();
                 return Ok((
-                    ResponseHeadEvent {
+                    ResponseHeadEvent::from_pairs(
                         version,
-                        status: 200,
-                        headers: vec![
-                            ("Content-Length".into(), total.to_string().into_bytes()),
-                            ("ETag".into(), etag.as_bytes().to_vec()),
+                        200,
+                        sid,
+                        false,
+                        [
+                            (b"Content-Length".as_slice(), cl.as_bytes()),
+                            (b"ETag".as_slice(), etag.as_bytes()),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     Some(SimStream {
                         data: payload.clone(),
                         pos: 0,
@@ -601,35 +605,37 @@ fn standard_range_handler(
             }
             let (s, e_incl) = parse_range(range_str, total);
             if s >= total {
+                let cr = format!("bytes */{total}");
                 return Ok((
-                    ResponseHeadEvent {
+                    ResponseHeadEvent::from_pairs(
                         version,
-                        status: 416,
-                        headers: vec![
-                            ("Content-Range".into(), format!("bytes */{total}").into_bytes()),
-                            ("ETag".into(), etag.as_bytes().to_vec()),
+                        416,
+                        sid,
+                        false,
+                        [
+                            (b"Content-Range".as_slice(), cr.as_bytes()),
+                            (b"ETag".as_slice(), etag.as_bytes()),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     None,
                 ));
             }
             let slice = payload[s..=e_incl].to_vec();
+            let cl = slice.len().to_string();
             let cr = format!("bytes {s}-{e_incl}/{total}");
             return Ok((
-                ResponseHeadEvent {
+                ResponseHeadEvent::from_pairs(
                     version,
-                    status: 206,
-                    headers: vec![
-                        ("Content-Length".into(), slice.len().to_string().into_bytes()),
-                        ("Content-Range".into(), cr.into_bytes()),
-                        ("Accept-Ranges".into(), b"bytes".to_vec()),
-                        ("ETag".into(), etag.as_bytes().to_vec()),
+                    206,
+                    sid,
+                    false,
+                    [
+                        (b"Content-Length".as_slice(), cl.as_bytes()),
+                        (b"Content-Range".as_slice(), cr.as_bytes()),
+                        (b"Accept-Ranges".as_slice(), b"bytes".as_slice()),
+                        (b"ETag".as_slice(), etag.as_bytes()),
                     ],
-                    stream_id: sid,
-                    connection_close: false,
-                },
+                ),
                 Some(SimStream {
                     data: slice,
                     pos: 0,
@@ -640,21 +646,22 @@ fn standard_range_handler(
             ));
         }
 
-        let mut headers = vec![
-            ("Content-Length".into(), total.to_string().into_bytes()),
-            ("ETag".into(), etag.as_bytes().to_vec()),
-        ];
+        let cl = total.to_string();
+        let mut head = ResponseHeadEvent::from_pairs(
+            version,
+            200,
+            sid,
+            false,
+            [
+                (b"Content-Length".as_slice(), cl.as_bytes()),
+                (b"ETag".as_slice(), etag.as_bytes()),
+            ],
+        );
         if allow_range {
-            headers.push(("Accept-Ranges".into(), b"bytes".to_vec()));
+            head.push_header(b"Accept-Ranges", b"bytes");
         }
         Ok((
-            ResponseHeadEvent {
-                version,
-                status: 200,
-                headers,
-                stream_id: sid,
-                connection_close: false,
-            },
+            head,
             Some(SimStream {
                 data: payload.clone(),
                 pos: 0,
@@ -816,48 +823,49 @@ fn sim_cross_origin_redirect_cookies_and_dir_filename_resolution() {
             "http://origin.test/download" => {
                 assert!(req.has_auth_header, "同源首跳应携带 Authorization");
                 Ok((
-                    ResponseHeadEvent {
-                        version: HttpVersion::Http11,
-                        status: 301,
-                        headers: vec![
-                            ("Location".into(), b"/v2/download".to_vec()),
-                            ("Set-Cookie".into(), b"token=abc; Path=/".to_vec()),
+                    ResponseHeadEvent::from_pairs(
+                        HttpVersion::Http11,
+                        301,
+                        sid,
+                        false,
+                        [
+                            (b"Location".as_slice(), b"/v2/download".as_slice()),
+                            (b"Set-Cookie".as_slice(), b"token=abc; Path=/".as_slice()),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     None,
                 ))
             }
             "http://origin.test/v2/download" => {
                 assert!(req.has_auth_header, "同源 301 跳转仍保留 Authorization");
                 Ok((
-                    ResponseHeadEvent {
-                        version: HttpVersion::Http11,
-                        status: 302,
-                        headers: vec![("Location".into(), b"https://cdn.other/blob".to_vec())],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ResponseHeadEvent::from_pairs(
+                        HttpVersion::Http11,
+                        302,
+                        sid,
+                        false,
+                        [(b"Location".as_slice(), b"https://cdn.other/blob".as_slice())],
+                    ),
                     None,
                 ))
             }
             "https://cdn.other/blob" => {
                 assert!(!req.has_auth_header, "跨域重定向必须剥离 Authorization");
+                let cl = p_clone.len().to_string();
                 Ok((
-                    ResponseHeadEvent {
-                        version: HttpVersion::Http2,
-                        status: 200,
-                        headers: vec![
-                            ("Content-Length".into(), p_clone.len().to_string().into_bytes()),
+                    ResponseHeadEvent::from_pairs(
+                        HttpVersion::Http2,
+                        200,
+                        sid,
+                        false,
+                        [
+                            (b"Content-Length".as_slice(), cl.as_bytes()),
                             (
-                                "Content-Disposition".into(),
-                                b"attachment; filename=\"report.tar.gz\"".to_vec(),
+                                b"Content-Disposition".as_slice(),
+                                b"attachment; filename=\"report.tar.gz\"".as_slice(),
                             ),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     Some(SimStream {
                         data: p_clone.clone(),
                         pos: 0,
@@ -895,18 +903,12 @@ fn sim_chunked_and_unknown_eof_streams() {
         let mut sim = SimRuntime::new(8192, 65536, move |_req, next_sid| {
             *next_sid += 1;
             let sid = StreamId(*next_sid);
-            let mut headers = Vec::new();
+            let mut head = ResponseHeadEvent::new(ver, 200, sid, true);
             if is_chunked {
-                headers.push(("Transfer-Encoding".into(), b"chunked".to_vec()));
+                head.push_header(b"Transfer-Encoding", b"chunked");
             }
             Ok((
-                ResponseHeadEvent {
-                    version: ver,
-                    status: 200,
-                    headers,
-                    stream_id: sid,
-                    connection_close: true,
-                },
+                head,
                 Some(SimStream {
                     data: p_clone.clone(),
                     pos: 0,
@@ -966,21 +968,20 @@ fn sim_resume_416_already_complete_and_validator_mismatch_restart() {
             if let Some(ref r) = req.range_header {
                 let (s, e) = parse_range(r, p_clone.len());
                 let slice = p_clone[s..=e].to_vec();
+                let cl = slice.len().to_string();
+                let cr = format!("bytes {s}-{e}/{}", p_clone.len());
                 Ok((
-                    ResponseHeadEvent {
-                        version: HttpVersion::Http2,
-                        status: 206,
-                        headers: vec![
-                            ("Content-Length".into(), slice.len().to_string().into_bytes()),
-                            (
-                                "Content-Range".into(),
-                                format!("bytes {s}-{e}/{}", p_clone.len()).into_bytes(),
-                            ),
-                            ("ETag".into(), b"\"new-etag\"".to_vec()),
+                    ResponseHeadEvent::from_pairs(
+                        HttpVersion::Http2,
+                        206,
+                        sid,
+                        false,
+                        [
+                            (b"Content-Length".as_slice(), cl.as_bytes()),
+                            (b"Content-Range".as_slice(), cr.as_bytes()),
+                            (b"ETag".as_slice(), b"\"new-etag\"".as_slice()),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     Some(SimStream {
                         data: slice,
                         pos: 0,
@@ -990,18 +991,19 @@ fn sim_resume_416_already_complete_and_validator_mismatch_restart() {
                     }),
                 ))
             } else {
+                let cl = p_clone.len().to_string();
                 Ok((
-                    ResponseHeadEvent {
-                        version: HttpVersion::Http2,
-                        status: 200,
-                        headers: vec![
-                            ("Content-Length".into(), p_clone.len().to_string().into_bytes()),
-                            ("ETag".into(), b"\"new-etag\"".to_vec()),
-                            ("Accept-Ranges".into(), b"bytes".to_vec()),
+                    ResponseHeadEvent::from_pairs(
+                        HttpVersion::Http2,
+                        200,
+                        sid,
+                        false,
+                        [
+                            (b"Content-Length".as_slice(), cl.as_bytes()),
+                            (b"ETag".as_slice(), b"\"new-etag\"".as_slice()),
+                            (b"Accept-Ranges".as_slice(), b"bytes".as_slice()),
                         ],
-                        stream_id: sid,
-                        connection_close: false,
-                    },
+                    ),
                     Some(SimStream {
                         data: p_clone.clone(),
                         pos: 0,
@@ -1069,21 +1071,20 @@ fn sim_holes_resume_with_pending_ranges_and_retry_on_transient_drop() {
         } else {
             None
         };
+        let cl = slice.len().to_string();
+        let cr = format!("bytes {s}-{e}/{}", p_clone.len());
         Ok((
-            ResponseHeadEvent {
-                version: HttpVersion::Http2,
-                status: 206,
-                headers: vec![
-                    ("Content-Length".into(), slice.len().to_string().into_bytes()),
-                    (
-                        "Content-Range".into(),
-                        format!("bytes {s}-{e}/{}", p_clone.len()).into_bytes(),
-                    ),
-                    ("ETag".into(), b"\"h1\"".to_vec()),
+            ResponseHeadEvent::from_pairs(
+                HttpVersion::Http2,
+                206,
+                sid,
+                false,
+                [
+                    (b"Content-Length".as_slice(), cl.as_bytes()),
+                    (b"Content-Range".as_slice(), cr.as_bytes()),
+                    (b"ETag".as_slice(), b"\"h1\"".as_slice()),
                 ],
-                stream_id: sid,
-                connection_close: false,
-            },
+            ),
             Some(SimStream {
                 data: slice,
                 pos: 0,
@@ -1312,13 +1313,7 @@ fn sim_watchdog_read_timer_rearms_on_activity_and_times_out_when_stalled() {
             *next_sid += 1;
             let sid = StreamId(*next_sid);
             Ok((
-                ResponseHeadEvent {
-                    version: HttpVersion::Http2,
-                    status: 200,
-                    headers: Vec::new(),
-                    stream_id: sid,
-                    connection_close: true,
-                },
+                ResponseHeadEvent::new(HttpVersion::Http2, 200, sid, true),
                 Some(SimStream {
                     data: p_clone.clone(),
                     pos: 0,
@@ -1384,4 +1379,234 @@ fn sim_watchdog_read_timer_rearms_on_activity_and_times_out_when_stalled() {
             }
         );
     }
+}
+
+#[test]
+fn sim_backpressure_does_not_renew_read_timer_forever() {
+    // 1. 定长单流在 PushingWrite 期间触发 read_timer -> 清空定时器，不得无限续期
+    {
+        let payload = make_payload(16_384);
+        let cfg = PureDownloadConfig {
+            max_connections: 1,
+            buffer_size: 4096,
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(
+            cfg,
+            PackedTaskMeta::new("https://example.test/bp_wd.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/bp_wd.bin")),
+        );
+        // 紧缩全局软上限至 4KB，确保推入首块即触发背压并停留在 PushingWrite
+        let mut sim = SimRuntime::new(
+            4096,
+            4096,
+            standard_range_handler(payload, "\"bp\"", HttpVersion::Http2, 4096, true),
+        );
+        let mut events = VecDeque::new();
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+
+        // 推进直到首个 ChunkId 被推入并触发 PushChunk（进入 PushingWrite）
+        while !sim.active_timers.values().any(|k| matches!(k, TimerKind::ReadTimeout(_))) {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        // 手动只推进网络 StreamChunk，暂扣 ChunkAccepted 以停留在 PushingWrite
+        let chunk_ev = loop {
+            let ev = events.pop_front().expect("event");
+            if matches!(ev, Event::Net(NetEvent::StreamChunk { .. })) {
+                break ev;
+            }
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        };
+        engine.handle_event_into(chunk_ev, &mut effects);
+        let push_effs = std::mem::take(&mut effects);
+        assert!(push_effs.iter().any(|e| matches!(e, Effect::Write(WriteEffect::PushChunk { .. }))));
+        // 此时处于 PushingWrite，触发 read_timer -> 必须撤除而不重新 Start
+        let tid = *sim
+            .active_timers
+            .iter()
+            .find(|(_, k)| matches!(k, TimerKind::ReadTimeout(_)))
+            .map(|(id, _)| id)
+            .expect("read_timer exists");
+        sim.active_timers.remove(&tid);
+        let starts_before = sim.read_timer_starts;
+        engine.handle_event_into(Event::Timer(TimerEvent::Fired { timer_id: tid }), &mut effects);
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Timer(TimerEffect::Start { .. }))),
+            "PushingWrite 背压期间绝不得无限续期读超时定时器"
+        );
+        assert_eq!(sim.read_timer_starts, starts_before);
+    }
+
+    // 2. 未知长度流在 PushingWrite 期间触发 read_timer -> 同样不得无限续期
+    {
+        let payload = make_payload(16_384);
+        let cfg = PureDownloadConfig {
+            buffer_size: 4096,
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(
+            cfg,
+            PackedTaskMeta::new("https://example.test/bp_wd_eof.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/bp_wd_eof.bin")),
+        );
+        let p_clone = payload.clone();
+        let mut sim = SimRuntime::new(4096, 4096, move |_req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            Ok((
+                ResponseHeadEvent::new(HttpVersion::Http2, 200, sid, true),
+                Some(SimStream {
+                    data: p_clone.clone(),
+                    pos: 0,
+                    chunk_step: 4096,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ))
+        });
+        let mut events = VecDeque::new();
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+        let chunk_ev = loop {
+            let ev = events.pop_front().expect("event");
+            if matches!(ev, Event::Net(NetEvent::StreamChunk { .. })) {
+                break ev;
+            }
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        };
+        engine.handle_event_into(chunk_ev, &mut effects);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Write(WriteEffect::PushChunk { .. }))));
+        effects.clear();
+        let tid = *sim
+            .active_timers
+            .iter()
+            .find(|(_, k)| matches!(k, TimerKind::ReadTimeout(_)))
+            .map(|(id, _)| id)
+            .expect("read_timer exists");
+        sim.active_timers.remove(&tid);
+        engine.handle_event_into(Event::Timer(TimerEvent::Fired { timer_id: tid }), &mut effects);
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Timer(TimerEffect::Start { .. }))),
+            "未知长度流 PushingWrite 背压期间绝不得无限续期读超时定时器"
+        );
+    }
+}
+
+#[test]
+fn sim_multi_first_err_immediately_cancels_sibling_workers() {
+    let payload = make_payload(65_536);
+    let path = PathBuf::from("/out/cancel_sib.bin");
+
+    // 3 个离散空洞，worker 0 在读取时返回致命 403 -> worker 1 / 2（在途 Dialing）必须被立即取消
+    let holes = vec![(0u64, 16384u64), (16384, 32768), (32768, 65536)];
+    let packed = PackedTaskMeta::new("https://example.test/sib.bin".parse().unwrap())
+        .with_resume(0, Some("\"s1\"".into()), None, Some(65_536))
+        .with_unfinished_ranges(holes);
+
+    let cfg = PureDownloadConfig {
+        max_connections: 3,
+        min_segment_size: 4096,
+        max_retries: 2,
+        ..Default::default()
+    };
+    let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::File(path.clone()));
+
+    let p_clone = payload.clone();
+    let mut sim = SimRuntime::new(8192, 65536, move |req, next_sid| {
+        *next_sid += 1;
+        let sid = StreamId(*next_sid);
+        let (s, e) = parse_range(req.range_header.as_deref().unwrap(), p_clone.len());
+        let slice = p_clone[s..=e].to_vec();
+        let cl = slice.len().to_string();
+        let cr = format!("bytes {s}-{e}/{}", p_clone.len());
+        Ok((
+            ResponseHeadEvent::from_pairs(
+                HttpVersion::Http2,
+                206,
+                sid,
+                false,
+                [
+                    (b"Content-Length".as_slice(), cl.as_bytes()),
+                    (b"Content-Range".as_slice(), cr.as_bytes()),
+                    (b"ETag".as_slice(), b"\"s1\"".as_slice()),
+                ],
+            ),
+            Some(SimStream {
+                data: slice,
+                pos: 0,
+                chunk_step: 4096,
+                fail_after_bytes: None,
+                read_so_far: 0,
+            }),
+        ))
+    });
+    sim.fs.insert(path.clone(), payload);
+    // 扣留后续拨号请求（worker 1 与 worker 2 保持在 Dialing 挂起态）
+    sim.hold_requests_after_first = true;
+
+    let mut events = VecDeque::new();
+    let mut effects = Vec::new();
+    engine.start_into(&mut effects);
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+
+    // 推进直到进入 RunningMulti 且已发出 worker 1/2 的挂起请求
+    while engine.phase() != EnginePhase::RunningMulti {
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+    assert!(sim.held_requests.len() >= 2, "兄弟 worker 应处于挂起 Dialing 态");
+
+    // 让第一个兄弟请求收到致命 403 -> 另一挂起兄弟请求与 worker 0 必须立即被取消并进入 Failing
+    let (fatal_req_id, _) = sim.held_requests.pop_front().unwrap();
+    engine.handle_event_into(
+        Event::Net(NetEvent::HopResponse {
+            req_id: fatal_req_id,
+            result: Ok(ResponseHeadEvent::new(HttpVersion::Http2, 403, StreamId(999), false)),
+        }),
+        &mut effects,
+    );
+    assert_eq!(engine.phase(), EnginePhase::Failing, "first_err 后应立即取消兄弟并切入 Failing");
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Net(NetEffect::CancelRequest { .. }))),
+        "必须立即发射 CancelRequest 取消挂起的兄弟 worker"
+    );
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+    while !engine.is_terminal() {
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+    assert!(sim.held_requests.is_empty(), "所有挂起兄弟请求必须已取消清空");
+    assert!(sim.active_timers.is_empty());
+    assert!(sim.open_files.is_empty());
+    let fail = engine.into_outcome().unwrap().unwrap_err();
+    assert!(matches!(fail, PureTaskFailure::Inited(_)));
 }

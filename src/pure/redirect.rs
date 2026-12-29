@@ -44,7 +44,94 @@ pub fn is_same_origin(a: &Uri, b: &Uri) -> bool {
     port_a == port_b && host_a.eq_ignore_ascii_case(host_b)
 }
 
-/// 纯函数根据当前 `base` URI 解析 HTTP `Location` 头部值（支持绝对 URL、协议相对 `//`、根相对 `/` 与目录相对路径）。
+/// 连续 `1xx` 临时响应最大允许次数（防止异常服务端无限悬挂连接）。
+const MAX_INTERIM_1XX: usize = 16;
+
+/// 判断字节切片是否为合法 `http` / `https` 绝对 URI，并返回规范化后的 URI。
+fn validate_http_uri(uri: Uri) -> Result<Uri, PureError> {
+    let scheme = uri.scheme_str().unwrap_or("");
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(PureError::Transport(PureTransportError::InvalidUrl(
+            format!("不支持的重定向协议方案: {scheme}"),
+        )));
+    }
+    if uri.authority().is_none() || uri.host().is_none() {
+        return Err(PureError::Transport(PureTransportError::InvalidUrl(
+            format!("重定向 URL 缺少主机名: {uri}"),
+        )));
+    }
+    Ok(normalize_uri_dot_segments(uri))
+}
+
+/// 按 RFC 3986 §5.2.4 规范化路径中的 `.` 与 `..` 点段（保留尾随 `/`）。
+fn remove_dot_segments(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let ends_with_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = String::with_capacity(path.len().max(1));
+    out.push('/');
+    for (i, seg) in stack.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    if ends_with_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+/// 规范化已解析 `Uri` 的路径点段，保留其 `scheme`、`authority` 与 `query`。
+fn normalize_uri_dot_segments(uri: Uri) -> Uri {
+    let orig_path = uri.path();
+    if !orig_path.contains("/.") && orig_path != "." && orig_path != ".." {
+        return uri;
+    }
+    let normalized = remove_dot_segments(orig_path);
+    if normalized == orig_path {
+        return uri;
+    }
+    let mut parts = uri.clone().into_parts();
+    let new_pq = match uri.query() {
+        Some(q) => format!("{normalized}?{q}"),
+        None => normalized,
+    };
+    if let Ok(pq) = new_pq.parse() {
+        parts.path_and_query = Some(pq);
+        if let Ok(rebuilt) = Uri::from_parts(parts) {
+            return rebuilt;
+        }
+    }
+    uri
+}
+
+/// 按 RFC 3986 §3.1 检测字符串是否以 `<scheme>:` 开头。
+fn has_explicit_scheme(s: &str) -> bool {
+    let Some((prefix, _)) = s.split_once(':') else {
+        return false;
+    };
+    let mut bytes = prefix.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// 纯函数根据当前 `base` URI 解析 HTTP `Location` 头部值（RFC 9110 / RFC 3986）：
+/// - 拒绝非法 UTF-8、空值、控制字符（`\r`/`\n`/`\0`）与非 `http`/`https` 协议方案；
+/// - 自动剥离 `#fragment`（纯 `#fragment` 保持 `base` 不变）；
+/// - 支持绝对 URL、协议相对 `//`、纯查询 `?q`、根相对 `/` 与目录相对路径；
+/// - 对路径中的 `.` / `..` 执行 RFC 3986 §5.2.4 点段归并。
 pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureError> {
     let raw = std::str::from_utf8(location_bytes)
         .map_err(|_| PureError::Transport(PureTransportError::H1("Location 包含非法 UTF-8".into())))?
@@ -54,35 +141,56 @@ pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureEr
             "Location 为空".into(),
         )));
     }
+    if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(PureError::Transport(PureTransportError::H1(
+            "Location 包含非法控制字符".into(),
+        )));
+    }
+
+    // 剥离 RFC 3986 fragment（HTTP 请求不发送 fragment）
+    let raw = raw.split('#').next().unwrap_or(raw);
+    if raw.is_empty() {
+        return Ok(base.clone());
+    }
 
     // 1. 协议相对 URL："//cdn.example.com/file"
     if let Some(rest) = raw.strip_prefix("//") {
         let scheme = base.scheme_str().unwrap_or("http");
-        return format!("{scheme}://{rest}")
-            .parse::<Uri>()
-            .map_err(|_| {
-                PureError::Transport(PureTransportError::H1("协议相对 Location 格式非法".into()))
-            });
+        let parsed = format!("{scheme}://{rest}").parse::<Uri>().map_err(|_| {
+            PureError::Transport(PureTransportError::H1("协议相对 Location 格式非法".into()))
+        })?;
+        return validate_http_uri(parsed);
     }
 
-    // 2. 完整绝对 URL（含 scheme）
-    if let Ok(loc) = raw.parse::<Uri>()
-        && loc.scheme().is_some()
-    {
-        return Ok(loc);
+    // 2. 完整绝对 URL（含显式 scheme）
+    if has_explicit_scheme(raw) {
+        let parsed = raw.parse::<Uri>().map_err(|_| {
+            PureError::Transport(PureTransportError::H1("绝对 Location URL 格式非法".into()))
+        })?;
+        return validate_http_uri(parsed);
     }
 
-    // 3. 根相对路径 "/path?q" 或目录相对路径 "sub/file"
+    // 3. 纯查询相对引用："?new=2" 保留 base.path() 并仅替换 query
     let mut parts = base.clone().into_parts();
-    let new_pq = if raw.starts_with('/') {
-        raw.to_string()
+    let (raw_path, raw_query) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
+    let merged_path = if raw_path.is_empty() {
+        base.path().to_string()
+    } else if raw_path.starts_with('/') {
+        remove_dot_segments(raw_path)
     } else {
         let base_path = base.path();
         let dir = match base_path.rfind('/') {
             Some(idx) => &base_path[..=idx],
             None => "/",
         };
-        format!("{dir}{raw}")
+        remove_dot_segments(&format!("{dir}{raw_path}"))
+    };
+    let new_pq = match raw_query {
+        Some(q) => format!("{merged_path}?{q}"),
+        None => merged_path,
     };
     parts.path_and_query = Some(new_pq.parse().map_err(|_| {
         PureError::Transport(PureTransportError::H1("相对 Location 路径非法".into()))
@@ -92,12 +200,8 @@ pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureEr
 }
 
 /// 从单跳响应头提取全部 `Set-Cookie` 字节值。
-pub fn extract_set_cookies(headers: &[(String, Vec<u8>)]) -> Vec<Vec<u8>> {
-    headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-        .map(|(_, v)| v.clone())
-        .collect()
+pub fn extract_set_cookies(head: &ResponseHeadEvent) -> Vec<Vec<u8>> {
+    head.extract_set_cookies()
 }
 
 /// 完成一轮重定向交换后的最终结果。
@@ -129,6 +233,7 @@ pub struct RedirectMachine {
     allow_idle_h1_reuse: bool,
     max_redirects: usize,
     redirected: usize,
+    interim_1xx: usize,
     crossed_origin: bool,
     active_req: RequestId,
     timeout_timer: Option<TimerId>,
@@ -169,6 +274,7 @@ impl RedirectMachine {
             allow_idle_h1_reuse,
             max_redirects,
             redirected: 0,
+            interim_1xx: 0,
             crossed_origin: false,
             active_req: req_id,
             timeout_timer,
@@ -236,8 +342,26 @@ impl RedirectMachine {
             }
         };
 
+        // 跳过 1xx 临时响应（如 100 Continue / 102 Processing / 103 Early Hints；101 Switching Protocols 除外）
+        if (100..200).contains(&head.status) && head.status != 101 {
+            self.interim_1xx += 1;
+            if self.interim_1xx > MAX_INTERIM_1XX {
+                if let Some(tid) = self.timeout_timer.take() {
+                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
+                }
+                out.push(Effect::Net(NetEffect::DiscardStream {
+                    stream_id: head.stream_id,
+                }));
+                return Some(RedirectStep::Failed(PureError::Transport(
+                    PureTransportError::H1("超过连续 1xx 临时响应上限".into()),
+                )));
+            }
+            return Some(RedirectStep::Continue);
+        }
+        self.interim_1xx = 0;
+
         // 提取并存储当前跳下发的全部 Set-Cookie
-        let cookies = extract_set_cookies(&head.headers);
+        let cookies = extract_set_cookies(&head);
         if !cookies.is_empty() {
             out.push(Effect::Net(NetEffect::StoreCookies {
                 url: self.current_url.clone(),
@@ -251,12 +375,8 @@ impl RedirectMachine {
                 stream_id: discarded_stream,
             }));
 
-            let loc = match head
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            {
-                Some((_, v)) => v,
+            let loc = match head.find_header("location") {
+                Some(v) => v,
                 None => {
                     if let Some(tid) = self.timeout_timer.take() {
                         out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
@@ -356,6 +476,72 @@ mod tests {
             resolve_location(&base, b"c.bin").unwrap().to_string(),
             "https://example.com:443/dir/c.bin"
         );
+        // 点段归并、纯查询替换、fragment 剥离与非法 scheme 拦截
+        assert_eq!(
+            resolve_location(&base, b"../other/./file.bin#frag")
+                .unwrap()
+                .to_string(),
+            "https://example.com:443/other/file.bin"
+        );
+        assert_eq!(
+            resolve_location(&base, b"?v=2").unwrap().to_string(),
+            "https://example.com:443/dir/a.bin?v=2"
+        );
+        assert_eq!(
+            resolve_location(&base, b"#only-frag").unwrap().to_string(),
+            "https://example.com:443/dir/a.bin"
+        );
+        assert!(resolve_location(&base, b"javascript:alert(1)").is_err());
+        assert!(resolve_location(&base, b"file:///etc/passwd").is_err());
+        assert!(resolve_location(&base, b"https:///nohost").is_err());
+        assert!(resolve_location(&base, b"///nohost").is_err());
+    }
+
+    #[test]
+    fn redirect_machine_skips_1xx_interim_responses() {
+        let (mut m, _init) = RedirectMachine::start(
+            "http://origin.test/file".parse().unwrap(),
+            RequestHeaders::default(),
+            false,
+            5,
+            RequestId(1),
+            Some((TimerId(9), std::time::Duration::from_secs(10))),
+        );
+        let mut out = Vec::new();
+        let s1 = m
+            .on_hop_response(
+                RequestId(1),
+                Ok(ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http11,
+                    103,
+                    StreamId(1),
+                    false,
+                    [(b"Link".as_slice(), b"</preload>".as_slice())],
+                )),
+                || panic!("1xx 不应分配新 req_id"),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(s1, RedirectStep::Continue);
+        assert!(out.is_empty(), "1xx 不应取消定时器或丢弃流");
+        assert_eq!(m.timeout_timer(), Some(TimerId(9)));
+
+        let s2 = m
+            .on_hop_response(
+                RequestId(1),
+                Ok(ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http11,
+                    200,
+                    StreamId(1),
+                    false,
+                    [(b"Content-Length".as_slice(), b"4096".as_slice())],
+                )),
+                || panic!("200 不应分配新 req_id"),
+                &mut out,
+            )
+            .unwrap();
+        assert!(matches!(s2, RedirectStep::Completed(done) if done.response.status == 200));
+        assert_eq!(m.timeout_timer(), None);
     }
 
     #[test]
@@ -381,16 +567,16 @@ mod tests {
         let step1 = m
             .on_hop_response(
                 RequestId(1),
-                Ok(ResponseHeadEvent {
-                    version: HttpVersion::Http11,
-                    status: 301,
-                    headers: vec![
-                        ("Location".into(), b"/perm".to_vec()),
-                        ("Set-Cookie".into(), b"sid=1; Path=/".to_vec()),
+                Ok(ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http11,
+                    301,
+                    StreamId(10),
+                    false,
+                    [
+                        (b"Location".as_slice(), b"/perm".as_slice()),
+                        (b"Set-Cookie".as_slice(), b"sid=1; Path=/".as_slice()),
                     ],
-                    stream_id: StreamId(10),
-                    connection_close: false,
-                }),
+                )),
                 || RequestId(2),
                 &mut out,
             )
@@ -410,13 +596,13 @@ mod tests {
         let step2 = m
             .on_hop_response(
                 RequestId(2),
-                Ok(ResponseHeadEvent {
-                    version: HttpVersion::Http2,
-                    status: 302,
-                    headers: vec![("Location".into(), b"https://cdn.other/file.bin".to_vec())],
-                    stream_id: StreamId(11),
-                    connection_close: false,
-                }),
+                Ok(ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http2,
+                    302,
+                    StreamId(11),
+                    false,
+                    [(b"Location".as_slice(), b"https://cdn.other/file.bin".as_slice())],
+                )),
                 || RequestId(3),
                 &mut out,
             )
@@ -445,14 +631,14 @@ mod tests {
         let step3 = m
             .on_hop_response(
                 RequestId(3),
-                Ok(ResponseHeadEvent {
-                    version: HttpVersion::Http2,
-                    status: 200,
-                    headers: vec![("Content-Length".into(), b"4096".to_vec())],
-                    stream_id: StreamId(12),
-                    connection_close: false,
-                }),
-                || unreachable!(),
+                Ok(ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http2,
+                    200,
+                    StreamId(12),
+                    false,
+                    [(b"Content-Length".as_slice(), b"4096".as_slice())],
+                )),
+                || panic!("最终响应不应分配新 req_id"),
                 &mut out,
             )
             .unwrap();

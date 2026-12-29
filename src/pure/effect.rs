@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use http::Uri;
+use httparse::Header;
+use smallvec::SmallVec;
 
 use crate::download::interface::DownloadProgress;
 use crate::headers_dsl::RequestHeaders;
@@ -299,15 +301,120 @@ pub enum FsEvent {
     },
 }
 
-/// 单跳 HTTP 响应头完成载荷。
+/// 单条响应头在 [`ResponseHeadEvent::header_buf`] 中的连续字节区间 `(offset, len)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderSlice {
+    pub name_off: u32,
+    pub name_len: u32,
+    pub value_off: u32,
+    pub value_len: u32,
+}
+
+/// 单跳 HTTP 响应头完成载荷（扁平连续字节缓冲 + 切片索引表）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHeadEvent {
     pub version: HttpVersion,
     pub status: u16,
-    pub headers: Vec<(String, Vec<u8>)>,
     pub stream_id: StreamId,
     /// 对端响应是否声明 `Connection: close`（决定 H1 Keep-Alive 能否复用）
     pub connection_close: bool,
+    /// 连续存放全部响应头名称与值的扁平字节缓冲
+    pub header_buf: Vec<u8>,
+    /// 各响应头条目在 `header_buf` 中的 `(offset, len)` 切片表
+    pub header_entries: Vec<HeaderSlice>,
+}
+
+impl ResponseHeadEvent {
+    /// 创建一个空的响应头载荷。
+    pub fn new(
+        version: HttpVersion,
+        status: u16,
+        stream_id: StreamId,
+        connection_close: bool,
+    ) -> Self {
+        Self {
+            version,
+            status,
+            stream_id,
+            connection_close,
+            header_buf: Vec::new(),
+            header_entries: Vec::new(),
+        }
+    }
+
+    /// 便捷构造函数：从 `(name, value)` 字节对列表一次性写入扁平缓冲。
+    pub fn from_pairs<'a>(
+        version: HttpVersion,
+        status: u16,
+        stream_id: StreamId,
+        connection_close: bool,
+        pairs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Self {
+        let mut head = Self::new(version, status, stream_id, connection_close);
+        for (k, v) in pairs {
+            head.push_header(k, v);
+        }
+        head
+    }
+
+    /// 向扁平缓冲追加一条响应头（单次 HTTP 响应头受限于协议上限，正常情况不会超过 `u32::MAX`）。
+    pub fn push_header(&mut self, name: &[u8], value: &[u8]) {
+        let name_off = u32::try_from(self.header_buf.len()).expect("header_buf 超过 u32::MAX");
+        let name_len = u32::try_from(name.len()).expect("header name 超过 u32::MAX");
+        self.header_buf.extend_from_slice(name);
+        let value_off = u32::try_from(self.header_buf.len()).expect("header_buf 超过 u32::MAX");
+        let value_len = u32::try_from(value.len()).expect("header value 超过 u32::MAX");
+        self.header_buf.extend_from_slice(value);
+        self.header_entries.push(HeaderSlice {
+            name_off,
+            name_len,
+            value_off,
+            value_len,
+        });
+    }
+
+    #[inline]
+    fn slice_pair(&self, entry: HeaderSlice) -> (&[u8], &[u8]) {
+        let ns = entry.name_off as usize;
+        let ne = ns + entry.name_len as usize;
+        let vs = entry.value_off as usize;
+        let ve = vs + entry.value_len as usize;
+        (&self.header_buf[ns..ne], &self.header_buf[vs..ve])
+    }
+
+    /// 遍历全部原始 `(name, value)` 字节切片。
+    #[inline]
+    pub fn iter_headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
+        self.header_entries.iter().copied().map(|e| self.slice_pair(e))
+    }
+
+    /// 按 ASCII 忽略大小写查找首个匹配的响应头值。
+    pub fn find_header(&self, name: &str) -> Option<&[u8]> {
+        let target = name.as_bytes();
+        self.iter_headers()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v)
+    }
+
+    /// 提取全部 `Set-Cookie` 响应头值。
+    pub fn extract_set_cookies(&self) -> Vec<Vec<u8>> {
+        self.iter_headers()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(b"set-cookie"))
+            .map(|(_, v)| v.to_vec())
+            .collect()
+    }
+
+    /// 以栈优先 `SmallVec` 将切片表映射为 `&[httparse::Header<'_>]`（常规 ≤32 头零堆分配）。
+    pub fn with_httparse_headers<R>(&self, f: impl FnOnce(&[Header<'_>]) -> R) -> R {
+        let mut headers: SmallVec<[Header<'_>; 32]> =
+            SmallVec::with_capacity(self.header_entries.len());
+        for (name_bytes, value) in self.iter_headers() {
+            if let Ok(name) = std::str::from_utf8(name_bytes) {
+                headers.push(Header { name, value });
+            }
+        }
+        f(&headers)
+    }
 }
 
 /// 单次网络响应体块元信息（零拷贝句柄 + 字节数统计）。
