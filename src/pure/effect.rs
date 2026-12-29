@@ -3,6 +3,8 @@
 //! 本模块定义了 Sans-I/O 下载引擎与外部运行时（`compio`、测试仿真器、模糊测试驱动等）之间的
 //! 唯一契约边界：
 //! - 引擎永不直接触发任何文件、网络、定时器或外部钩子副作用，而是发射强类型的 [`Effect`]；
+//! - 冷路径大载荷（`SendHop`、`RenameFile`、`StoreCookies`、`RecordNonFatalError`）均装箱，
+//!   由编译期静态断言守卫 `size_of::<Effect>() <= 64`，保持逐块热路径 `ReadChunk`/`PushChunk` 极小；
 //! - 运行时执行副作用并将完成结果封装为 [`Event`] 喂回引擎；
 //! - 数据面通过不透明零拷贝令牌 [`ChunkId`] 与 [`ChunkMeta`] 传递元数据，
 //!   使未来接入 `compio` + `MemPool` 4KB 对齐页时保持零多余字节拷贝。
@@ -13,6 +15,7 @@ use std::time::Duration;
 use http::Uri;
 use httparse::Header;
 use smallvec::SmallVec;
+use thiserror::Error;
 
 use crate::headers_dsl::RequestHeaders;
 use crate::pure::config::NormalizedConfig;
@@ -45,9 +48,9 @@ pub struct WriteHandleId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimerId(pub u64);
 
-/// 分段工作状态机标识。
+/// 分段工作状态机标识（与其他相关性 ID 统一为 `u64`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct WorkerId(pub usize);
+pub struct WorkerId(pub u64);
 
 /// 零拷贝数据块/4KB 对齐页所有权令牌（运行时据此在 `MemPool` 槽位中索引实际 `PinData`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -57,6 +60,12 @@ pub struct ChunkId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BatchId(pub u64);
 
+#[inline]
+const fn bump_u64(counter: &mut u64) -> u64 {
+    *counter += 1;
+    *counter
+}
+
 /// 纯确定性单调递增 ID 分配器（零全局状态、可随状态机完整快照）。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IdGen {
@@ -64,7 +73,7 @@ pub struct IdGen {
     next_req: u64,
     next_write_handle: u64,
     next_timer: u64,
-    next_worker: usize,
+    next_worker: u64,
 }
 
 impl IdGen {
@@ -73,29 +82,29 @@ impl IdGen {
         Self::default()
     }
 
+    #[inline]
     pub fn next_op(&mut self) -> OpId {
-        self.next_op += 1;
-        OpId(self.next_op)
+        OpId(bump_u64(&mut self.next_op))
     }
 
+    #[inline]
     pub fn next_req(&mut self) -> RequestId {
-        self.next_req += 1;
-        RequestId(self.next_req)
+        RequestId(bump_u64(&mut self.next_req))
     }
 
+    #[inline]
     pub fn next_write_handle(&mut self) -> WriteHandleId {
-        self.next_write_handle += 1;
-        WriteHandleId(self.next_write_handle)
+        WriteHandleId(bump_u64(&mut self.next_write_handle))
     }
 
+    #[inline]
     pub fn next_timer(&mut self) -> TimerId {
-        self.next_timer += 1;
-        TimerId(self.next_timer)
+        TimerId(bump_u64(&mut self.next_timer))
     }
 
+    #[inline]
     pub fn next_worker(&mut self) -> WorkerId {
-        self.next_worker += 1;
-        WorkerId(self.next_worker)
+        WorkerId(bump_u64(&mut self.next_worker))
     }
 }
 
@@ -112,8 +121,19 @@ pub enum Effect {
     Write(WriteEffect),
     /// 超时与重试退避定时器控制
     Timer(TimerEffect),
-    /// 外部可观测性钩子（非致命错误日志与实时进度）
+    /// 外部可观测性钩子（非致命错误日志）
     Hook(HookEffect),
+}
+
+// 编译期体积守卫：确保冷变体均已装箱，热路径 `Vec<Effect>` 紧凑不膨胀
+const _: () = assert!(std::mem::size_of::<Effect>() <= 64);
+
+/// 原子重命名临时文件的冷路径载荷（装箱放入 [`FsEffect::RenameFile`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameFileEffect {
+    pub op_id: OpId,
+    pub from: PathBuf,
+    pub to: PathBuf,
 }
 
 /// 文件系统副作用。
@@ -140,12 +160,8 @@ pub enum FsEffect {
     SyncFile { op_id: OpId, file_id: FileId },
     /// 显式关闭文件句柄（确保 Windows 原子重命名前已释放句柄）
     CloseFile { op_id: OpId, file_id: FileId },
-    /// 将 `.dtool.part` 临时文件原子重命名为最终目标文件
-    RenameFile {
-        op_id: OpId,
-        from: PathBuf,
-        to: PathBuf,
-    },
+    /// 将 `.dtool.part` 临时文件原子重命名为最终目标文件（冷路径装箱）
+    RenameFile(Box<RenameFileEffect>),
 }
 
 /// 响应体流读取模式。
@@ -194,8 +210,7 @@ impl HopOptions {
     }
 }
 
-/// 单跳 HTTP 请求的冷路径载荷（装箱放入 [`NetEffect::SendHop`]，
-/// 将热路径 [`Effect`] 枚举体积压缩至 80 字节以内，避免逐块 `ReadChunk`/`PushChunk` 携带大结构体）。
+/// 单跳 HTTP 请求的冷路径载荷（装箱放入 [`NetEffect::SendHop`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendHopRequest {
     pub req_id: RequestId,
@@ -205,6 +220,13 @@ pub struct SendHopRequest {
     pub options: HopOptions,
 }
 
+/// 写入 Cookie 容器的冷路径载荷（装箱放入 [`NetEffect::StoreCookies`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreCookiesEffect {
+    pub url: Uri,
+    pub set_cookies: Vec<Vec<u8>>,
+}
+
 /// 网络与协议会话副作用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetEffect {
@@ -212,11 +234,8 @@ pub enum NetEffect {
     SendHop(Box<SendHopRequest>),
     /// 取消尚未完成的在途 HTTP 请求（如流 1 先完成时取消嗅探探测）
     CancelRequest { req_id: RequestId },
-    /// 将单跳响应中的所有 `Set-Cookie` 值写入外部 Cookie 容器
-    StoreCookies {
-        url: Uri,
-        set_cookies: Vec<Vec<u8>>,
-    },
+    /// 将单跳响应中的所有 `Set-Cookie` 值写入外部 Cookie 容器（冷路径装箱）
+    StoreCookies(Box<StoreCookiesEffect>),
     /// 请求从响应体流中读取下一块 4KB 对齐数据页（或首块非对齐补齐字节）
     ReadChunk {
         stream_id: StreamId,
@@ -284,8 +303,8 @@ pub enum TimerEffect {
 /// 外部观测回调副作用（进度查询统一采用拉取式 [`crate::pure::engine::DownloadEngine::progress`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookEffect {
-    /// 记录内部非致命错误（如嗅探回退、验证器重下、单段重试）
-    RecordNonFatalError(PureError),
+    /// 记录内部非致命错误（如嗅探回退、验证器重下、单段重试；冷路径装箱）
+    RecordNonFatalError(Box<PureError>),
 }
 
 // ───────────────────────── 外部事件代数 ─────────────────────────
@@ -340,7 +359,12 @@ pub enum FsEvent {
     },
 }
 
-/// 单条响应头在 [`ResponseHeadEvent::header_buf`] 中的连续字节区间 `(offset, len)`。
+/// 响应头扁平缓冲溢出错误（超出 `u32::MAX` 偏移寻址上限）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("响应头扁平缓冲超出 u32::MAX 寻址上限")]
+pub struct HeaderBufOverflow;
+
+/// 单条响应头在 [`ResponseHeadEvent`] 扁平缓冲中的连续字节区间 `(offset, len)`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderSlice {
     pub name_off: u32,
@@ -349,7 +373,7 @@ pub struct HeaderSlice {
     pub value_len: u32,
 }
 
-/// 单跳 HTTP 响应头完成载荷（扁平连续字节缓冲 + 切片索引表）。
+/// 单跳 HTTP 响应头完成载荷（扁平连续字节缓冲 + 切片索引表；内部缓冲私有以维护切片边界不变量）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHeadEvent {
     pub version: HttpVersion,
@@ -358,9 +382,9 @@ pub struct ResponseHeadEvent {
     /// 对端响应是否声明 `Connection: close`（决定 H1 Keep-Alive 能否复用）
     pub connection_close: bool,
     /// 连续存放全部响应头名称与值的扁平字节缓冲
-    pub header_buf: Vec<u8>,
+    header_buf: Vec<u8>,
     /// 各响应头条目在 `header_buf` 中的 `(offset, len)` 切片表
-    pub header_entries: Vec<HeaderSlice>,
+    header_entries: Vec<HeaderSlice>,
 }
 
 impl ResponseHeadEvent {
@@ -381,28 +405,48 @@ impl ResponseHeadEvent {
         }
     }
 
-    /// 便捷构造函数：从 `(name, value)` 字节对列表一次性写入扁平缓冲。
-    pub fn from_pairs<'a>(
+    /// 从 `(name, value)` 字节对列表构造扁平响应头载荷；若总字节数超出 `u32::MAX` 则返回 [`HeaderBufOverflow`]。
+    pub fn try_from_pairs<'a>(
+        version: HttpVersion,
+        status: u16,
+        stream_id: StreamId,
+        connection_close: bool,
+        pairs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Result<Self, HeaderBufOverflow> {
+        let mut head = Self::new(version, status, stream_id, connection_close);
+        for (k, v) in pairs {
+            head.push_header(k, v)?;
+        }
+        Ok(head)
+    }
+
+    /// 便捷测试/常规构造函数：从 `(name, value)` 字节对列表一次性写入扁平缓冲。
+    #[cfg(test)]
+    pub(crate) fn from_pairs<'a>(
         version: HttpVersion,
         status: u16,
         stream_id: StreamId,
         connection_close: bool,
         pairs: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
     ) -> Self {
-        let mut head = Self::new(version, status, stream_id, connection_close);
-        for (k, v) in pairs {
-            head.push_header(k, v);
-        }
-        head
+        Self::try_from_pairs(version, status, stream_id, connection_close, pairs)
+            .unwrap_or_else(|_| Self::new(version, status, stream_id, connection_close))
     }
 
-    /// 向扁平缓冲追加一条响应头（单次 HTTP 响应头受限于协议上限，正常情况不会超过 `u32::MAX`）。
-    pub fn push_header(&mut self, name: &[u8], value: &[u8]) {
-        let name_off = u32::try_from(self.header_buf.len()).expect("header_buf 超过 u32::MAX");
-        let name_len = u32::try_from(name.len()).expect("header name 超过 u32::MAX");
+    /// 向扁平缓冲追加一条响应头；仅在总字节数超出 `u32::MAX` 寻址上限时返回 [`HeaderBufOverflow`]。
+    pub fn push_header(&mut self, name: &[u8], value: &[u8]) -> Result<(), HeaderBufOverflow> {
+        let cur_len = self.header_buf.len();
+        let name_off = u32::try_from(cur_len).map_err(|_| HeaderBufOverflow)?;
+        let name_len = u32::try_from(name.len()).map_err(|_| HeaderBufOverflow)?;
+        let val_start = cur_len.checked_add(name.len()).ok_or(HeaderBufOverflow)?;
+        let value_off = u32::try_from(val_start).map_err(|_| HeaderBufOverflow)?;
+        let value_len = u32::try_from(value.len()).map_err(|_| HeaderBufOverflow)?;
+        let final_len = val_start
+            .checked_add(value.len())
+            .ok_or(HeaderBufOverflow)?;
+        let _ = u32::try_from(final_len).map_err(|_| HeaderBufOverflow)?;
+
         self.header_buf.extend_from_slice(name);
-        let value_off = u32::try_from(self.header_buf.len()).expect("header_buf 超过 u32::MAX");
-        let value_len = u32::try_from(value.len()).expect("header value 超过 u32::MAX");
         self.header_buf.extend_from_slice(value);
         self.header_entries.push(HeaderSlice {
             name_off,
@@ -410,21 +454,43 @@ impl ResponseHeadEvent {
             value_off,
             value_len,
         });
+        Ok(())
+    }
+
+    /// 只读访问底层扁平字节缓冲。
+    #[inline]
+    pub fn header_buf(&self) -> &[u8] {
+        &self.header_buf
+    }
+
+    /// 只读访问切片索引表。
+    #[inline]
+    pub fn header_entries(&self) -> &[HeaderSlice] {
+        &self.header_entries
+    }
+
+    /// 当前响应头条目总数。
+    #[inline]
+    pub fn header_count(&self) -> usize {
+        self.header_entries.len()
     }
 
     #[inline]
-    fn slice_pair(&self, entry: HeaderSlice) -> (&[u8], &[u8]) {
+    fn slice_pair(&self, entry: HeaderSlice) -> Option<(&[u8], &[u8])> {
         let ns = entry.name_off as usize;
-        let ne = ns + entry.name_len as usize;
+        let ne = ns.checked_add(entry.name_len as usize)?;
         let vs = entry.value_off as usize;
-        let ve = vs + entry.value_len as usize;
-        (&self.header_buf[ns..ne], &self.header_buf[vs..ve])
+        let ve = vs.checked_add(entry.value_len as usize)?;
+        Some((self.header_buf.get(ns..ne)?, self.header_buf.get(vs..ve)?))
     }
 
     /// 遍历全部原始 `(name, value)` 字节切片。
     #[inline]
     pub fn iter_headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
-        self.header_entries.iter().copied().map(|e| self.slice_pair(e))
+        self.header_entries
+            .iter()
+            .copied()
+            .filter_map(|e| self.slice_pair(e))
     }
 
     /// 按 ASCII 忽略大小写查找首个匹配的响应头值。
@@ -444,6 +510,9 @@ impl ResponseHeadEvent {
     }
 
     /// 以栈优先 `SmallVec` 将切片表映射为 `&[httparse::Header<'_>]`（常规 ≤32 头零堆分配）。
+    ///
+    /// 按 RFC 9110 §5.1，合法 HTTP 头部名称必为 ASCII token（合法 UTF-8）；若底层输入包含
+    /// 非 UTF-8 头部名称条目，本方法将静默跳过该条目。
     pub fn with_httparse_headers<R>(&self, f: impl FnOnce(&[Header<'_>]) -> R) -> R {
         let mut headers: SmallVec<[Header<'_>; 32]> =
             SmallVec::with_capacity(self.header_entries.len());
@@ -456,6 +525,26 @@ impl ResponseHeadEvent {
     }
 }
 
+/// 跨协议响应体读取后的底层线上尾随字节状态。
+///
+/// - HTTP/2 与 HTTP/3 为帧边界隔离多路复用流，恒为 [`Self::Clean`]；
+/// - HTTP/1.1 双缓冲向量化读取时，若备用页预读进了当前响应之后的额外字节，上报 [`Self::TrailingBytes`]
+///   以禁止将其误当作干净空闲 Keep-Alive 连接放回连接池。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireTail {
+    #[default]
+    Clean,
+    TrailingBytes,
+}
+
+impl WireTail {
+    /// 是否存在未消费的额外线上残留字节。
+    #[inline]
+    pub const fn has_trailing_bytes(self) -> bool {
+        matches!(self, Self::TrailingBytes)
+    }
+}
+
 /// 单次网络响应体块元信息（零拷贝句柄 + 字节数统计）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkMeta {
@@ -464,18 +553,18 @@ pub struct ChunkMeta {
     pub len: usize,
     /// 本次从线上实际消费的字节数（用于 H1 Keep-Alive 精确边界判定）
     pub wire_len: usize,
-    /// H1 双缓冲备用页中是否仍残留未消费的额外线上字节
-    pub has_trailing_bytes: bool,
+    /// 底层线上缓冲尾随状态（H2/H3 恒为 [`WireTail::Clean`]）
+    pub tail: WireTail,
 }
 
 impl ChunkMeta {
-    /// 构造常规单块元信息（`wire_len == len` 且无备用页残留字节）。
+    /// 构造常规单块元信息（`wire_len == len` 且 `tail == WireTail::Clean`）。
     pub const fn exact(id: ChunkId, len: usize) -> Self {
         Self {
             id,
             len,
             wire_len: len,
-            has_trailing_bytes: false,
+            tail: WireTail::Clean,
         }
     }
 }
@@ -505,8 +594,8 @@ pub enum NetEvent {
     /// 响应体流正常到达末尾（EOF / `END_STREAM` / `FIN` / chunked 0-chunk）
     StreamEof {
         stream_id: StreamId,
-        /// H1 结束时备用缓冲是否仍有未消费的额外线上字节
-        has_trailing_bytes: bool,
+        /// 结束时底层线上缓冲尾随状态（H2/H3 恒为 [`WireTail::Clean`]）
+        tail: WireTail,
     },
     /// 响应体流读取失败
     StreamError {
@@ -524,6 +613,11 @@ pub enum WriteEvent {
         chunk_id: ChunkId,
         result: Result<(), PureIoError>,
     },
+    /// 该写入句柄已成功将 `[start_offset, offset)` 刷出至底层文件（已落盘水位，用于取消/失败时收窄脏区间）
+    FlushedUpTo {
+        handle_id: WriteHandleId,
+        offset: u64,
+    },
     /// 写入句柄已完成 `FlushAndClose` 或 `AbortAndClose`
     HandleClosed {
         handle_id: WriteHandleId,
@@ -535,4 +629,25 @@ pub enum WriteEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerEvent {
     Fired { timer_id: TimerId },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_head_event_defends_corrupted_slice_bounds_without_panicking() {
+        let mut head = ResponseHeadEvent::new(HttpVersion::Http2, 200, StreamId(1), false);
+        head.push_header(b"ETag", b"\"v1\"").unwrap();
+        // 即使内部存在越界/溢出的切片描述，slice_pair 也不得 panic
+        let bad = HeaderSlice {
+            name_off: u32::MAX,
+            name_len: 10,
+            value_off: 0,
+            value_len: 1,
+        };
+        assert_eq!(head.slice_pair(bad), None);
+        assert_eq!(head.find_header("etag"), Some(b"\"v1\"".as_slice()));
+        assert_eq!(head.header_count(), 1);
+    }
 }

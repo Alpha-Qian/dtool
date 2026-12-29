@@ -1,11 +1,12 @@
 //! 定长分段工作协程的 Sans-I/O 扁平状态机（[`Worker`] / [`WorkerState`]）。
 //!
 //! 负责单个并发分段工作者的完整生命周期：
-//! - 复用 [`StreamPump<FixedMeta>`] 原地推进稳态 `Reading <-> PushingWrite` 与看门狗读超时，零堆分配、零大结构体搬移；
+//! - 持有定长元数据 [`FixedMeta`] 并组合底层 [`StreamPump<FixedMeta>`] 原地推进稳态
+//!   `Reading <-> PushingWrite` 与看门狗读超时，消除模块循环依赖；
 //! - 仅在冷路径建连/重定向（[`DialState`]）与终态失败（[`PureError`]）装箱，保持 [`WorkerState`] 紧凑；
 //! - 以 [`CloseDisposition`] 在类型层杜绝 `Err` 与 HTTP/1.1 Keep-Alive 复用并存；
 //! - 单点状态转移，彻底消除重复 `mem::replace` 占位匹配；
-//! - 以 [`TaskRangeStore::peak_active_workers`] 精确统计峰值并发度而非在每次窃取时累加。
+//! - [`TaskRangeStore::mode`] 基于 `peak_active_workers` 纯函数计算，杜绝模式与峰值计数失同步。
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -16,14 +17,14 @@ use crate::pure::config::NormalizedConfig;
 use crate::pure::effect::{
     ChunkId, ChunkMeta, Effect, Event, FileId, HookEffect, HopOptions, IdGen, NetEffect, NetEvent,
     RequestId, ResponseHeadEvent, StreamId, StreamReadMode, TimerEffect, TimerEvent, TimerId,
-    TimerKind, WorkerId, WriteEffect, WriteEvent, WriteHandleId,
+    TimerKind, WireTail, WorkerId, WriteEffect, WriteEvent, WriteHandleId,
 };
-use crate::pure::error::{PureError, PureIoError};
-use crate::pure::range_table::{RangeKey, RangeTable};
+use crate::pure::error::{PureError, PureIoError, TimeoutStage};
+use crate::pure::range_table::{AdvanceOutcome, RangeKey, RangeTable};
 use crate::pure::redirect::{RedirectMachine, RedirectStep};
 use crate::pure::retry::{ErrorClass, classify_error, compute_retry_backoff};
 use crate::pure::schedule::first_align_remain;
-use crate::pure::stream_pump::{FixedMeta, PumpPhase, StreamPump, TimerTickResult};
+use crate::pure::stream_pump::{PumpPhase, StreamPump, TimerTickResult};
 use crate::transport::header_praser::{DefaultHeaderStrategy, HeaderStrategy};
 use crate::transport::interface::HttpVersion;
 
@@ -38,7 +39,6 @@ pub struct TaskRangeStore {
     pub pending_ranges: VecDeque<(u64, u64)>,
     /// 写盘或刷盘失败的脏区间 `[start, end)`，汇总失败断点时并入未完成区间
     pub dirty_ranges: Vec<(u64, u64)>,
-    pub mode: ConnectionMode,
     /// 是否已切入多流分段（决定分段完成后是否参与动态二分窃取）
     pub multi_enabled: bool,
     /// 任一工作者遇致命/不可恢复错误时置位，促使其他工作者立即中止
@@ -51,7 +51,7 @@ pub struct TaskRangeStore {
     pub active_connections: usize,
     /// 当前处于非终态（运行中）的工作者数
     pub active_workers: usize,
-    /// 历史峰值并发工作者数（仅当 `>= 2` 时切入 `ConnectionMode::MutiConnect(peak)`）
+    /// 历史峰值并发工作者数（[`Self::mode`] 基于此值纯函数推导）
     pub peak_active_workers: usize,
 }
 
@@ -62,7 +62,6 @@ impl TaskRangeStore {
             ranges: RangeTable::new(),
             pending_ranges: VecDeque::new(),
             dirty_ranges: Vec::new(),
-            mode: ConnectionMode::SingleConnect,
             multi_enabled: false,
             aborted: false,
             downloaded_bytes: initial_downloaded,
@@ -73,15 +72,22 @@ impl TaskRangeStore {
         }
     }
 
-    /// 登记一个非终态工作者开始运行，更新峰值并发度与 [`ConnectionMode`]。
+    /// 根据历史峰值并发工作者数纯函数推导本次任务的连接模式。
+    #[inline]
+    pub const fn mode(&self) -> ConnectionMode {
+        if self.peak_active_workers >= 2 {
+            ConnectionMode::MutiConnect(self.peak_active_workers)
+        } else {
+            ConnectionMode::SingleConnect
+        }
+    }
+
+    /// 登记一个非终态工作者开始运行，更新峰值并发度。
     #[inline]
     pub fn note_worker_started(&mut self) {
         self.active_workers += 1;
         if self.active_workers > self.peak_active_workers {
             self.peak_active_workers = self.active_workers;
-            if self.peak_active_workers >= 2 {
-                self.mode = ConnectionMode::MutiConnect(self.peak_active_workers);
-            }
         }
     }
 
@@ -91,7 +97,7 @@ impl TaskRangeStore {
         self.active_workers = self.active_workers.saturating_sub(1);
     }
 
-    /// 登记写盘失败的脏区间。
+    /// 登记写盘失败或未落盘的脏区间。
     pub fn record_dirty_range(&mut self, start: u64, end: u64) {
         if start < end {
             self.dirty_ranges.push((start, end));
@@ -116,12 +122,12 @@ impl TaskRangeStore {
     }
 }
 
-// ───────────────────────── 工作者启动模式、重试策略与收窄事件 ─────────────────────────
+// ───────────────────────── 定长流元数据、启动模式、重试策略与收窄事件 ─────────────────────────
 
 /// 单个分段工作状态机的重试语义策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerRetryPolicy {
-    /// 首流直连：单流模式不重连；一旦已切入多流则允许按多流策略从 0 次起重试
+    /// 首流直连：单流模式不重连；一旦已切入多流或区间已通过 `shrink_end` 合法完成则允许续传/窃取
     DirectFirstStream,
     /// 已握手分段流（如嗅探流或空洞首流）：首次断流后从第 0 次重试起拨号续传
     ResetFromZero,
@@ -129,26 +135,48 @@ pub enum WorkerRetryPolicy {
     InAttempt { attempt: usize, dial_end: u64 },
 }
 
+/// 定长 Range 流的元数据（与 [`StreamPump`] 组合使用，避免 `stream_pump` 反向依赖 `worker`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedMeta {
+    pub range_key: RangeKey,
+    pub start_pos: u64,
+    pub requested_len: u64,
+    pub wire_body_bytes: u64,
+    pub committed_bytes: u64,
+    pub advanced_bytes: u64,
+    /// 集中写入调度器已确认成功落盘的最高文件偏移水位（初始等于 `start_pos`）
+    pub flushed_offset: u64,
+    pub retry_policy: WorkerRetryPolicy,
+    pub version: HttpVersion,
+    pub connection_close: bool,
+    pub has_trailing_bytes: bool,
+}
+
+impl FixedMeta {
+    /// 纯函数判定该流在写盘全部成功后是否满足 HTTP/1.1 Keep-Alive 复用不变量。
+    #[inline]
+    pub const fn can_reuse_h1_keep_alive(&self, no_error: bool) -> bool {
+        matches!(self.version, HttpVersion::Http11)
+            && no_error
+            && !self.connection_close
+            && !self.has_trailing_bytes
+            && self.committed_bytes == self.requested_len
+            && self.wire_body_bytes == self.requested_len
+    }
+}
+
 /// 分段工作状态机的启动参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerInit {
-    /// 首流直接消费已握手响应体
-    ExistingDirect {
+    /// 在已握手响应体流上直接启动（通过 `retry_policy` 区分首流直连与可重试分段流）
+    Existing {
         range_key: RangeKey,
         start_pos: u64,
         requested_len: u64,
         stream_id: StreamId,
         version: HttpVersion,
         connection_close: bool,
-    },
-    /// 在已握手分段流上运行（支持断流退避重试）
-    ExistingWithRetry {
-        range_key: RangeKey,
-        initial_start: u64,
-        requested_len: u64,
-        stream_id: StreamId,
-        version: HttpVersion,
-        connection_close: bool,
+        retry_policy: WorkerRetryPolicy,
     },
     /// 新建/复用 Range 请求拉取指定活跃区间
     DialRange { range_key: RangeKey },
@@ -169,7 +197,7 @@ pub enum WorkerEvent {
     },
     StreamEof {
         stream_id: StreamId,
-        has_trailing_bytes: bool,
+        tail: WireTail,
     },
     StreamError {
         stream_id: StreamId,
@@ -179,6 +207,10 @@ pub enum WorkerEvent {
         handle_id: WriteHandleId,
         chunk_id: ChunkId,
         result: Result<(), PureIoError>,
+    },
+    FlushedUpTo {
+        handle_id: WriteHandleId,
+        offset: u64,
     },
     HandleClosed {
         handle_id: WriteHandleId,
@@ -200,13 +232,9 @@ impl TryFrom<Event> for WorkerEvent {
             Event::Net(NetEvent::StreamChunk { stream_id, chunk }) => {
                 Ok(Self::StreamChunk { stream_id, chunk })
             }
-            Event::Net(NetEvent::StreamEof {
-                stream_id,
-                has_trailing_bytes,
-            }) => Ok(Self::StreamEof {
-                stream_id,
-                has_trailing_bytes,
-            }),
+            Event::Net(NetEvent::StreamEof { stream_id, tail }) => {
+                Ok(Self::StreamEof { stream_id, tail })
+            }
             Event::Net(NetEvent::StreamError { stream_id, error }) => {
                 Ok(Self::StreamError { stream_id, error })
             }
@@ -219,6 +247,9 @@ impl TryFrom<Event> for WorkerEvent {
                 chunk_id,
                 result,
             }),
+            Event::Write(WriteEvent::FlushedUpTo { handle_id, offset }) => {
+                Ok(Self::FlushedUpTo { handle_id, offset })
+            }
             Event::Write(WriteEvent::HandleClosed { handle_id, result }) => {
                 Ok(Self::HandleClosed { handle_id, result })
             }
@@ -245,6 +276,7 @@ pub struct ClosingState {
     pub range_key: RangeKey,
     pub start_pos: u64,
     pub advanced_bytes: u64,
+    pub flushed_offset: u64,
     pub handle_id: WriteHandleId,
     pub retry_policy: WorkerRetryPolicy,
     pub disposition: CloseDisposition,
@@ -335,13 +367,14 @@ impl Worker {
         out: &mut Vec<Effect>,
     ) -> Self {
         let state = match init {
-            WorkerInit::ExistingDirect {
+            WorkerInit::Existing {
                 range_key,
                 start_pos,
                 requested_len,
                 stream_id,
                 version,
                 connection_close,
+                retry_policy,
             } => enter_stream(
                 StreamLaunch {
                     range_key,
@@ -350,27 +383,7 @@ impl Worker {
                     stream_id,
                     version,
                     connection_close,
-                    retry_policy: WorkerRetryPolicy::DirectFirstStream,
-                },
-                env,
-                out,
-            ),
-            WorkerInit::ExistingWithRetry {
-                range_key,
-                initial_start,
-                requested_len,
-                stream_id,
-                version,
-                connection_close,
-            } => enter_stream(
-                StreamLaunch {
-                    range_key,
-                    start_pos: initial_start,
-                    requested_len,
-                    stream_id,
-                    version,
-                    connection_close,
-                    retry_policy: WorkerRetryPolicy::ResetFromZero,
+                    retry_policy,
                 },
                 env,
                 out,
@@ -401,55 +414,14 @@ impl Worker {
         }
     }
 
-    /// 若处于失败终态则直接移出装箱错误（并将自身归位为 `Done`），避免任何 `PureError::clone()`。
+    /// 若处于失败终态则直接移出装箱错误（并将自身归位为 `Done`），单次匹配且避免 `PureError::clone()`。
     pub fn take_failed_error(&mut self) -> Option<Box<PureError>> {
-        if !matches!(self.state, WorkerState::Failed(_)) {
-            return None;
-        }
         match std::mem::replace(&mut self.state, WorkerState::Done) {
             WorkerState::Failed(err) => Some(err),
-            _ => None,
-        }
-    }
-
-    /// 零副作用判断外部 [`Event`] 是否定向匹配当前工作者（供稠密 `workers` 切片按槽位扫描）。
-    #[inline]
-    pub fn matches_event(&self, event: &Event) -> bool {
-        match (&self.state, event) {
-            (
-                WorkerState::Dialing(dial),
-                Event::Net(NetEvent::HopResponse { req_id, .. }),
-            ) => dial.redirect.active_req() == *req_id,
-            (
-                WorkerState::Streaming(pump),
-                Event::Net(
-                    NetEvent::StreamChunk { stream_id, .. }
-                    | NetEvent::StreamEof { stream_id, .. }
-                    | NetEvent::StreamError { stream_id, .. },
-                ),
-            ) => pump.matches_stream(*stream_id),
-            (
-                WorkerState::Streaming(pump),
-                Event::Write(WriteEvent::ChunkAccepted {
-                    handle_id,
-                    chunk_id,
-                    ..
-                }),
-            ) => pump.matches_chunk_accepted(*handle_id, *chunk_id),
-            (
-                WorkerState::Closing(closing),
-                Event::Write(WriteEvent::HandleClosed { handle_id, .. }),
-            ) => closing.handle_id == *handle_id,
-            (WorkerState::Streaming(pump), Event::Timer(TimerEvent::Fired { timer_id })) => {
-                pump.matches_timer(*timer_id)
+            other => {
+                self.state = other;
+                None
             }
-            (WorkerState::Backoff(backoff), Event::Timer(TimerEvent::Fired { timer_id })) => {
-                backoff.timer_id == *timer_id
-            }
-            (WorkerState::Dialing(dial), Event::Timer(TimerEvent::Fired { timer_id })) => {
-                dial.redirect.timeout_timer() == Some(*timer_id)
-            }
-            _ => false,
         }
     }
 
@@ -474,9 +446,14 @@ impl Worker {
                     ..
                 },
             ) => pump.matches_chunk_accepted(*handle_id, *chunk_id),
-            (WorkerState::Closing(closing), WorkerEvent::HandleClosed { handle_id, .. }) => {
-                closing.handle_id == *handle_id
+            (WorkerState::Streaming(pump), WorkerEvent::FlushedUpTo { handle_id, .. }) => {
+                pump.core.handle_id == *handle_id
             }
+            (
+                WorkerState::Closing(closing),
+                WorkerEvent::HandleClosed { handle_id, .. }
+                | WorkerEvent::FlushedUpTo { handle_id, .. },
+            ) => closing.handle_id == *handle_id,
             (WorkerState::Streaming(pump), WorkerEvent::TimerFired { timer_id }) => {
                 pump.matches_timer(*timer_id)
             }
@@ -511,8 +488,9 @@ impl Worker {
                     stream_id: pump.core.stream_id,
                 }));
                 if pump.meta.advanced_bytes > 0 {
+                    let dirty_start = pump.meta.flushed_offset.max(pump.meta.start_pos);
                     store.record_dirty_range(
-                        pump.meta.start_pos,
+                        dirty_start,
                         pump.meta.start_pos.saturating_add(pump.meta.advanced_bytes),
                     );
                 }
@@ -532,8 +510,9 @@ impl Worker {
                     out.push(Effect::Net(NetEffect::DiscardStream { stream_id }));
                 }
                 if closing.advanced_bytes > 0 {
+                    let dirty_start = closing.flushed_offset.max(closing.start_pos);
                     store.record_dirty_range(
-                        closing.start_pos,
+                        dirty_start,
                         closing.start_pos.saturating_add(closing.advanced_bytes),
                     );
                 }
@@ -558,10 +537,7 @@ impl Worker {
         pending_handle
     }
 
-    /// 唯一单点事件入口：
-    /// - 稳态热路径（`Streaming` 下的 `StreamChunk` / `ChunkAccepted` / `TimerFired` 续期与背压撤定时器，
-    ///   以及 `Dialing` 下的多跳 `Continue`）原地推进，零状态搬移；
-    /// - 所有跨状态转移统一走值函数 [`transition_state`] 与单点 [`Self::swap_state`]。
+    /// 唯一单点公开事件入口（先检查定向匹配再推进）。
     pub fn handle_event(
         &mut self,
         event: WorkerEvent,
@@ -571,6 +547,17 @@ impl Worker {
         if !self.matches_worker_event(&event) {
             return false;
         }
+        self.handle_event_matched(event, env, out)
+    }
+
+    /// 供已由上层完成 `matches_worker_event` 路由的调用方（如多流调度）直接推进，避免二次匹配检查。
+    pub(crate) fn handle_event_matched(
+        &mut self,
+        event: WorkerEvent,
+        env: &mut WorkerEnv<'_>,
+        out: &mut Vec<Effect>,
+    ) -> bool {
+        debug_assert!(self.matches_worker_event(&event));
 
         // 1. 稳态热路径原地处理（不碰 mem::replace、不搬移 StreamPump<FixedMeta>）
         match (&mut self.state, event) {
@@ -578,56 +565,25 @@ impl Worker {
                 pump.core.read_activity = true;
                 pump.meta.wire_body_bytes =
                     pump.meta.wire_body_bytes.saturating_add(chunk.wire_len as u64);
-                pump.meta.has_trailing_bytes |= chunk.has_trailing_bytes;
+                pump.meta.has_trailing_bytes |= chunk.tail.has_trailing_bytes();
 
                 if chunk.len == 0 {
-                    out.push(Effect::Write(WriteEffect::RecycleChunk {
-                        chunk_id: chunk.id,
-                    }));
-                    let cur_rem = env.store.ranges.remaining(pump.meta.range_key);
-                    self.swap_state(env, |state, env| match state {
-                        WorkerState::Streaming(pump) => {
-                            let err = if cur_rem == 0 {
-                                None
-                            } else {
-                                Some(PureError::UnexpectedEof {
-                                    expected: pump.meta.requested_len,
-                                    actual: pump.meta.requested_len.saturating_sub(cur_rem),
-                                })
-                            };
-                            enter_closing(pump, err, env.store, out)
-                        }
-                        other => other,
-                    });
+                    self.close_after_zero_accepted_chunk(chunk.id, env, out);
                     return true;
                 }
 
-                let (accepted, finished) = env.store.ranges.advance_range(pump.meta.range_key, chunk.len);
+                let (accepted, finished) = match env.store.ranges.advance_range(pump.meta.range_key, chunk.len) {
+                    AdvanceOutcome::Advanced { accepted, finished } => (accepted, finished),
+                    AdvanceOutcome::StaleKey => (0, true),
+                };
                 pump.meta.advanced_bytes = pump.meta.advanced_bytes.saturating_add(accepted);
 
                 if accepted > 0 {
-                    pump.begin_push(chunk.id, accepted, finished, out);
+                    pump.begin_push(chunk.id, accepted as usize, finished, out);
                     return true;
                 }
 
-                out.push(Effect::Write(WriteEffect::RecycleChunk {
-                    chunk_id: chunk.id,
-                }));
-                let cur_rem = env.store.ranges.remaining(pump.meta.range_key);
-                self.swap_state(env, |state, env| match state {
-                    WorkerState::Streaming(pump) => {
-                        let err = if cur_rem == 0 {
-                            None
-                        } else {
-                            Some(PureError::UnexpectedEof {
-                                expected: pump.meta.requested_len,
-                                actual: pump.meta.requested_len.saturating_sub(cur_rem),
-                            })
-                        };
-                        enter_closing(pump, err, env.store, out)
-                    }
-                    other => other,
-                });
+                self.close_after_zero_accepted_chunk(chunk.id, env, out);
                 true
             }
             (
@@ -644,9 +600,10 @@ impl Worker {
                 else {
                     return false;
                 };
-                pump.meta.committed_bytes = pump.meta.committed_bytes.saturating_add(accepted);
+                let accepted_u64 = u64::from(accepted);
+                pump.meta.committed_bytes = pump.meta.committed_bytes.saturating_add(accepted_u64);
                 pump.consume_first_align(accepted);
-                env.store.advance_progress(accepted);
+                env.store.advance_progress(accepted_u64);
 
                 let remain = env.store.ranges.remaining(pump.meta.range_key);
                 if !finish_after_accept && !env.store.aborted && remain > 0 {
@@ -660,6 +617,14 @@ impl Worker {
                 });
                 true
             }
+            (WorkerState::Streaming(pump), WorkerEvent::FlushedUpTo { offset, .. }) => {
+                pump.meta.flushed_offset = pump.meta.flushed_offset.max(offset);
+                true
+            }
+            (WorkerState::Closing(closing), WorkerEvent::FlushedUpTo { offset, .. }) => {
+                closing.flushed_offset = closing.flushed_offset.max(offset);
+                true
+            }
             (WorkerState::Streaming(pump), WorkerEvent::TimerFired { timer_id }) => {
                 match pump.on_read_timer(timer_id, env.config.read_timeout, env.ids, out) {
                     TimerTickResult::Ignored => false,
@@ -669,7 +634,7 @@ impl Worker {
                             WorkerState::Streaming(pump) => enter_closing(
                                 pump,
                                 Some(PureError::Timeout {
-                                    stage: "响应体读取",
+                                    stage: TimeoutStage::FixedBody,
                                 }),
                                 env.store,
                                 out,
@@ -771,6 +736,31 @@ impl Worker {
         }
     }
 
+    /// 回收空块或过期键对应的零接收块，并按当前区间剩余量决定正常收尾还是提前 EOF 错误。
+    fn close_after_zero_accepted_chunk(
+        &mut self,
+        chunk_id: ChunkId,
+        env: &mut WorkerEnv<'_>,
+        out: &mut Vec<Effect>,
+    ) {
+        out.push(Effect::Write(WriteEffect::RecycleChunk { chunk_id }));
+        self.swap_state(env, |state, env| match state {
+            WorkerState::Streaming(pump) => {
+                let cur_rem = env.store.ranges.remaining(pump.meta.range_key);
+                let err = if cur_rem == 0 {
+                    None
+                } else {
+                    Some(PureError::UnexpectedEof {
+                        expected: pump.meta.requested_len,
+                        actual: pump.meta.requested_len.saturating_sub(cur_rem),
+                    })
+                };
+                enter_closing(pump, err, env.store, out)
+            }
+            other => other,
+        });
+    }
+
     /// 唯一单点状态替换（按值消费旧状态并同步维护 `active_workers` 计数）。
     #[inline]
     fn swap_state(
@@ -804,13 +794,8 @@ fn transition_state(
     out: &mut Vec<Effect>,
 ) -> WorkerState {
     match (state, ev) {
-        (
-            WorkerState::Streaming(mut pump),
-            WorkerEvent::StreamEof {
-                has_trailing_bytes, ..
-            },
-        ) => {
-            pump.meta.has_trailing_bytes |= has_trailing_bytes;
+        (WorkerState::Streaming(mut pump), WorkerEvent::StreamEof { tail, .. }) => {
+            pump.meta.has_trailing_bytes |= tail.has_trailing_bytes();
             let cur_rem = env.store.ranges.remaining(pump.meta.range_key);
             let err = if cur_rem == 0 {
                 None
@@ -872,7 +857,7 @@ fn enter_stream(launch: StreamLaunch, env: &mut WorkerEnv<'_>, out: &mut Vec<Eff
         direct_io_enabled: env.direct_io_enabled,
     }));
 
-    let align_rem = first_align_remain(launch.start_pos, env.config.buffer_size) as u32;
+    let align_rem = first_align_remain(launch.start_pos, env.config.buffer_size) as u16;
     let mut pump = StreamPump::new(
         launch.stream_id,
         handle_id,
@@ -884,6 +869,7 @@ fn enter_stream(launch: StreamLaunch, env: &mut WorkerEnv<'_>, out: &mut Vec<Eff
             wire_body_bytes: 0,
             committed_bytes: 0,
             advanced_bytes: 0,
+            flushed_offset: launch.start_pos,
             retry_policy: launch.retry_policy,
             version: launch.version,
             connection_close: launch.connection_close,
@@ -908,7 +894,7 @@ fn issue_fixed_read(
 ) {
     let buf_size = env.config.buffer_size;
     let (want, is_exact_tail) = if pump.core.first_align_remain > 0 {
-        let need = remain.min(pump.core.first_align_remain as u64) as usize;
+        let need = remain.min(u64::from(pump.core.first_align_remain)) as usize;
         (need, remain <= need as u64)
     } else {
         let need = remain.min(buf_size as u64) as usize;
@@ -965,6 +951,7 @@ fn enter_closing(
         range_key: pump.meta.range_key,
         start_pos: pump.meta.start_pos,
         advanced_bytes: pump.meta.advanced_bytes,
+        flushed_offset: pump.meta.flushed_offset,
         handle_id: pump.core.handle_id,
         retry_policy: pump.meta.retry_policy,
         disposition,
@@ -981,8 +968,9 @@ fn finish_closing(
     let write_failed =
         result.is_err() || matches!(&closing.disposition, CloseDisposition::Err(PureError::Io(_)));
     if write_failed && closing.advanced_bytes > 0 {
+        let dirty_start = closing.flushed_offset.max(closing.start_pos);
         env.store.record_dirty_range(
-            closing.start_pos,
+            dirty_start,
             closing.start_pos.saturating_add(closing.advanced_bytes),
         );
     }
@@ -1025,24 +1013,27 @@ fn handle_stream_error(
     let max_attempts = env.config.max_retries.saturating_add(1);
     match ctx.retry_policy {
         WorkerRetryPolicy::DirectFirstStream => {
-            let can_retry_as_multi = classify_error(&err) == ErrorClass::Retryable
-                && env.store.multi_enabled
-                && !env.store.aborted
-                && env.store.ranges.remaining(ctx.range_key) > 0;
-            if can_retry_as_multi {
-                out.push(Effect::Hook(HookEffect::RecordNonFatalError(err)));
-                enter_dial_with_retries(ctx.worker_id, ctx.range_key, 0, env, out)
-            } else {
-                env.store.aborted = true;
-                WorkerState::Failed(Box::new(err))
+            if classify_error(&err) == ErrorClass::Retryable && !env.store.aborted {
+                if env.store.ranges.remaining(ctx.range_key) == 0 {
+                    // 区间已被 shrink_end 合法完成（例如嗅探在 p1 == probe_start 处缩减了区间），
+                    // 余尾断流不应误杀整任务，平滑转入动态窃取/结束。
+                    out.push(Effect::Hook(HookEffect::RecordNonFatalError(Box::new(err))));
+                    return enter_steal(ctx.worker_id, env, out);
+                }
+                if env.store.multi_enabled {
+                    out.push(Effect::Hook(HookEffect::RecordNonFatalError(Box::new(err))));
+                    return enter_dial_with_retries(ctx.worker_id, ctx.range_key, 0, env, out);
+                }
             }
+            env.store.aborted = true;
+            WorkerState::Failed(Box::new(err))
         }
         WorkerRetryPolicy::ResetFromZero => {
             if classify_error(&err) == ErrorClass::Fatal {
                 env.store.aborted = true;
                 return WorkerState::Failed(Box::new(err));
             }
-            out.push(Effect::Hook(HookEffect::RecordNonFatalError(err)));
+            out.push(Effect::Hook(HookEffect::RecordNonFatalError(Box::new(err))));
             if env.store.ranges.remaining(ctx.range_key) > 0 {
                 enter_dial_with_retries(ctx.worker_id, ctx.range_key, 0, env, out)
             } else {
@@ -1055,15 +1046,15 @@ fn handle_stream_error(
                 return WorkerState::Failed(Box::new(err));
             }
             let last_err_msg = err.to_string();
-            out.push(Effect::Hook(HookEffect::RecordNonFatalError(err)));
+            out.push(Effect::Hook(HookEffect::RecordNonFatalError(Box::new(err))));
             let Some(range) = env.store.ranges.get(ctx.range_key) else {
                 return enter_steal(ctx.worker_id, env, out);
             };
-            if attempt + 1 >= max_attempts {
+            if attempt_exhausted(attempt, max_attempts) {
                 env.store.aborted = true;
                 return WorkerState::Failed(Box::new(PureError::RetriesExhausted {
                     start: range.process(),
-                    end: range.end.max(dial_end),
+                    end: range.end().max(dial_end),
                     last_error: last_err_msg,
                 }));
             }
@@ -1084,13 +1075,13 @@ fn handle_dial_error(
         return WorkerState::Failed(Box::new(err));
     }
     let last_err_msg = err.to_string();
-    out.push(Effect::Hook(HookEffect::RecordNonFatalError(err)));
+    out.push(Effect::Hook(HookEffect::RecordNonFatalError(Box::new(err))));
     if attempt_exhausted(ctx.attempt, max_attempts) {
         let (start, end) = env
             .store
             .ranges
             .get(ctx.range_key)
-            .map_or((ctx.start, ctx.end), |r| (r.process(), r.end));
+            .map_or((ctx.start, ctx.end), |r| (r.process(), r.end()));
         env.store.aborted = true;
         return WorkerState::Failed(Box::new(PureError::RetriesExhausted {
             start,
@@ -1115,15 +1106,14 @@ fn enter_dial_with_retries(
 ) -> WorkerState {
     let max_attempts = env.config.max_retries.saturating_add(1);
     if attempt >= max_attempts {
-        let (start, end) = env
-            .store
-            .ranges
-            .get(range_key)
-            .map_or((0, 0), |r| (r.process(), r.end));
+        let Some(range) = env.store.ranges.get(range_key) else {
+            // 区间已被合法完成或缩减移除，不得伪造 [0, 0) RetriesExhausted
+            return enter_steal(worker_id, env, out);
+        };
         env.store.aborted = true;
         return WorkerState::Failed(Box::new(PureError::RetriesExhausted {
-            start,
-            end,
+            start: range.process(),
+            end: range.end(),
             last_error: "分段重试次数已耗尽".to_string(),
         }));
     }
@@ -1164,7 +1154,7 @@ fn begin_dial_attempt(
         return enter_steal(worker_id, env, out);
     };
     let start = range.process();
-    let end = range.end;
+    let end = range.end();
     if start >= end {
         return enter_steal(worker_id, env, out);
     }
@@ -1271,13 +1261,14 @@ mod tests {
         let wid = env.ids.next_worker();
         let mut w = Worker::start(
             wid,
-            WorkerInit::ExistingDirect {
+            WorkerInit::Existing {
                 range_key: key,
                 start_pos: 0,
                 requested_len: 16_384,
                 stream_id: StreamId(1),
                 version: HttpVersion::Http2,
                 connection_close: false,
+                retry_policy: WorkerRetryPolicy::DirectFirstStream,
             },
             &mut env,
             &mut out,
@@ -1312,7 +1303,7 @@ mod tests {
         assert!(w.handle_event(
             WorkerEvent::StreamEof {
                 stream_id: StreamId(1),
-                has_trailing_bytes: false,
+                tail: WireTail::Clean,
             },
             &mut env,
             &mut out,
@@ -1358,13 +1349,14 @@ mod tests {
         let wid = env.ids.next_worker();
         let mut w = Worker::start(
             wid,
-            WorkerInit::ExistingDirect {
+            WorkerInit::Existing {
                 range_key: key,
                 start_pos: 0,
                 requested_len: 16_384,
                 stream_id: StreamId(1),
                 version: HttpVersion::Http2,
                 connection_close: false,
+                retry_policy: WorkerRetryPolicy::DirectFirstStream,
             },
             &mut env,
             &mut out,
@@ -1413,27 +1405,27 @@ mod tests {
     #[test]
     fn peak_active_workers_tracks_real_concurrency_not_steal_count() {
         let mut store = TaskRangeStore::new(0, Some(65_536));
-        assert_eq!(store.mode, ConnectionMode::SingleConnect);
+        assert_eq!(store.mode(), ConnectionMode::SingleConnect);
 
         // 仅 1 个工作者串行执行多个区间，始终保持 SingleConnect
         store.note_worker_started();
         assert_eq!(store.peak_active_workers, 1);
-        assert_eq!(store.mode, ConnectionMode::SingleConnect);
+        assert_eq!(store.mode(), ConnectionMode::SingleConnect);
         store.note_worker_finished();
         store.note_worker_started();
         assert_eq!(store.peak_active_workers, 1);
-        assert_eq!(store.mode, ConnectionMode::SingleConnect);
+        assert_eq!(store.mode(), ConnectionMode::SingleConnect);
 
         // 并发出现第 2、第 3 个工作者时，记录峰值并发度 3
         store.note_worker_started();
         store.note_worker_started();
         assert_eq!(store.peak_active_workers, 3);
-        assert_eq!(store.mode, ConnectionMode::MutiConnect(3));
+        assert_eq!(store.mode(), ConnectionMode::MutiConnect(3));
         store.note_worker_finished();
         store.note_worker_finished();
         store.note_worker_finished();
         assert_eq!(store.active_workers, 0);
-        assert_eq!(store.mode, ConnectionMode::MutiConnect(3));
+        assert_eq!(store.mode(), ConnectionMode::MutiConnect(3));
     }
 
     #[test]
@@ -1472,5 +1464,12 @@ mod tests {
             other => panic!("expected RetriesExhausted failure, got {other:?}"),
         }
         assert!(env.store.aborted);
+
+        // P1-8: 若区间已移除，触达 attempt >= max_attempts 必须转为 Done/窃取而非伪造 [0, 0) 报错
+        env.store.aborted = false;
+        env.store.ranges.shrink_end(key, 4096);
+        let state_removed = enter_dial_with_retries(WorkerId(1), key, 1, &mut env, &mut out);
+        assert!(matches!(state_removed, WorkerState::Done));
+        assert!(!env.store.aborted);
     }
 }

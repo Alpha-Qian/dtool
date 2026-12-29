@@ -3,9 +3,10 @@
 //! 与 [`crate::download::error::DownloadError`] 不同，本模块中的所有错误类型均满足
 //! `Clone + PartialEq + Eq`，不包含非纯 OS 句柄或不可比较的 `std::io::Error`，
 //! 便于 Sans-I/O 确定性状态机快照、重放与属性测试，同时提供与旧错误体系的映射
-//! （注：保留致命/可重试分类语义与可读错误消息，反向转换回旧类型时为**有损映射**——
-//! 部分细粒度变体与 `raw_os_error` 会降级为文本消息或通用 `io::Error`）。
+//! （注：保留致命/可重试分类语义与可读错误消息，反向转换回旧类型时部分底层细节与
+//! `raw_os_error` 为有损映射）。
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,10 +14,12 @@ use thiserror::Error;
 
 use crate::download::error::{DownloadError, TransportError};
 use crate::download::result::{TaskFailure, TaskInitedError, TaskUninitedError};
+use crate::headers_dsl::HeaderDslError;
 use crate::transport::h2::H2Error;
 use crate::transport::h3::H3Error;
 use crate::transport::header_praser::{HeaderError, PackedTaskMeta};
 use crate::transport::http_methods::H1Error;
+use crate::transport::interface::HttpVersion;
 use crate::transport::tls::TlsError;
 
 /// 可克隆、可比较的纯值 I/O 错误描述（与 [`std::io::Error`] 双向转换）。
@@ -80,6 +83,50 @@ impl From<PureIoError> for io::Error {
     }
 }
 
+/// 网络超时发生的强类型阶段标识（替代自由字符串）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimeoutStage {
+    /// 单次建连与响应头读取（含重定向）
+    ConnectHead,
+    /// 定长/Range 响应体读取
+    FixedBody,
+    /// HTTP/1.1 分块响应体读取
+    ChunkedBody,
+    /// 未知总长度 EOF / END_STREAM / FIN 响应体读取
+    EofBody,
+}
+
+impl TimeoutStage {
+    /// 返回可读中文阶段描述（供日志与映射回 [`DownloadError::Timeout`]）。
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectHead => "连接与响应头读取",
+            Self::FixedBody => "响应体读取",
+            Self::ChunkedBody => "分块响应体读取",
+            Self::EofBody => "EOF 响应体读取",
+        }
+    }
+
+    fn from_legacy_str(stage: &str) -> Self {
+        if stage.contains("分块") || stage.contains("chunk") {
+            Self::ChunkedBody
+        } else if stage.contains("EOF") || stage.contains("eof") {
+            Self::EofBody
+        } else if stage.contains("连接") || stage.contains("头") || stage.contains("head") {
+            Self::ConnectHead
+        } else {
+            Self::FixedBody
+        }
+    }
+}
+
+impl fmt::Display for TimeoutStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// HTTP 重定向与 1xx 临时响应确定性错误（一律不可重试）。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RedirectError {
@@ -103,18 +150,21 @@ pub enum PureTransportError {
     /// 响应头策略校验错误（如 206 拒绝、Content-Range 不匹配、ValidatorMismatch）
     #[error("响应头校验错误: {0}")]
     Header(#[from] HeaderError),
-    /// 声明式请求头 DSL 编译错误（确定性不可重试）
+    /// 声明式请求头 DSL 编译错误（确定性不可重试，无损保留 [`HeaderDslError`]）
     #[error("请求头 DSL 编译错误: {0}")]
-    HeaderDsl(String),
+    HeaderDsl(#[from] HeaderDslError),
     /// HTTP 重定向与 1xx 临时响应确定性错误（确定性不可重试）
     #[error("重定向错误: {0}")]
     Redirect(#[from] RedirectError),
     /// HTTP/1.1 响应头过大（确定性不可重试）
     #[error("HTTP 响应头超出最大限制")]
     HeadTooLarge,
-    /// 非法 URL 或不支持的协议方案（确定性不可重试）
-    #[error("无效的 URL 或协议方案: {0}")]
-    InvalidUrl(String),
+    /// 非法 URL 或不支持的协议方案（确定性不可重试，保留可选协议来源）
+    #[error("无效的 URL 或协议方案: {detail}")]
+    InvalidUrl {
+        version: Option<HttpVersion>,
+        detail: String,
+    },
     /// TLS 确定性配置/证书/ALPN 错误（确定性不可重试）
     #[error("TLS 致命错误: {0}")]
     TlsFatal(String),
@@ -147,6 +197,16 @@ pub enum PureTransportError {
     Cookie(String),
 }
 
+impl PureTransportError {
+    /// 构造无特定协议版本的非法 URL 传输错误。
+    pub fn invalid_url(detail: impl Into<String>) -> Self {
+        Self::InvalidUrl {
+            version: None,
+            detail: detail.into(),
+        }
+    }
+}
+
 /// 纯值下载引擎错误。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PureError {
@@ -163,9 +223,7 @@ pub enum PureError {
     #[error("连接提前关闭（预期 {expected} 字节，实际仅收到 {actual} 字节）")]
     UnexpectedEof { expected: u64, actual: u64 },
     #[error("网络操作超时 ({stage})")]
-    Timeout { stage: &'static str },
-    #[error("下载速度过慢触发中断")]
-    TooSlow,
+    Timeout { stage: TimeoutStage },
     #[error("分段 [{start}, {end}) 重试耗尽: {last_error}")]
     RetriesExhausted {
         start: u64,
@@ -268,10 +326,9 @@ impl PureTaskFailure {
     }
 }
 
-// ───────────────────────── 与既有 DownloadError / TaskFailure 的有损映射 ─────────────────────────
-// 说明：正向（旧 -> 纯）保留确定性重试分类所需的语义标签；反向（纯 -> 旧）因旧子错误类型
-// 部分字段不可无损重建（如 `H1Error`/`H2Error`/`H3Error`/`TlsError` 原变体、`HeaderDsl` 与
-// `raw_os_error`），会降级为 `Io`/`Handshake`/`Protocol`/`Connect` 消息变体。
+// ───────────────────────── 与既有 DownloadError / TaskFailure 的映射 ─────────────────────────
+// 说明：正向（旧 -> 纯）保留确定性重试分类所需的语义标签；反向（纯 -> 旧）对 `Header` /
+// `HeaderDsl` / `InvalidUrl` 协议来源与 `ProtocolFatal` 保持结构化映射，其余底层细节降级为消息变体。
 
 impl From<&DownloadError> for PureError {
     fn from(err: &DownloadError) -> Self {
@@ -287,8 +344,13 @@ impl From<&DownloadError> for PureError {
                 expected: *expected,
                 actual: *actual,
             },
-            DownloadError::Timeout { stage } => Self::Timeout { stage },
-            DownloadError::TooSlow => Self::TooSlow,
+            DownloadError::Timeout { stage } => Self::Timeout {
+                stage: TimeoutStage::from_legacy_str(stage),
+            },
+            // 纯引擎内核不设独立速度看门狗，旧版 TooSlow 映射为可重试的响应体读取超时
+            DownloadError::TooSlow => Self::Timeout {
+                stage: TimeoutStage::FixedBody,
+            },
             DownloadError::RetriesExhausted {
                 start,
                 end,
@@ -307,7 +369,7 @@ impl From<&TransportError> for PureTransportError {
     fn from(err: &TransportError) -> Self {
         match err {
             TransportError::Header(h) => Self::Header(h.clone()),
-            TransportError::HeaderDsl(d) => Self::HeaderDsl(d.to_string()),
+            TransportError::HeaderDsl(d) => Self::HeaderDsl(d.clone()),
             TransportError::Chunked(e) => Self::Chunked(PureIoError::from(e)),
             TransportError::Dns(s) => Self::Dns(s.clone()),
             TransportError::Connect(s) => Self::Connect(s.clone()),
@@ -315,8 +377,11 @@ impl From<&TransportError> for PureTransportError {
             TransportError::H1(h1) => match h1 {
                 H1Error::MaxRedirect(n) => Self::Redirect(RedirectError::MaxRedirect(*n)),
                 H1Error::HeadTooLarge => Self::HeadTooLarge,
-                H1Error::InvalidUrl => Self::InvalidUrl("HTTP/1.1 无效 URL".to_string()),
-                H1Error::HeaderDsl(d) => Self::HeaderDsl(d.to_string()),
+                H1Error::InvalidUrl => Self::InvalidUrl {
+                    version: Some(HttpVersion::Http11),
+                    detail: "HTTP/1.1 无效 URL".to_string(),
+                },
+                H1Error::HeaderDsl(d) => Self::HeaderDsl(d.clone()),
                 other => Self::H1(other.to_string()),
             },
             TransportError::Tls(tls) => match tls {
@@ -326,16 +391,25 @@ impl From<&TransportError> for PureTransportError {
                 other => Self::Tls(other.to_string()),
             },
             TransportError::H2(h2) => match h2 {
-                H2Error::InvalidUrl => Self::InvalidUrl("HTTP/2 无效 URL".to_string()),
+                H2Error::InvalidUrl => Self::InvalidUrl {
+                    version: Some(HttpVersion::Http2),
+                    detail: "HTTP/2 无效 URL".to_string(),
+                },
                 H2Error::InvalidHeader(_) => Self::ProtocolFatal(h2.to_string()),
-                H2Error::HeaderDsl(d) => Self::HeaderDsl(d.to_string()),
+                H2Error::HeaderDsl(d) => Self::HeaderDsl(d.clone()),
                 other => Self::H2(other.to_string()),
             },
             TransportError::H3(h3) => match h3 {
-                H3Error::UnsupportedScheme(s) => Self::InvalidUrl(format!("HTTP/3 不支持协议: {s}")),
-                H3Error::InvalidUrl => Self::InvalidUrl("HTTP/3 无效 URL".to_string()),
+                H3Error::UnsupportedScheme(s) => Self::InvalidUrl {
+                    version: Some(HttpVersion::Http3),
+                    detail: format!("HTTP/3 不支持协议: {s}"),
+                },
+                H3Error::InvalidUrl => Self::InvalidUrl {
+                    version: Some(HttpVersion::Http3),
+                    detail: "HTTP/3 无效 URL".to_string(),
+                },
                 H3Error::InvalidHeader(_) => Self::ProtocolFatal(h3.to_string()),
-                H3Error::HeaderDsl(d) => Self::HeaderDsl(d.to_string()),
+                H3Error::HeaderDsl(d) => Self::HeaderDsl(d.clone()),
                 H3Error::Tls(t) => Self::TlsFatal(t.to_string()),
                 other => Self::H3(other.to_string()),
             },
@@ -347,21 +421,26 @@ impl From<PureTransportError> for TransportError {
     fn from(err: PureTransportError) -> Self {
         match err {
             PureTransportError::Header(h) => Self::Header(h),
-            PureTransportError::HeaderDsl(msg) => {
-                Self::Connect(format!("请求头 DSL 编译错误: {msg}"))
-            }
+            PureTransportError::HeaderDsl(dsl) => Self::HeaderDsl(dsl),
             PureTransportError::Redirect(RedirectError::MaxRedirect(n)) => {
                 Self::H1(H1Error::MaxRedirect(n))
             }
-            PureTransportError::Redirect(other) => {
-                Self::H1(H1Error::Io(io::Error::new(io::ErrorKind::InvalidData, other.to_string())))
-            }
+            PureTransportError::Redirect(other) => Self::H1(H1Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                other.to_string(),
+            ))),
             PureTransportError::HeadTooLarge => Self::H1(H1Error::HeadTooLarge),
-            PureTransportError::InvalidUrl(_) => Self::H1(H1Error::InvalidUrl),
+            PureTransportError::InvalidUrl { version, .. } => match version {
+                Some(HttpVersion::Http2) => Self::H2(H2Error::InvalidUrl),
+                Some(HttpVersion::Http3) => Self::H3(H3Error::InvalidUrl),
+                Some(HttpVersion::Http11) | None => Self::H1(H1Error::InvalidUrl),
+            },
             PureTransportError::TlsFatal(msg) | PureTransportError::Tls(msg) => {
                 Self::Tls(TlsError::Handshake(msg))
             }
-            PureTransportError::ProtocolFatal(msg) => Self::H2(H2Error::Io(msg)),
+            PureTransportError::ProtocolFatal(_) => {
+                Self::H2(H2Error::InvalidHeader("协议请求构造致命错误"))
+            }
             PureTransportError::H1(msg) => Self::H1(H1Error::Io(io::Error::other(msg))),
             PureTransportError::H2(msg) => Self::H2(H2Error::Io(msg)),
             PureTransportError::H3(msg) => Self::H3(H3Error::Protocol(msg)),
@@ -383,8 +462,9 @@ impl From<PureError> for DownloadError {
             PureError::UnexpectedEof { expected, actual } => {
                 Self::UnexpectedEof { expected, actual }
             }
-            PureError::Timeout { stage } => Self::Timeout { stage },
-            PureError::TooSlow => Self::TooSlow,
+            PureError::Timeout { stage } => Self::Timeout {
+                stage: stage.as_str(),
+            },
             PureError::RetriesExhausted {
                 start,
                 end,
@@ -433,5 +513,34 @@ mod tests {
             legacy.working_path(),
             Some(Path::new("/out/a.bin.dtool.part"))
         );
+    }
+
+    #[test]
+    fn transport_error_reverse_mapping_preserves_dsl_and_protocol_origin() {
+        let dsl_err = HeaderDslError::InvalidName("bad\r\n".into());
+        let pure_dsl = PureTransportError::HeaderDsl(dsl_err.clone());
+        let back_dsl: TransportError = pure_dsl.into();
+        assert!(matches!(back_dsl, TransportError::HeaderDsl(e) if e == dsl_err));
+
+        let back_h2_url: TransportError = PureTransportError::InvalidUrl {
+            version: Some(HttpVersion::Http2),
+            detail: "bad".into(),
+        }
+        .into();
+        assert!(matches!(back_h2_url, TransportError::H2(H2Error::InvalidUrl)));
+
+        let back_h3_url: TransportError = PureTransportError::InvalidUrl {
+            version: Some(HttpVersion::Http3),
+            detail: "bad".into(),
+        }
+        .into();
+        assert!(matches!(back_h3_url, TransportError::H3(H3Error::InvalidUrl)));
+
+        let back_proto_fatal: TransportError =
+            PureTransportError::ProtocolFatal("bad header".into()).into();
+        assert!(matches!(
+            back_proto_fatal,
+            TransportError::H2(H2Error::InvalidHeader(_))
+        ));
     }
 }

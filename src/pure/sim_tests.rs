@@ -21,10 +21,10 @@ use crate::pure::config::{OutputTarget, PureDownloadConfig};
 use crate::pure::effect::{
     BatchId, ChunkId, ChunkMeta, Effect, Event, FileId, FsEffect, FsEvent, HookEffect, HopOptions,
     NetEffect, NetEvent, OpenedFile, RequestId, ResponseHeadEvent, StreamId, TimerEffect,
-    TimerEvent, TimerId, TimerKind, WriteEffect,
+    TimerEvent, TimerId, TimerKind, WireTail, WriteEffect,
 };
 use crate::pure::engine::{DownloadEngine, EnginePhase};
-use crate::pure::error::{PureError, PureIoError, PureTaskFailure, RedirectError};
+use crate::pure::error::{PureError, PureIoError, PureTaskFailure, RedirectError, TimeoutStage};
 use crate::pure::resume::part_file_path;
 use crate::pure::writer::{QueuedChunk, WriterBridge, WriterIoEffect};
 use crate::transport::header_praser::PackedTaskMeta;
@@ -81,6 +81,8 @@ struct SimRuntime {
     allow_direct_io_on_open: bool,
     /// 模拟 `SetFileLen` 失败
     fail_set_file_len: bool,
+    /// 模拟 `SyncFile` 失败
+    fail_sync_file: bool,
     /// 记录观测指标
     non_fatal_errors: Vec<PureError>,
     final_progress: Option<DownloadProgress>,
@@ -125,6 +127,7 @@ impl SimRuntime {
             fail_first_direct_io: false,
             allow_direct_io_on_open: true,
             fail_set_file_len: false,
+            fail_sync_file: false,
             non_fatal_errors: Vec::new(),
             final_progress: None,
             open_handle_direct_io_flags: Vec::new(),
@@ -202,17 +205,22 @@ impl SimRuntime {
                 }
                 FsEffect::SyncFile { op_id, .. } => {
                     self.fs_trace.push("sync");
-                    events.push_back(Event::Fs(FsEvent::FileSynced {
-                        op_id,
-                        result: Ok(()),
-                    }));
+                    let res = if self.fail_sync_file {
+                        Err(PureIoError::new(io::ErrorKind::Other, "simulated sync failure"))
+                    } else {
+                        Ok(())
+                    };
+                    events.push_back(Event::Fs(FsEvent::FileSynced { op_id, result: res }));
                 }
                 FsEffect::CloseFile { op_id, file_id } => {
                     self.fs_trace.push("close");
                     self.open_files.remove(&file_id);
                     events.push_back(Event::Fs(FsEvent::FileClosed { op_id }));
                 }
-                FsEffect::RenameFile { op_id, from, to } => {
+                FsEffect::RenameFile(rename) => {
+                    let op_id = rename.op_id;
+                    let from = rename.from;
+                    let to = rename.to;
                     self.fs_trace.push("rename");
                     assert!(
                         !self.open_files.values().any(|p| p == &from),
@@ -263,8 +271,8 @@ impl SimRuntime {
                     self.cancelled_requests.push(req_id);
                     self.held_requests.retain(|(id, _)| *id != req_id);
                 }
-                NetEffect::StoreCookies { url, set_cookies } => {
-                    self.stored_cookies.push((url, set_cookies));
+                NetEffect::StoreCookies(sc) => {
+                    self.stored_cookies.push((sc.url, sc.set_cookies));
                 }
                 NetEffect::ReadChunk {
                     stream_id,
@@ -288,7 +296,7 @@ impl SimRuntime {
                     if st.pos >= st.data.len() {
                         events.push_back(Event::Net(NetEvent::StreamEof {
                             stream_id,
-                            has_trailing_bytes: false,
+                            tail: WireTail::Clean,
                         }));
                         return;
                     }
@@ -366,7 +374,7 @@ impl SimRuntime {
                 }
             },
             Effect::Hook(h_eff) => match h_eff {
-                HookEffect::RecordNonFatalError(err) => self.non_fatal_errors.push(err),
+                HookEffect::RecordNonFatalError(err) => self.non_fatal_errors.push(*err),
             },
         }
     }
@@ -695,7 +703,7 @@ fn standard_range_handler(
             ],
         );
         if allow_range {
-            head.push_header(b"Accept-Ranges", b"bytes");
+            head.push_header(b"Accept-Ranges", b"bytes").unwrap();
         }
         Ok((
             head,
@@ -941,7 +949,7 @@ fn sim_chunked_and_unknown_eof_streams() {
             let sid = StreamId(*next_sid);
             let mut head = ResponseHeadEvent::new(ver, 200, sid, true);
             if is_chunked {
-                head.push_header(b"Transfer-Encoding", b"chunked");
+                head.push_header(b"Transfer-Encoding", b"chunked").unwrap();
             }
             Ok((
                 head,
@@ -985,6 +993,13 @@ fn sim_resume_416_already_complete_and_validator_mismatch_restart() {
         let report = sim.run_to_completion(engine).expect("416 快速完成");
         assert_eq!(report.total_bytes, 32_768);
         assert!(!report.restarted_from_zero);
+        // P3-2: OutputTarget::File 续传直接复用握手前 LocalFileCheck 的探测结果，不再重复 StatFile
+        let stat_count = sim.fs_trace.iter().filter(|&&op| op == "stat").count();
+        assert_eq!(
+            stat_count, 1,
+            "续传不应在握手前后重复 StatFile，fs_trace={:?}",
+            sim.fs_trace
+        );
     }
 
     // 2. ETag 变更触发 ValidatorMismatch -> 自动从 0 重下
@@ -1336,7 +1351,7 @@ fn sim_watchdog_read_timer_rearms_on_activity_and_times_out_when_stalled() {
         assert_eq!(
             fail.pure_error(),
             &PureError::Timeout {
-                stage: "响应体读取"
+                stage: TimeoutStage::FixedBody,
             }
         );
     }
@@ -1421,7 +1436,7 @@ fn sim_watchdog_read_timer_rearms_on_activity_and_times_out_when_stalled() {
         assert_eq!(
             fail.pure_error(),
             &PureError::Timeout {
-                stage: "EOF 响应体读取"
+                stage: TimeoutStage::EofBody,
             }
         );
     }
@@ -2190,9 +2205,9 @@ fn sim_hop_options_propagate_user_agent_http_version_and_h2_limit() {
         PackedTaskMeta::new("https://example.test/opts.bin".parse().unwrap()),
         OutputTarget::File(PathBuf::from("/out/opts.bin")),
     );
-    assert_eq!(engine.config().user_agent.as_deref(), Some("custom-agent/2.0"));
-    assert_eq!(engine.config().http_version, HttpVersionPref::Http2);
-    assert_eq!(engine.config().h2_max_tcp_connections, Some(1));
+    assert_eq!(engine.config().user_agent(), Some("custom-agent/2.0"));
+    assert_eq!(engine.config().http_version(), HttpVersionPref::Http2);
+    assert_eq!(engine.config().h2_max_tcp_connections(), Some(1));
 
     let mut sim = SimRuntime::new(
         4096,
@@ -2207,4 +2222,281 @@ fn sim_hop_options_propagate_user_agent_http_version_and_h2_limit() {
         assert_eq!(opts.http_version, HttpVersionPref::Http2);
         assert_eq!(opts.h2_max_tcp_connections, Some(1));
     }
+}
+
+#[test]
+fn sim_p0_2_sniff_shrink_at_exact_probe_start_survives_trailing_stream0_error() {
+    let payload = make_payload(65_536);
+    let cfg = PureDownloadConfig {
+        max_connections: 4,
+        buffer_size: 8192,
+        min_segment_size: 8192,
+        ..Default::default()
+    };
+    let packed = PackedTaskMeta::new("https://example.test/exact_p1.bin".parse().unwrap());
+    let mut engine = DownloadEngine::new(
+        cfg,
+        packed,
+        OutputTarget::File(PathBuf::from("/out/exact_p1.bin")),
+    );
+    let mut sim = SimRuntime::new(
+        8192,
+        65536,
+        standard_range_handler(payload.clone(), "\"ep1\"", HttpVersion::Http2, 8192, true),
+    );
+    // 扣留嗅探探测响应，等流 0 恰好推进到 probe_start (16384) 后放行，并令流 0 紧接着在尾读处断流
+    sim.hold_requests_after_first = true;
+
+    let mut events = VecDeque::new();
+    let mut effects = Vec::new();
+    engine.start_into(&mut effects);
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+
+    let mut injected = false;
+    while !engine.is_terminal() {
+        if !injected
+            && engine.phase() == EnginePhase::Sniffing
+            && engine.progress().is_some_and(|p| p.downloaded_bytes == 16_384)
+        {
+            // 流 0 已恰好读到 probe_start (16384)，让流 0 的下一次读报错，并先放行嗅探探测响应
+            if let Some(st0) = sim.streams.get_mut(&StreamId(1)) {
+                st0.fail_after_bytes = Some(st0.read_so_far);
+            }
+            // 清空已提前排队但尚未投递的流 0 读块事件（如有），确保放行嗅探后再收到流 0 尾包错误
+            let had_stream0_chunk = events
+                .iter()
+                .any(|e| matches!(e, Event::Net(NetEvent::StreamChunk { stream_id: StreamId(1), .. })));
+            if !had_stream0_chunk {
+                sim.hold_requests_after_first = false;
+                while let Some((rid, req)) = sim.held_requests.pop_front() {
+                    sim.dispatch_request(rid, &req, &mut events);
+                }
+                // 主动投递一条流 0 尾包断流错误，验证 shrink_end 使 remaining==0 后不误杀整任务
+                events.push_back(Event::Net(NetEvent::StreamError {
+                    stream_id: StreamId(1),
+                    error: PureError::Transport(crate::pure::error::PureTransportError::H2(
+                        "rst after probe_start".into(),
+                    )),
+                }));
+                injected = true;
+            }
+        }
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+
+    assert!(injected);
+    let report = engine
+        .into_outcome()
+        .unwrap()
+        .expect("流 0 在 p1 == probe_start 缩减后尾读断流不应误杀整任务");
+    assert_eq!(report.total_bytes, payload.len() as u64);
+    assert_eq!(sim.fs.get(Path::new("/out/exact_p1.bin")).unwrap(), &payload);
+}
+
+#[test]
+fn sim_p0_5_sync_file_failure_clears_stale_holes_and_sets_unknown_file_size() {
+    // 1. 带空洞续传在 SyncFile 失败时，必须清空过期 unfinished_ranges 并保守回退 downloaded_offset
+    {
+        let payload = make_payload(32_768);
+        let path = PathBuf::from("/out/sync_holes.bin");
+        let holes = vec![(0u64, 8192u64), (16_384, 24_576)];
+        let packed = PackedTaskMeta::new("https://example.test/sh.bin".parse().unwrap())
+            .with_resume(0, Some("\"sh\"".into()), None, Some(32_768))
+            .with_unfinished_ranges(holes);
+        let engine = DownloadEngine::new(
+            PureDownloadConfig::default(),
+            packed,
+            OutputTarget::File(path.clone()),
+        );
+        let mut sim = SimRuntime::new(
+            8192,
+            65536,
+            standard_range_handler(payload.clone(), "\"sh\"", HttpVersion::Http2, 8192, true),
+        );
+        sim.fs.insert(path, payload);
+        sim.fail_sync_file = true;
+
+        let fail = sim
+            .run_to_completion(engine)
+            .expect_err("SyncFile 失败应返回 Inited 错误");
+        let cp = fail.checkpoint().expect("应携带断点");
+        assert!(
+            cp.unfinished_ranges.is_empty(),
+            "SyncFile 失败时不得把旧空洞原样吐回"
+        );
+        assert_eq!(cp.downloaded_offset, 0);
+        assert_eq!(cp.file_size, Some(32_768));
+    }
+
+    // 2. 未知长度流在 SyncFile 失败时，应同步写入 file_size 与 downloaded_offset
+    {
+        let payload = make_payload(12_345);
+        let p_clone = payload.clone();
+        let engine = DownloadEngine::new(
+            PureDownloadConfig::default(),
+            PackedTaskMeta::new("https://example.test/sync_unk.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/sync_unk.bin")),
+        );
+        let mut sim = SimRuntime::new(8192, 65536, move |_req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            Ok((
+                ResponseHeadEvent::new(HttpVersion::Http2, 200, sid, true),
+                Some(SimStream {
+                    data: p_clone.clone(),
+                    pos: 0,
+                    chunk_step: 4096,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ))
+        });
+        sim.fail_sync_file = true;
+
+        let fail = sim
+            .run_to_completion(engine)
+            .expect_err("未知长度流 SyncFile 失败应返回 Inited 错误");
+        let cp = fail.checkpoint().expect("应携带断点");
+        assert_eq!(cp.file_size, Some(12_345));
+        assert_eq!(cp.downloaded_offset, 12_345);
+        assert!(cp.unfinished_ranges.is_empty());
+    }
+}
+
+#[test]
+fn sim_p0_8_late_file_opened_after_cancel_emits_close_file() {
+    let payload = make_payload(16_384);
+    let mut engine = DownloadEngine::new(
+        PureDownloadConfig::default(),
+        PackedTaskMeta::new("https://example.test/open_cancel.bin".parse().unwrap()),
+        OutputTarget::File(PathBuf::from("/out/open_cancel.bin")),
+    );
+    let mut sim = SimRuntime::new(
+        8192,
+        65536,
+        standard_range_handler(payload, "\"oc\"", HttpVersion::Http2, 4096, true),
+    );
+    let mut events = VecDeque::new();
+    let mut effects = Vec::new();
+    engine.start_into(&mut effects);
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+
+    // 推进直到发射 FsEffect::OpenFile，截留 OpenFile 后立即发送 Cancel
+    let open_op = loop {
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        let mut found = None;
+        for eff in effects.drain(..) {
+            if let Effect::Fs(FsEffect::OpenFile { op_id, .. }) = eff {
+                found = Some(op_id);
+            } else {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        if let Some(op_id) = found {
+            break op_id;
+        }
+    };
+
+    assert!(engine.try_handle_event_into(Event::Cancel, &mut effects));
+    assert!(engine.is_terminal());
+    effects.clear();
+
+    // 模拟已取消后迟到的 FileOpened(Ok) 事件 -> 引擎必须发射 CloseFile 防止句柄泄漏
+    let consumed = engine.try_handle_event_into(
+        Event::Fs(FsEvent::FileOpened {
+            op_id: open_op,
+            result: Ok(OpenedFile {
+                file_id: FileId(77),
+                direct_io_enabled: true,
+            }),
+        }),
+        &mut effects,
+    );
+    assert!(!consumed);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::Fs(FsEffect::CloseFile {
+                file_id: FileId(77),
+                ..
+            })
+        )),
+        "取消后迟到的 FileOpened(Ok) 必须触发 CloseFile，实际 effects={effects:?}"
+    );
+}
+
+#[test]
+fn sim_p1_6_cancel_preserves_flushed_watermark_and_only_dirties_unflushed_tail() {
+    let payload = make_payload(65_536);
+    let cfg = PureDownloadConfig {
+        max_connections: 1,
+        buffer_size: 4096,
+        suggest_flush_size: 8192,
+        ..Default::default()
+    };
+    let mut engine = DownloadEngine::new(
+        cfg,
+        PackedTaskMeta::new("https://example.test/watermark.bin".parse().unwrap()),
+        OutputTarget::File(PathBuf::from("/out/watermark.bin")),
+    );
+    let mut sim = SimRuntime::new(
+        8192,
+        65536,
+        standard_range_handler(payload, "\"wm\"", HttpVersion::Http2, 4096, true),
+    );
+    let mut events = VecDeque::new();
+    let mut effects = Vec::new();
+    engine.start_into(&mut effects);
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+
+    // 推进直到已提交 20480 字节（前 16384 字节已落盘触发 FlushedUpTo，后 4096 字节尚在缓冲中未刷盘）
+    while engine.progress().is_none_or(|p| p.downloaded_bytes < 20_480) {
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+    // 消费已排队的 FlushedUpTo 事件
+    while let Some(ev) = events.front() {
+        if matches!(ev, Event::Write(_)) {
+            let ev = events.pop_front().unwrap();
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        } else {
+            break;
+        }
+    }
+
+    engine.handle_event_into(Event::Cancel, &mut effects);
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+    while !engine.is_terminal() {
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+    let fail = engine.into_outcome().unwrap().unwrap_err();
+    let cp = fail.checkpoint().expect("取消后应返回断点");
+    assert_eq!(
+        cp.downloaded_offset, 16_384,
+        "已落盘的 16KB 水位必须保留，不应回退到 0"
+    );
+    assert!(cp.unfinished_ranges.is_empty());
 }

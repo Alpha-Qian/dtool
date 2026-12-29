@@ -37,26 +37,6 @@ pub fn resolve_output_path(
     }
 }
 
-/// 是否启用 `.dtool.part` 临时文件模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartFileMode {
-    /// 直接写入最终目标文件路径
-    Disabled,
-    /// 优先写入 `<output>.dtool.part` 并在完成后原子重命名
-    Enabled,
-}
-
-impl PartFileMode {
-    #[inline]
-    pub const fn from_bool(use_part_file: bool) -> Self {
-        if use_part_file {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-}
-
 /// 续传场景下本地 `.dtool.part` 与最终目标文件的存在性探测结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeTargetProbe {
@@ -68,24 +48,37 @@ pub enum ResumeTargetProbe {
     NeitherExists,
 }
 
-/// 推导实际工作写入路径以及完成后是否需要原子重命名 `(working_path, need_rename_part)`。
-///
-/// - `resume_probe = None` 表示全新下载（非续传）；
-/// - 当启用 [`PartFileMode::Enabled`] 且处于续传模式、探测结果为 [`ResumeTargetProbe::OnlyTargetExists`] 时，
-///   直接在目标文件上续传且无需重命名。
-pub fn resolve_working_path(
-    output_path: &Path,
-    part_mode: PartFileMode,
-    resume_probe: Option<ResumeTargetProbe>,
-) -> (PathBuf, bool) {
-    match part_mode {
-        PartFileMode::Disabled => (output_path.to_path_buf(), false),
-        PartFileMode::Enabled => match resume_probe {
-            Some(ResumeTargetProbe::OnlyTargetExists) => (output_path.to_path_buf(), false),
-            None | Some(ResumeTargetProbe::PartExists | ResumeTargetProbe::NeitherExists) => {
-                (part_file_path(output_path), true)
-            }
-        },
+/// 工作文件路径解析模式（将“是否启用 `.dtool.part`”与“续传探测结果”合为合法枚举，杜绝非法组合）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkPathMode {
+    /// 直接写入最终目标文件路径（无需 `.dtool.part` 临时文件与重命名）
+    Direct,
+    /// 启用 `.dtool.part` 模式：`None` 为全新下载，`Some(probe)` 为续传探测结果
+    PartFile(Option<ResumeTargetProbe>),
+}
+
+impl WorkPathMode {
+    /// 便捷构造函数：按 `use_part_file` 与可选续传探测结果构造模式。
+    #[inline]
+    pub const fn new(use_part_file: bool, resume_probe: Option<ResumeTargetProbe>) -> Self {
+        if use_part_file {
+            Self::PartFile(resume_probe)
+        } else {
+            Self::Direct
+        }
+    }
+}
+
+/// 根据工作模式推导是否使用独立 `.dtool.part` 临时文件：
+/// - 返回 `Some(part_path)` 表示写入该 `.dtool.part` 临时文件并在完成后原子重命名至 `output_path`；
+/// - 返回 `None` 表示直接写入 `output_path` 且无需重命名。
+pub fn resolve_working_path(output_path: &Path, mode: WorkPathMode) -> Option<PathBuf> {
+    match mode {
+        WorkPathMode::Direct => None,
+        WorkPathMode::PartFile(Some(ResumeTargetProbe::OnlyTargetExists)) => None,
+        WorkPathMode::PartFile(
+            None | Some(ResumeTargetProbe::PartExists | ResumeTargetProbe::NeitherExists),
+        ) => Some(part_file_path(output_path)),
     }
 }
 
@@ -94,13 +87,13 @@ pub fn resolve_working_path(
 pub fn collect_unfinished_ranges(
     ranges: &RangeTable,
     pending: impl IntoIterator<Item = (u64, u64)>,
-    dirty: &[(u64, u64)],
+    dirty: impl IntoIterator<Item = (u64, u64)>,
 ) -> Vec<(u64, u64)> {
     let mut raw: Vec<(u64, u64)> = ranges
         .iter_ranges()
-        .map(|r| (r.process(), r.end))
+        .map(|r| (r.process(), r.end()))
         .chain(pending)
-        .chain(dirty.iter().copied())
+        .chain(dirty)
         .filter(|&(s, e)| s < e)
         .collect();
 
@@ -124,12 +117,24 @@ pub fn collect_unfinished_ranges(
     merged
 }
 
+/// 校验区间切片是否满足“每个区间非空 (`s < e`)、按起点升序且互不重叠 (`prev.end <= next.start`)”。
+#[inline]
+pub fn is_sorted_disjoint_ranges(ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().all(|&(s, e)| s < e) && ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
 /// 计算断点续传所需的本地文件最小已落盘字节长度，防止文件缺失或被截断时被 `set_len` 静默填零。
+///
+/// **前置条件**：`unfinished_ranges` 必须满足 [`is_sorted_disjoint_ranges`]（非空、按起点升序且互不重叠）。
 pub fn required_resume_file_len(
     downloaded_offset: u64,
     unfinished_ranges: &[(u64, u64)],
     file_size: Option<u64>,
 ) -> u64 {
+    debug_assert!(
+        is_sorted_disjoint_ranges(unfinished_ranges),
+        "unfinished_ranges 必须按起点升序且无重叠: {unfinished_ranges:?}"
+    );
     if unfinished_ranges.is_empty() {
         return downloaded_offset;
     }
@@ -166,7 +171,7 @@ pub fn build_failure_checkpoint(
     mut base: PackedTaskMeta,
     ranges: &RangeTable,
     pending: impl IntoIterator<Item = (u64, u64)>,
-    dirty: &[(u64, u64)],
+    dirty: impl IntoIterator<Item = (u64, u64)>,
     start_offset: u64,
     file_size: u64,
     is_io_error: bool,
@@ -201,9 +206,13 @@ mod tests {
         let merged = collect_unfinished_ranges(
             &ranges,
             [(24576, 32768), (49152, 65536)],
-            &[(8192, 16384), (0, 8192), (32768, 40960)],
+            [(8192, 16384), (0, 8192), (32768, 40960)],
         );
         assert_eq!(merged, vec![(0, 40960), (49152, 65536)]);
+        assert!(is_sorted_disjoint_ranges(&merged));
+        assert!(!is_sorted_disjoint_ranges(&[(4096, 8192), (0, 4096)]));
+        assert!(!is_sorted_disjoint_ranges(&[(0, 8192), (4096, 12288)]));
+        assert!(!is_sorted_disjoint_ranges(&[(4096, 4096)]));
 
         assert_eq!(required_resume_file_len(65536, &[], Some(131072)), 65536);
         assert_eq!(
@@ -230,37 +239,31 @@ mod tests {
     fn resolve_working_path_respects_part_mode_and_resume_probe() {
         let out = Path::new("/tmp/a.tar.gz");
         let part = part_file_path(out);
+        assert_eq!(resolve_working_path(out, WorkPathMode::Direct), None);
         assert_eq!(
-            resolve_working_path(out, PartFileMode::Disabled, None),
-            (out.to_path_buf(), false)
-        );
-        assert_eq!(
-            resolve_working_path(out, PartFileMode::Enabled, None),
-            (part.clone(), true)
+            resolve_working_path(out, WorkPathMode::PartFile(None)),
+            Some(part.clone())
         );
         assert_eq!(
             resolve_working_path(
                 out,
-                PartFileMode::Enabled,
-                Some(ResumeTargetProbe::PartExists)
+                WorkPathMode::PartFile(Some(ResumeTargetProbe::PartExists))
             ),
-            (part.clone(), true)
+            Some(part.clone())
         );
         assert_eq!(
             resolve_working_path(
                 out,
-                PartFileMode::Enabled,
-                Some(ResumeTargetProbe::OnlyTargetExists)
+                WorkPathMode::PartFile(Some(ResumeTargetProbe::OnlyTargetExists))
             ),
-            (out.to_path_buf(), false)
+            None
         );
         assert_eq!(
             resolve_working_path(
                 out,
-                PartFileMode::Enabled,
-                Some(ResumeTargetProbe::NeitherExists)
+                WorkPathMode::PartFile(Some(ResumeTargetProbe::NeitherExists))
             ),
-            (part, true)
+            Some(part)
         );
     }
 
@@ -268,7 +271,7 @@ mod tests {
     fn failure_checkpoint_defends_against_io_error_without_dirty_ranges() {
         let base = PackedTaskMeta::new("http://example.com/a.bin".parse().unwrap());
         let empty = RangeTable::new();
-        let cp = build_failure_checkpoint(base, &empty, [], &[], 4096, 65536, true);
+        let cp = build_failure_checkpoint(base, &empty, [], [], 4096, 65536, true);
         assert_eq!(cp.downloaded_offset, 4096);
         assert!(cp.unfinished_ranges.is_empty());
     }

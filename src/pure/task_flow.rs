@@ -2,17 +2,21 @@
 //!
 //! 每个宏观阶段严格独占自身合法数据（消除跨阶段的兄弟 `Option` 字段与 `.expect()`）：
 //! - 大载荷阶段均装箱（`Box<...State>`），保持顶层 `TaskState` 栈体积紧凑、按值转移零大块拷贝；
+//! - [`OpenedInfo`] 与 [`PrepareState`] 统一用 `output_path` + `part_path: Option<PathBuf>` 消除
+//!   `(working_path, need_rename_part)` 不一致的非法组合；
 //! - 合并成功路径 `Finalizing` 与失败路径 `Failing` 为统一的 [`ClosingFileState`] + [`CloseThen`]，
-//!   确保包括 `SettingFileLen` 失败/取消在内的所有“文件已打开”路径均严格等待 `FsEvent::FileClosed`。
+//!   并以 [`CompleteMeta`] 消除收尾步骤间的字段重复。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::download::result::ConnectionMode;
+use crate::headers_dsl::HeaderPlan;
 use crate::pure::config::OutputTarget;
 use crate::pure::effect::{FileId, OpId, StreamId, WriteHandleId};
-use crate::pure::error::{PureError, PureTaskInitedError};
+use crate::pure::error::PureTaskInitedError;
 use crate::pure::range_table::RangeKey;
 use crate::pure::redirect::RedirectMachine;
+use crate::pure::resume::ResumeTargetProbe;
 use crate::pure::stream_pump::{StreamPump, UnknownMeta};
 use crate::pure::worker::{TaskRangeStore, Worker};
 use crate::transport::header_praser::{DefaultHeaderStrategy, PackedTaskMeta};
@@ -35,18 +39,19 @@ pub enum EnginePhase {
     Failed,
 }
 
-/// 初始未启动载荷。
+/// 初始未启动载荷（携带仅启动阶段消费一次的 `default_headers`）。
 #[derive(Debug, Clone)]
 pub struct UnvalidatedState {
     pub packed: PackedTaskMeta,
     pub output: OutputTarget,
+    pub default_headers: HeaderPlan,
 }
 
 /// 握手前本地续传文件长度预检子步骤。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalCheckStep {
     CheckingPartThenTarget { op_id: OpId, target_path: PathBuf },
-    CheckingSingle { op_id: OpId },
+    CheckingTargetOnly { op_id: OpId, checked_part: bool },
 }
 
 /// 握手前本地文件长度预检态载荷。
@@ -58,12 +63,20 @@ pub struct LocalCheckState {
     pub step: LocalCheckStep,
 }
 
+/// 握手前已完成的本地续传文件探测快照（避免握手后对同一 `OutputTarget::File` 路径重复 `StatFile`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalResumeProbe {
+    pub target_probe: ResumeTargetProbe,
+    pub file_size: Option<u64>,
+}
+
 /// 首请求握手（含重定向与校验器重下）态载荷。
 #[derive(Debug, Clone)]
 pub struct HandshakeState {
     pub packed: PackedTaskMeta,
     pub output: OutputTarget,
     pub force_restart_from_zero: bool,
+    pub local_probe: Option<LocalResumeProbe>,
     pub redirect: RedirectMachine,
 }
 
@@ -72,7 +85,7 @@ pub struct HandshakeState {
 pub enum PrepareMode {
     /// 全新下载（允许截断覆盖工作文件）
     Fresh,
-    /// 断点续传（打开前需二次校验本地工作文件长度）
+    /// 断点续传（打开前需校验本地工作文件长度）
     Resume,
 }
 
@@ -95,7 +108,6 @@ pub enum PrepareStep {
     },
     StatTargetForResume {
         op_id: OpId,
-        part_exists: bool,
     },
     OpeningFile {
         op_id: OpId,
@@ -115,29 +127,51 @@ pub struct PrepareState {
     pub body0_stream: StreamId,
     pub body0_conn_close: bool,
     pub output_path: PathBuf,
-    pub working_path: PathBuf,
-    pub need_rename_part: bool,
+    /// `Some(part_path)` 表示写入独立 `.dtool.part` 并在完成后原子重命名；`None` 表示直写 `output_path`
+    pub part_path: Option<PathBuf>,
     pub mode: PrepareMode,
+    /// 若握手前已对同一路径完成有效续传预检，直接复用探测结果省去重复 `StatFile`
+    pub prechecked_resume: Option<LocalResumeProbe>,
     pub step: PrepareStep,
 }
 
-/// 文件成功打开后的公共任务元数据（携带 `direct_io_enabled`）。
+impl PrepareState {
+    /// 当前实际用于打开/写入的工作文件路径。
+    #[inline]
+    pub fn working_path(&self) -> &Path {
+        self.part_path.as_deref().unwrap_or(&self.output_path)
+    }
+}
+
+/// 文件成功打开后的公共任务元数据（携带 `direct_io_enabled`；以 `part_path: Option<PathBuf>` 消除非法组合）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedInfo {
     pub http_version: HttpVersion,
     pub file_id: FileId,
     pub direct_io_enabled: bool,
     pub output_path: PathBuf,
-    pub working_path: PathBuf,
-    pub need_rename_part: bool,
+    /// `Some(part_path)` 表示当前写入 `.dtool.part` 并在完成后原子重命名；`None` 表示直写 `output_path`
+    pub part_path: Option<PathBuf>,
     pub start_offset: u64,
 }
 
 impl OpenedInfo {
+    /// 当前实际写入的工作文件路径。
+    #[inline]
+    pub fn working_path(&self) -> &Path {
+        self.part_path.as_deref().unwrap_or(&self.output_path)
+    }
+
+    /// 完成后是否需要原子重命名 `.dtool.part -> output_path`。
+    #[inline]
+    pub const fn need_rename_part(&self) -> bool {
+        self.part_path.is_some()
+    }
+
     /// 失败时若数据仍停留在独立 `.dtool.part` 文件中，返回该工作路径。
     #[inline]
     pub fn failure_working_path(&self) -> Option<PathBuf> {
-        self.need_rename_part.then(|| self.working_path.clone())
+        self.part_path.clone()
     }
 }
 
@@ -148,7 +182,7 @@ pub enum UnknownRunSub {
     ClosingWriter {
         handle_id: WriteHandleId,
         total_written: u64,
-        pending_err: Option<PureError>,
+        pending_err: Option<crate::pure::error::PureError>,
     },
 }
 
@@ -193,23 +227,22 @@ pub struct MultiRunState {
     pub workers: Vec<Worker>,
 }
 
+/// 成功落盘收尾共享元数据（消除 `CloseThen` 与 `ClosingFileStep::Renaming` 的字段重复）。
+#[derive(Debug, Clone)]
+pub struct CompleteMeta {
+    pub strategy: Box<DefaultHeaderStrategy>,
+    pub total_bytes: u64,
+    pub mode: ConnectionMode,
+    pub set_cp_size: bool,
+}
+
 /// 关闭文件后的统一后置语义（合并成功落盘、重命名与失败断点收尾）。
 #[derive(Debug, Clone)]
 pub enum CloseThen {
     /// 无需重命名，文件关闭后直接完成任务
-    Complete {
-        strategy: Box<DefaultHeaderStrategy>,
-        total_bytes: u64,
-        mode: ConnectionMode,
-        set_cp_size: bool,
-    },
+    Complete(CompleteMeta),
     /// 文件关闭后原子重命名 `.dtool.part -> output_path`，再完成任务
-    RenameThenComplete {
-        strategy: Box<DefaultHeaderStrategy>,
-        total_bytes: u64,
-        mode: ConnectionMode,
-        set_cp_size: bool,
-    },
+    RenameThenComplete(CompleteMeta),
     /// 文件关闭后以已初始化失败（携带断点与路径）结束任务
     Fail(Box<PureTaskInitedError>),
 }
@@ -233,10 +266,7 @@ pub enum ClosingFileStep {
     },
     Renaming {
         op_id: OpId,
-        strategy: Box<DefaultHeaderStrategy>,
-        total_bytes: u64,
-        mode: ConnectionMode,
-        set_cp_size: bool,
+        meta: CompleteMeta,
     },
 }
 
@@ -276,24 +306,18 @@ impl ClosingFileState {
     pub const fn completing_total_bytes(&self) -> Option<u64> {
         match &self.step {
             ClosingFileStep::DrainingWriters {
-                then:
-                    CloseThen::Complete { total_bytes, .. }
-                    | CloseThen::RenameThenComplete { total_bytes, .. },
+                then: CloseThen::Complete(meta) | CloseThen::RenameThenComplete(meta),
                 ..
             }
             | ClosingFileStep::Syncing {
-                then:
-                    CloseThen::Complete { total_bytes, .. }
-                    | CloseThen::RenameThenComplete { total_bytes, .. },
+                then: CloseThen::Complete(meta) | CloseThen::RenameThenComplete(meta),
                 ..
             }
             | ClosingFileStep::Closing {
-                then:
-                    CloseThen::Complete { total_bytes, .. }
-                    | CloseThen::RenameThenComplete { total_bytes, .. },
+                then: CloseThen::Complete(meta) | CloseThen::RenameThenComplete(meta),
                 ..
             }
-            | ClosingFileStep::Renaming { total_bytes, .. } => Some(*total_bytes),
+            | ClosingFileStep::Renaming { meta, .. } => Some(meta.total_bytes),
             ClosingFileStep::DrainingWriters {
                 then: CloseThen::Fail(_),
                 ..

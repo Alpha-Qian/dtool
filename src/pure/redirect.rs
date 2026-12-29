@@ -11,30 +11,41 @@ use http::Uri;
 
 use crate::headers_dsl::RequestHeaders;
 use crate::pure::effect::{
-    Effect, HopOptions, NetEffect, RequestId, ResponseHeadEvent, SendHopRequest, StreamId,
-    TimerEffect, TimerId, TimerKind,
+    Effect, HopOptions, NetEffect, RequestId, ResponseHeadEvent, SendHopRequest,
+    StoreCookiesEffect, StreamId, TimerEffect, TimerId, TimerKind,
 };
-use crate::pure::error::{PureError, PureTransportError, RedirectError};
+use crate::pure::error::{PureError, PureTransportError, RedirectError, TimeoutStage};
 
-/// 提取 URI 中的主机名与默认端口（`https` 默认 443，其余默认 80）。
+/// 提取 `http` / `https` URI 中的主机名与默认端口（`https` 默认 443，`http` 默认 80）。
+///
+/// 缺失 scheme 或非 `http`/`https` 协议方案均返回 [`PureTransportError::InvalidUrl`]。
 pub fn uri_host_and_port(uri: &Uri) -> Result<(&str, u16), PureError> {
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| PureError::Transport(PureTransportError::invalid_url(uri.to_string())))?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return Err(PureError::Transport(PureTransportError::invalid_url(
+            uri.to_string(),
+        )));
+    };
     let host = uri
         .host()
-        .ok_or_else(|| PureError::Transport(PureTransportError::InvalidUrl(uri.to_string())))?;
-    let port = match uri.port_u16() {
-        Some(p) => p,
-        None => match uri.scheme_str() {
-            Some(s) if s.eq_ignore_ascii_case("https") => 443,
-            _ => 80,
-        },
-    };
+        .ok_or_else(|| PureError::Transport(PureTransportError::invalid_url(uri.to_string())))?;
+    let port = uri.port_u16().unwrap_or(default_port);
     Ok((host, port))
 }
 
-/// 纯函数判断两个 URI 是否同源（scheme、host 忽略大小写一致且端口相同）。
+/// 纯函数判断两个 `http`/`https` URI 是否同源（显式 scheme、host 忽略大小写一致且端口相同）。
+///
+/// 缺失或未知 scheme 一律返回 `false`。
 pub fn is_same_origin(a: &Uri, b: &Uri) -> bool {
-    let scheme_a = a.scheme_str().unwrap_or("http");
-    let scheme_b = b.scheme_str().unwrap_or("http");
+    let (Some(scheme_a), Some(scheme_b)) = (a.scheme_str(), b.scheme_str()) else {
+        return false;
+    };
     if !scheme_a.eq_ignore_ascii_case(scheme_b) {
         return false;
     }
@@ -61,58 +72,94 @@ fn validate_http_uri(uri: Uri) -> Result<Uri, PureError> {
             "重定向 URL 缺少主机名: {uri}"
         ))));
     }
-    Ok(normalize_uri_dot_segments(uri))
+    normalize_uri_dot_segments(uri)
 }
 
-/// 按 RFC 3986 §5.2.4 规范化路径中的 `.` 与 `..` 点段（保留尾随 `/`）。
+/// 严格按 RFC 3986 §5.2.4 规范化路径中的 `.` 与 `..` 点段，保留路径中间的空段（如 `/a//b`）与尾随 `/`。
 fn remove_dot_segments(path: &str) -> String {
-    let mut stack: Vec<&str> = Vec::new();
-    let ends_with_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            other => stack.push(other),
+    let mut input = path;
+    let mut out = String::with_capacity(path.len());
+
+    while !input.is_empty() {
+        // A: 若以 "../" 或 "./" 开头，移除该前缀
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        }
+        // B: 若以 "/./" 开头或等于 "/."，将该前缀替换为 "/"
+        else if let Some(rest) = input.strip_prefix("/./") {
+            input = &input[2..]; // 保留后续的 "/"
+            let _ = rest;
+        } else if input == "/." {
+            input = "/";
+        }
+        // C: 若以 "/../" 开头或等于 "/.."，替换为 "/" 并从输出末尾移除最后一个段及其前导 "/"
+        else if input.starts_with("/../") {
+            input = &input[3..]; // 保留后续的 "/"
+            pop_last_segment(&mut out);
+        } else if input == "/.." {
+            input = "/";
+            pop_last_segment(&mut out);
+        }
+        // D: 若仅剩 "." 或 ".."，移除
+        else if input == "." || input == ".." {
+            input = "";
+        }
+        // E: 将首个段（含可选前导 "/"，直至下一个 "/" 之前）移入输出
+        else {
+            let search_from = usize::from(input.starts_with('/'));
+            let seg_end = match input[search_from..].find('/') {
+                Some(rel) => search_from + rel,
+                None => input.len(),
+            };
+            out.push_str(&input[..seg_end]);
+            input = &input[seg_end..];
         }
     }
-    let mut out = String::with_capacity(path.len().max(1));
-    out.push('/');
-    for (i, seg) in stack.iter().enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        out.push_str(seg);
-    }
-    if ends_with_slash && !out.ends_with('/') {
-        out.push('/');
-    }
+
     out
 }
 
+#[inline]
+fn pop_last_segment(out: &mut String) {
+    match out.rfind('/') {
+        Some(idx) => out.truncate(idx),
+        None => out.clear(),
+    }
+}
+
 /// 规范化已解析 `Uri` 的路径点段，保留其 `scheme`、`authority` 与 `query`。
-fn normalize_uri_dot_segments(uri: Uri) -> Uri {
+///
+/// 路径无变化时零克隆直接返回原 `Uri`；仅在确实发生点段消除后重组，重组失败时显式报错。
+fn normalize_uri_dot_segments(uri: Uri) -> Result<Uri, PureError> {
     let orig_path = uri.path();
     if !orig_path.contains("/.") && orig_path != "." && orig_path != ".." {
-        return uri;
+        return Ok(uri);
     }
-    let normalized = remove_dot_segments(orig_path);
+    let mut normalized = remove_dot_segments(orig_path);
+    if normalized.is_empty() {
+        normalized.push('/');
+    }
     if normalized == orig_path {
-        return uri;
+        return Ok(uri);
     }
-    let mut parts = uri.clone().into_parts();
     let new_pq = match uri.query() {
         Some(q) => format!("{normalized}?{q}"),
         None => normalized,
     };
-    if let Ok(pq) = new_pq.parse() {
-        parts.path_and_query = Some(pq);
-        if let Ok(rebuilt) = Uri::from_parts(parts) {
-            return rebuilt;
-        }
-    }
-    uri
+    let pq = new_pq.parse().map_err(|_| {
+        PureError::from(RedirectError::InvalidLocation(
+            "点段规范化后的路径格式非法".into(),
+        ))
+    })?;
+    let mut parts = uri.into_parts();
+    parts.path_and_query = Some(pq);
+    Uri::from_parts(parts).map_err(|_| {
+        PureError::from(RedirectError::InvalidLocation(
+            "无法重组规范化后的重定向 URL".into(),
+        ))
+    })
 }
 
 /// 按 RFC 3986 §3.1 检测字符串是否以 `<scheme>:` 开头。
@@ -312,15 +359,20 @@ impl RedirectMachine {
         self.timeout_timer
     }
 
+    #[inline]
+    fn cancel_timeout_timer(&mut self, out: &mut Vec<Effect>) {
+        if let Some(tid) = self.timeout_timer.take() {
+            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
+        }
+    }
+
     /// 取消当前在途请求与超时定时器，生成清理效应。
     pub fn cancel_effects(&mut self) -> Vec<Effect> {
         let mut effects = Vec::with_capacity(2);
         effects.push(Effect::Net(NetEffect::CancelRequest {
             req_id: self.active_req,
         }));
-        if let Some(tid) = self.timeout_timer.take() {
-            effects.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-        }
+        self.cancel_timeout_timer(&mut effects);
         effects
     }
 
@@ -334,7 +386,7 @@ impl RedirectMachine {
             req_id: self.active_req,
         }));
         Some(RedirectStep::Failed(PureError::Timeout {
-            stage: "连接与响应头读取",
+            stage: TimeoutStage::ConnectHead,
         }))
     }
 
@@ -353,9 +405,7 @@ impl RedirectMachine {
         let head = match result {
             Ok(h) => h,
             Err(err) => {
-                if let Some(tid) = self.timeout_timer.take() {
-                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                }
+                self.cancel_timeout_timer(out);
                 return Some(RedirectStep::Failed(err));
             }
         };
@@ -364,9 +414,7 @@ impl RedirectMachine {
         if (100..200).contains(&head.status) && head.status != 101 {
             self.interim_1xx += 1;
             if self.interim_1xx > MAX_INTERIM_1XX {
-                if let Some(tid) = self.timeout_timer.take() {
-                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                }
+                self.cancel_timeout_timer(out);
                 out.push(Effect::Net(NetEffect::DiscardStream {
                     stream_id: head.stream_id,
                 }));
@@ -381,10 +429,12 @@ impl RedirectMachine {
         // 提取并存储当前跳下发的全部 Set-Cookie
         let cookies = extract_set_cookies(&head);
         if !cookies.is_empty() {
-            out.push(Effect::Net(NetEffect::StoreCookies {
-                url: self.current_url.clone(),
-                set_cookies: cookies,
-            }));
+            out.push(Effect::Net(NetEffect::StoreCookies(Box::new(
+                StoreCookiesEffect {
+                    url: self.current_url.clone(),
+                    set_cookies: cookies,
+                },
+            ))));
         }
 
         if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
@@ -396,9 +446,7 @@ impl RedirectMachine {
             let loc = match head.find_header("location") {
                 Some(v) => v,
                 None => {
-                    if let Some(tid) = self.timeout_timer.take() {
-                        out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                    }
+                    self.cancel_timeout_timer(out);
                     return Some(RedirectStep::Failed(PureError::from(
                         RedirectError::MissingLocation,
                     )));
@@ -408,18 +456,14 @@ impl RedirectMachine {
             let next_url = match resolve_location(&self.current_url, loc) {
                 Ok(u) => u,
                 Err(e) => {
-                    if let Some(tid) = self.timeout_timer.take() {
-                        out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                    }
+                    self.cancel_timeout_timer(out);
                     return Some(RedirectStep::Failed(e));
                 }
             };
 
             self.redirected += 1;
             if self.redirected > self.max_redirects {
-                if let Some(tid) = self.timeout_timer.take() {
-                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                }
+                self.cancel_timeout_timer(out);
                 return Some(RedirectStep::Failed(PureError::from(
                     RedirectError::MaxRedirect(self.max_redirects),
                 )));
@@ -452,9 +496,7 @@ impl RedirectMachine {
         }
 
         // 到达最终响应：取消总建连超时定时器
-        if let Some(tid) = self.timeout_timer.take() {
-            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-        }
+        self.cancel_timeout_timer(out);
 
         Some(RedirectStep::Completed(RedirectCompleted {
             final_url: self.current_url.clone(),
@@ -514,6 +556,36 @@ mod tests {
         assert!(resolve_location(&base, b"file:///etc/passwd").is_err());
         assert!(resolve_location(&base, b"https:///nohost").is_err());
         assert!(resolve_location(&base, b"///nohost").is_err());
+
+        // P0-6: RFC 3986 §5.2.4 点段归并保留路径中间的连续斜杠 //
+        assert_eq!(remove_dot_segments("/a//b"), "/a//b");
+        assert_eq!(remove_dot_segments("/a/./b/../c"), "/a/c");
+        assert_eq!(remove_dot_segments("/a//./b"), "/a//b");
+        assert_eq!(remove_dot_segments("."), "");
+        assert_eq!(remove_dot_segments(".."), "");
+        assert_eq!(remove_dot_segments("/a/b/"), "/a/b/");
+        assert_eq!(remove_dot_segments("/a/b/."), "/a/b/");
+        assert_eq!(remove_dot_segments("/a/b/.."), "/a/");
+        assert_eq!(
+            resolve_location(&base, b"/a//b").unwrap().to_string(),
+            "https://example.com:443/a//b"
+        );
+        assert_eq!(
+            resolve_location(&base, b"https://example.com/a//./b")
+                .unwrap()
+                .to_string(),
+            "https://example.com/a//b"
+        );
+
+        // P1-7: 非 http/https 或缺失 scheme 不得被静默视为 http:80 同源
+        let http_uri: Uri = "http://example.com/a".parse().unwrap();
+        let ftp_uri: Uri = "ftp://example.com/a".parse().unwrap();
+        let schemeless_uri: Uri = "//example.com/a".parse().unwrap();
+        assert!(uri_host_and_port(&ftp_uri).is_err());
+        assert!(uri_host_and_port(&schemeless_uri).is_err());
+        assert!(!is_same_origin(&http_uri, &ftp_uri));
+        assert!(!is_same_origin(&http_uri, &schemeless_uri));
+        assert!(!is_same_origin(&ftp_uri, &ftp_uri));
     }
 
     #[test]
@@ -722,7 +794,7 @@ mod tests {
         assert_eq!(step1, RedirectStep::Continue);
         assert!(out.iter().any(|e| matches!(
             e,
-            Effect::Net(NetEffect::StoreCookies { set_cookies, .. }) if set_cookies.len() == 1
+            Effect::Net(NetEffect::StoreCookies(sc)) if sc.set_cookies.len() == 1
         )));
         assert!(out.iter().any(|e| matches!(
             e,

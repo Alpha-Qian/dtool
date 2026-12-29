@@ -31,14 +31,34 @@ impl RangeKey {
     }
 }
 
-/// 单个半开下载区间 `[process(), end)`，以非零 `remain` 记录尚未提交的剩余字节数。
+/// 单个半开下载区间 `[process(), end)`，以私有非零 `remain` 严格维护 `remain <= end` 不变量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SliceRange {
-    pub remain: NonZeroU64,
-    pub end: u64,
+    remain: NonZeroU64,
+    end: u64,
 }
 
 impl SliceRange {
+    /// 构造非空半开区间 `[start, end)`；若 `start >= end` 则返回 `None`。
+    #[inline]
+    pub fn new(start: u64, end: u64) -> Option<Self> {
+        let len = end.checked_sub(start)?;
+        let remain = NonZeroU64::new(len)?;
+        Some(Self { remain, end })
+    }
+
+    /// 获取尚未提交的剩余字节数（恒非零）。
+    #[inline]
+    pub const fn remain(self) -> NonZeroU64 {
+        self.remain
+    }
+
+    /// 获取该区间的半开终点偏移。
+    #[inline]
+    pub const fn end(self) -> u64 {
+        self.end
+    }
+
     /// 获取当前已推进完成的起始偏移（区间当前起点）。
     #[inline]
     pub const fn process(self) -> u64 {
@@ -49,14 +69,16 @@ impl SliceRange {
     #[inline]
     pub fn advance(self, length: usize) -> (Option<Self>, u64) {
         let len = length as u64;
-        if len >= self.remain.get() {
-            return (None, self.remain.get());
+        match NonZeroU64::new(self.remain.get().saturating_sub(len)) {
+            Some(next_remain) => (
+                Some(Self {
+                    remain: next_remain,
+                    end: self.end,
+                }),
+                len,
+            ),
+            None => (None, self.remain.get()),
         }
-        let next = Self {
-            remain: NonZeroU64::new(self.remain.get() - len).expect("len < remain"),
-            end: self.end,
-        };
-        (Some(next), len)
     }
 
     /// 纯函数拆分：保留前半段 `keep_remain` 字节，返回 `(收缩后的前半段, 拆出的后半段)`。
@@ -76,6 +98,20 @@ impl SliceRange {
         };
         Some((kept, stolen))
     }
+}
+
+/// 推进活跃区间后的结构化结果（严格区分“正常推进/完成”与“过期/已移除键”）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// 键有效且推进完成
+    Advanced {
+        /// 本次合法接受的字节数（已被截断至区间剩余量）
+        accepted: u64,
+        /// 该区间是否已全部完成并从表中移除
+        finished: bool,
+    },
+    /// 键已过期（代数不匹配）或对应区间已提前移除
+    StaleKey,
 }
 
 /// 动态二分窃取成功结果。
@@ -100,6 +136,13 @@ impl RangeTable {
     /// 创建空的活跃区间表。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn alloc_generation(&mut self) -> u64 {
+        let gen_id = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        gen_id
     }
 
     /// 当前活跃区间数量。
@@ -134,11 +177,9 @@ impl RangeTable {
 
     /// 注册一个新的非空半开区间 `[start, end)`，返回带代数校验的 [`RangeKey`]。
     pub fn insert_range(&mut self, start: u64, end: u64) -> Option<RangeKey> {
-        let len = end.checked_sub(start)?;
-        let remain = NonZeroU64::new(len)?;
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-        let index = self.entries.insert((generation, SliceRange { remain, end }));
+        let range = SliceRange::new(start, end)?;
+        let generation = self.alloc_generation();
+        let index = self.entries.insert((generation, range));
         Some(RangeKey { index, generation })
     }
 
@@ -151,28 +192,34 @@ impl RangeTable {
     /// 查询区间当前剩余字节数（已移除则返回 `0`）。
     #[inline]
     pub fn remaining(&self, key: RangeKey) -> u64 {
-        self.get(key).map_or(0, |r| r.remain.get())
+        self.get(key).map_or(0, |r| r.remain().get())
     }
 
     /// 所有活跃区间的总剩余字节数。
     pub fn total_remain(&self) -> u64 {
-        self.iter_ranges().map(|r| r.remain.get()).sum()
+        self.iter_ranges().map(|r| r.remain().get()).sum()
     }
 
-    /// 推进区间进度，返回 `(合法接受字节数, 该区间是否已完成)`。
-    pub fn advance_range(&mut self, key: RangeKey, length: usize) -> (u64, bool) {
-        let Some(range) = self.get(key) else {
-            return (0, true);
+    /// 单次查表推进区间进度，严格区分有效推进与过期键（[`AdvanceOutcome::StaleKey`]）。
+    pub fn advance_range(&mut self, key: RangeKey, length: usize) -> AdvanceOutcome {
+        let Some(slot) = self.get_mut(key) else {
+            return AdvanceOutcome::StaleKey;
         };
-        let (next, accepted) = range.advance(length);
+        let (next, accepted) = (*slot).advance(length);
         match next {
             Some(updated) => {
-                self.entries[key.index].1 = updated;
-                (accepted, false)
+                *slot = updated;
+                AdvanceOutcome::Advanced {
+                    accepted,
+                    finished: false,
+                }
             }
             None => {
                 self.entries.remove(key.index);
-                (accepted, true)
+                AdvanceOutcome::Advanced {
+                    accepted,
+                    finished: true,
+                }
             }
         }
     }
@@ -186,28 +233,30 @@ impl RangeTable {
             return;
         }
         let cur = range.process();
-        if new_end <= cur {
-            self.entries.remove(key.index);
-        } else {
-            range.end = new_end;
-            range.remain = NonZeroU64::new(new_end - cur).expect("new_end > cur");
+        match NonZeroU64::new(new_end.saturating_sub(cur)) {
+            Some(next_remain) => {
+                range.end = new_end;
+                range.remain = next_remain;
+            }
+            None => {
+                self.entries.remove(key.index);
+            }
         }
     }
 
     /// 从所有活跃区间中挑选剩余量最大的一个，在 4KB 边界处二分拆分后半段。
     pub fn try_split_largest_aligned(&mut self, min_segment_size: u64) -> Option<SplitResult> {
         let min_seg = min_segment_size.max(ALIGN);
-        let target_idx = self
+        let (target_idx, range) = self
             .entries
             .iter()
             .filter(|(_, (_, r))| r.remain.get() >= min_seg.saturating_mul(2))
             .max_by_key(|(_, (_, r))| r.remain.get())
-            .map(|(idx, _)| idx)?;
+            .map(|(idx, (_, r))| (idx, *r))?;
 
-        let (_, range) = self.entries.get(target_idx).copied()?;
         let cur = range.process();
         let old_end = range.end;
-        let mid = ((cur as u128 + old_end as u128) / 2) as u64;
+        let mid = cur + range.remain.get() / 2;
         let split_pos = align_down_4k_u64(mid);
 
         if split_pos <= cur
@@ -222,8 +271,7 @@ impl RangeTable {
         let (kept, stolen) = range.split_keeping(keep_remain)?;
         self.entries[target_idx].1 = kept;
 
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.alloc_generation();
         let new_idx = self.entries.insert((generation, stolen));
         Some(SplitResult {
             stolen_key: RangeKey {
@@ -244,7 +292,13 @@ mod tests {
     fn range_table_advance_split_and_aba_protection() {
         let mut table = RangeTable::new();
         let old_key = table.insert_range(0, 131_627).unwrap();
-        assert_eq!(table.advance_range(old_key, 49_152), (49_152, false));
+        assert_eq!(
+            table.advance_range(old_key, 49_152),
+            AdvanceOutcome::Advanced {
+                accepted: 49_152,
+                finished: false,
+            }
+        );
 
         // shrink_end 触发移除后立即插入新区间，复用同一 Slab 索引
         table.shrink_end(old_key, 49_152);
@@ -252,16 +306,16 @@ mod tests {
         assert_eq!(new_key.index(), old_key.index());
         assert_ne!(new_key, old_key);
 
-        // 旧键必须彻底失效，不得误伤新区间
+        // 旧键必须彻底失效，不得误伤新区间，且明确返回 StaleKey 而非冒充已完成
         assert_eq!(table.current_pos(old_key), None);
         assert_eq!(table.remaining(old_key), 0);
-        assert_eq!(table.advance_range(old_key, 4096), (0, true));
+        assert_eq!(table.advance_range(old_key, 4096), AdvanceOutcome::StaleKey);
 
         // 对新区间执行 4KB 对齐二分窃取
         let split = table.try_split_largest_aligned(4096).unwrap();
         assert_eq!(split.split_pos % ALIGN, 0);
         assert_eq!(split.end, 73_728);
-        assert_eq!(table.get(new_key).unwrap().end, split.split_pos);
+        assert_eq!(table.get(new_key).unwrap().end(), split.split_pos);
         assert_eq!(table.current_pos(split.stolen_key), Some(split.split_pos));
     }
 }

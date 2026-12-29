@@ -1,11 +1,11 @@
 //! 统一的响应体流泵送状态机（[`StreamPump`]）。
 //!
-//! 将定长分段流（[`FixedMeta`]）与未知长度单流（[`UnknownMeta`]）的公共读取、背压推写入与
-//! 看门狗读超时逻辑收敛至同一份零分配实现：
+//! 本模块是纯底层协议无关组件，不依赖 `worker` 或 `range_table`：
 //! - 稳态 `Reading <-> PushingWrite` 切换仅原地改写 [`StreamCore::phase`]，不搬移外层结构体；
 //! - `UnknownReadMode` 仅包含 `Chunked | Eof`，在类型层杜绝 `FixedRange` 落入未知长度分支；
 //! - 看门狗读超时在 `Reading` 窗口内有活跃数据时按需续期、无活跃数据时超时、在 `PushingWrite`
-//!   背压等待期间撤除定时器且不续期，彻底消除双份实现分叉。
+//!   背压等待期间撤除定时器且不续期；
+//! - [`StreamCore`] 经编译期静态断言守卫 `< 64` 字节，完整装入单条 CPU 缓存行。
 
 use std::time::Duration;
 
@@ -13,9 +13,7 @@ use crate::pure::effect::{
     ChunkId, Effect, IdGen, NetEffect, StreamId, StreamReadMode, TimerEffect, TimerId, TimerKind,
     WriteEffect, WriteHandleId,
 };
-use crate::pure::range_table::RangeKey;
-use crate::pure::worker::WorkerRetryPolicy;
-use crate::transport::interface::HttpVersion;
+use crate::pure::error::TimeoutStage;
 
 /// 未知长度读取模式（排除 `FixedRange`，非法状态不可表示）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,12 +34,12 @@ impl UnknownReadMode {
         }
     }
 
-    /// 对应读超时错误的阶段描述。
+    /// 对应读超时错误的强类型阶段标识。
     #[inline]
-    pub const fn timeout_stage(self) -> &'static str {
+    pub const fn timeout_stage(self) -> TimeoutStage {
         match self {
-            Self::Chunked => "分块响应体读取",
-            Self::Eof => "EOF 响应体读取",
+            Self::Chunked => TimeoutStage::ChunkedBody,
+            Self::Eof => TimeoutStage::EofBody,
         }
     }
 }
@@ -54,7 +52,7 @@ pub enum PumpPhase {
     /// 正在等待集中写入端确认接收数据块（背压挂起窗口）
     PushingWrite {
         chunk_id: ChunkId,
-        accepted: u64,
+        accepted: u32,
         /// 定长模式表示本块已覆盖到区间终点；未知长度模式恒为 `false`
         finish_after_accept: bool,
     },
@@ -71,18 +69,20 @@ pub enum TimerTickResult {
     TimedOut,
 }
 
-/// 所有流式读取共用的热字段（字段按对齐降序排列，紧凑无冗余）。
+/// 所有流式读取共用的热字段（紧凑布局 `< 64` 字节，完整落入单条缓存行）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCore {
     pub stream_id: StreamId,
     pub handle_id: WriteHandleId,
     pub read_timer: Option<TimerId>,
+    pub phase: PumpPhase,
     /// 起始偏移非 4KB 对齐时首块还需补齐的字节数（恒 `< 4096`）
-    pub first_align_remain: u32,
+    pub first_align_remain: u16,
     /// 当前读超时窗口内是否收到过有效数据块
     pub read_activity: bool,
-    pub phase: PumpPhase,
 }
+
+const _: () = assert!(std::mem::size_of::<StreamCore>() < 64);
 
 /// 泛型响应体流泵送状态机（稳态零堆分配、原地翻转 [`PumpPhase`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,40 +98,12 @@ pub struct UnknownMeta {
     pub total_written: u64,
 }
 
-/// 定长 Range 流的元数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FixedMeta {
-    pub range_key: RangeKey,
-    pub start_pos: u64,
-    pub requested_len: u64,
-    pub wire_body_bytes: u64,
-    pub committed_bytes: u64,
-    pub advanced_bytes: u64,
-    pub retry_policy: WorkerRetryPolicy,
-    pub version: HttpVersion,
-    pub connection_close: bool,
-    pub has_trailing_bytes: bool,
-}
-
-impl FixedMeta {
-    /// 纯函数判定该流在写盘全部成功后是否满足 HTTP/1.1 Keep-Alive 复用不变量。
-    #[inline]
-    pub const fn can_reuse_h1_keep_alive(&self, no_error: bool) -> bool {
-        matches!(self.version, HttpVersion::Http11)
-            && no_error
-            && !self.connection_close
-            && !self.has_trailing_bytes
-            && self.committed_bytes == self.requested_len
-            && self.wire_body_bytes == self.requested_len
-    }
-}
-
 impl<M> StreamPump<M> {
     /// 构造一个新的流泵送状态机（初始相位为 [`PumpPhase::Reading`]，尚未发出首读与定时器）。
     pub const fn new(
         stream_id: StreamId,
         handle_id: WriteHandleId,
-        first_align_remain: u32,
+        first_align_remain: u16,
         meta: M,
     ) -> Self {
         Self {
@@ -139,9 +111,9 @@ impl<M> StreamPump<M> {
                 stream_id,
                 handle_id,
                 read_timer: None,
+                phase: PumpPhase::Reading,
                 first_align_remain,
                 read_activity: false,
-                phase: PumpPhase::Reading,
             },
             meta,
         }
@@ -229,27 +201,28 @@ impl<M> StreamPump<M> {
     pub fn begin_push(
         &mut self,
         chunk_id: ChunkId,
-        accepted: u64,
+        accepted: usize,
         finish_after_accept: bool,
         out: &mut Vec<Effect>,
     ) {
+        let accepted_u32 = u32::try_from(accepted).unwrap_or(u32::MAX);
         self.core.phase = PumpPhase::PushingWrite {
             chunk_id,
-            accepted,
+            accepted: accepted_u32,
             finish_after_accept,
         };
         out.push(Effect::Write(WriteEffect::PushChunk {
             handle_id: self.core.handle_id,
             chunk_id,
-            accept_len: accepted as usize,
+            accept_len: accepted_u32 as usize,
         }));
     }
 
     /// 在块被集中写入端确认接收后扣减首块对齐剩余字节数。
     #[inline]
-    pub fn consume_first_align(&mut self, accepted: u64) {
+    pub fn consume_first_align(&mut self, accepted: u32) {
         if self.core.first_align_remain > 0 {
-            let sub = u32::try_from(accepted).unwrap_or(u32::MAX);
+            let sub = u16::try_from(accepted).unwrap_or(u16::MAX);
             self.core.first_align_remain = self.core.first_align_remain.saturating_sub(sub);
         }
     }

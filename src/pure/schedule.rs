@@ -6,13 +6,10 @@
 /// 分段与 Direct I/O 边界对齐粒度（4KB）。
 pub const ALIGN: u64 = 4096;
 
-/// 将 `usize` 向上对齐至 4KB（4096 字节）整数倍（`0` 对齐为 `4096`，溢出时饱和至最大 4KB 对齐值）。
+/// 将 `usize` 向上对齐至 4KB（4096 字节）整数倍（`0` 保持为 `0`，溢出时饱和至最大 4KB 对齐值）。
 #[inline]
 pub const fn align_up_4k_usize(n: usize) -> usize {
     let align = ALIGN as usize;
-    if n == 0 {
-        return align;
-    }
     let rem = n % align;
     if rem == 0 {
         n
@@ -87,7 +84,11 @@ pub fn plan_aligned_segments(
     for i in 1..count {
         let ideal = start + ((total as u128 * i as u128) / count as u128) as u64;
         let boundary = align_down_4k_u64(ideal);
-        if boundary > cur && boundary < end {
+        if boundary > cur
+            && boundary < end
+            && boundary - cur >= min_seg
+            && end - boundary >= min_seg
+        {
             result.push((cur, boundary));
             cur = boundary;
         }
@@ -101,6 +102,8 @@ pub fn plan_aligned_segments(
 
 /// 当两阶段嗅探返回时若流 1 进度 `p1` 已经越过原探测起点 `probe_start`，
 /// 计算 4KB 向上对齐的收缩截断点 `cutoff` 与剩余分段规划 `(cutoff, remaining_segments)`。
+///
+/// 若 `file_size - cutoff < min_segment_size.max(ALIGN)`，返回 `None`，避免为极小尾段额外建连。
 pub fn plan_post_sniff_cutoff(
     p1: u64,
     file_size: u64,
@@ -108,14 +111,15 @@ pub fn plan_post_sniff_cutoff(
     min_segment_size: u64,
 ) -> Option<(u64, Vec<(u64, u64)>)> {
     let cutoff = align_up_4k_u64(p1);
-    if cutoff >= file_size {
+    let min_seg = min_segment_size.max(ALIGN);
+    if cutoff >= file_size || file_size - cutoff < min_seg {
         return None;
     }
     let segs = plan_aligned_segments(
         cutoff,
         file_size,
         max_connections.saturating_sub(1).max(1),
-        min_segment_size,
+        min_seg,
     );
     if segs.is_empty() {
         None
@@ -130,7 +134,7 @@ mod tests {
 
     #[test]
     fn alignment_helpers_cover_boundaries() {
-        assert_eq!(align_up_4k_usize(0), 4096);
+        assert_eq!(align_up_4k_usize(0), 0);
         assert_eq!(align_up_4k_usize(1), 4096);
         assert_eq!(align_up_4k_usize(4096), 4096);
         assert_eq!(align_up_4k_usize(4097), 8192);
@@ -140,6 +144,7 @@ mod tests {
         assert_eq!(align_up_4k_u64(0), 0);
         assert_eq!(align_up_4k_u64(1), 4096);
         assert_eq!(align_up_4k_u64(4096), 4096);
+        assert_eq!(align_up_4k_u64(4097), 8192);
         assert_eq!(align_up_4k_u64(u64::MAX), !(ALIGN - 1));
         assert_eq!(align_up_4k_u64(u64::MAX) % ALIGN, 0);
         assert_eq!(align_down_4k_u64(8191), 4096);
@@ -168,11 +173,26 @@ mod tests {
                 assert!(s < e);
             }
         }
+
+        // P3-6: 非 4KB 对齐的 start 也必须保证首段及所有分段不小于 min_segment_size
+        let segs = plan_aligned_segments(100, 16_384, 4, ALIGN);
+        assert_eq!(segs.first().unwrap().0, 100);
+        assert_eq!(segs.last().unwrap().1, 16_384);
+        assert!(segs.len() >= 2);
+        for &(s, e) in &segs {
+            assert!(e - s >= ALIGN, "段 [{s}, {e}) 短于 min_segment_size");
+        }
+        for w in segs.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+            assert_eq!(w[0].1 % ALIGN, 0);
+        }
     }
 
     #[test]
     fn post_sniff_cutoff_aligns_and_plans() {
         assert!(plan_post_sniff_cutoff(100_000, 100_000, 4, ALIGN).is_none());
+        // P3-6: 剩余尾巴小于 min_segment_size 时返回 None，避免多开连接
+        assert!(plan_post_sniff_cutoff(95_000, 100_000, 4, 8192).is_none());
         let (cutoff, segs) = plan_post_sniff_cutoff(4097, 100_000, 4, ALIGN).unwrap();
         assert_eq!(cutoff, 8192);
         assert_eq!(segs.first().unwrap().0, 8192);
