@@ -80,6 +80,23 @@ impl From<PureIoError> for io::Error {
     }
 }
 
+/// HTTP 重定向与 1xx 临时响应确定性错误（一律不可重试）。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RedirectError {
+    /// 3xx 重定向响应缺少 `Location` 头
+    #[error("重定向响应缺少 Location 头")]
+    MissingLocation,
+    /// `Location` 头包含非法 UTF-8、控制字符、不支持的协议方案或格式错误
+    #[error("重定向 Location 无效: {0}")]
+    InvalidLocation(String),
+    /// 连续收到过多 `1xx` 临时响应
+    #[error("超过连续 1xx 临时响应上限 ({0})")]
+    TooManyInterim1xx(usize),
+    /// 超出最大重定向跳转次数
+    #[error("超过最大重定向次数限制 ({0})")]
+    MaxRedirect(usize),
+}
+
 /// 纯值传输层错误（保留确定性致命/可重试分类所需的全部结构化变体）。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PureTransportError {
@@ -89,9 +106,9 @@ pub enum PureTransportError {
     /// 声明式请求头 DSL 编译错误（确定性不可重试）
     #[error("请求头 DSL 编译错误: {0}")]
     HeaderDsl(String),
-    /// 超出最大重定向次数（确定性不可重试）
-    #[error("超过最大重定向次数限制 ({0})")]
-    MaxRedirect(usize),
+    /// HTTP 重定向与 1xx 临时响应确定性错误（确定性不可重试）
+    #[error("重定向错误: {0}")]
+    Redirect(#[from] RedirectError),
     /// HTTP/1.1 响应头过大（确定性不可重试）
     #[error("HTTP 响应头超出最大限制")]
     HeadTooLarge,
@@ -163,6 +180,12 @@ impl From<HeaderError> for PureError {
     }
 }
 
+impl From<RedirectError> for PureError {
+    fn from(err: RedirectError) -> Self {
+        Self::Transport(PureTransportError::Redirect(err))
+    }
+}
+
 /// 初始化握手与文件打开前的纯值失败（无持久化断点）。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(transparent)]
@@ -180,7 +203,10 @@ pub struct PureTaskInitedError {
     /// 可用于后续断点续传的最小持久化状态
     pub checkpoint: PackedTaskMeta,
     /// 已解析确定的最终目标落盘路径
-    pub output_path: Option<PathBuf>,
+    pub output_path: PathBuf,
+    /// 当数据仍停留在 `.dtool.part` 临时文件而尚未原子落位至 `output_path` 时为 `Some(part_path)`；
+    /// 直接写入 `output_path` 时为 `None`
+    pub working_path: Option<PathBuf>,
 }
 
 /// 顶层统一纯值任务失败类型，按初始化边界严格区分。
@@ -227,7 +253,15 @@ impl PureTaskFailure {
     pub fn output_path(&self) -> Option<&Path> {
         match self {
             Self::Uninited(_) => None,
-            Self::Inited(e) => e.output_path.as_deref(),
+            Self::Inited(e) => Some(e.output_path.as_path()),
+        }
+    }
+
+    /// 若任务已初始化且数据仍停留在独立 `.dtool.part` 临时文件中，返回该工作路径。
+    pub fn working_path(&self) -> Option<&Path> {
+        match self {
+            Self::Uninited(_) => None,
+            Self::Inited(e) => e.working_path.as_deref(),
         }
     }
 }
@@ -277,7 +311,7 @@ impl From<&TransportError> for PureTransportError {
             TransportError::Connect(s) => Self::Connect(s.clone()),
             TransportError::Cookie(s) => Self::Cookie(s.clone()),
             TransportError::H1(h1) => match h1 {
-                H1Error::MaxRedirect(n) => Self::MaxRedirect(*n),
+                H1Error::MaxRedirect(n) => Self::Redirect(RedirectError::MaxRedirect(*n)),
                 H1Error::HeadTooLarge => Self::HeadTooLarge,
                 H1Error::InvalidUrl => Self::InvalidUrl("HTTP/1.1 无效 URL".to_string()),
                 H1Error::HeaderDsl(d) => Self::HeaderDsl(d.to_string()),
@@ -314,7 +348,12 @@ impl From<PureTransportError> for TransportError {
             PureTransportError::HeaderDsl(msg) => {
                 Self::Connect(format!("请求头 DSL 编译错误: {msg}"))
             }
-            PureTransportError::MaxRedirect(n) => Self::H1(H1Error::MaxRedirect(n)),
+            PureTransportError::Redirect(RedirectError::MaxRedirect(n)) => {
+                Self::H1(H1Error::MaxRedirect(n))
+            }
+            PureTransportError::Redirect(other) => {
+                Self::H1(H1Error::Io(io::Error::new(io::ErrorKind::InvalidData, other.to_string())))
+            }
             PureTransportError::HeadTooLarge => Self::H1(H1Error::HeadTooLarge),
             PureTransportError::InvalidUrl(_) => Self::H1(H1Error::InvalidUrl),
             PureTransportError::TlsFatal(msg) | PureTransportError::Tls(msg) => {
@@ -367,7 +406,7 @@ impl From<PureTaskFailure> for TaskFailure {
             PureTaskFailure::Inited(i) => Self::Inited(Box::new(TaskInitedError {
                 source: i.source.into(),
                 checkpoint: i.checkpoint,
-                output_path: i.output_path,
+                output_path: Some(i.output_path),
             })),
         }
     }

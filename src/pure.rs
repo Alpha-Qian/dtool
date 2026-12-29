@@ -11,9 +11,10 @@
 //! - [`resume`]：`.dtool.part` 路径、断点区间合并、续传最小长度与安全断点构造纯函数；
 //! - [`retry`]：错误致命/可重试分类与指数退避纯函数；
 //! - [`redirect`]：Sans-I/O 跨协议多跳重定向、1xx 跳过与跨域敏感头剥离状态机（[`RedirectMachine`]）；
+//! - [`stream_pump`]：定长流与未知长度流共用的稳态读取/背压/看门狗泵送状态机（[`StreamPump`]）；
 //! - [`writer`]：集中写入句柄扁平状态机（[`WriteHandle`] / [`HandleState`]）与软上限背压/Direct I/O 调度器（[`WriterScheduler`]）；
 //! - [`worker`]：单分段工作协程扁平状态机（[`Worker`] / [`WorkerState`]）；
-//! - [`task_flow`]：下载任务顶层扁平状态标签与子步骤枚举（[`TaskPhase`] / [`EnginePhase`]）；
+//! - [`task_flow`]：下载任务生命周期独占阶段载荷与统一收尾枚举（[`EnginePhase`] / [`ClosingFileState`] / [`CloseThen`]）；
 //! - [`engine`]：统一 Sans-I/O 单任务引擎门面（[`DownloadEngine`]）。
 
 pub mod config;
@@ -25,6 +26,7 @@ pub mod redirect;
 pub mod resume;
 pub mod retry;
 pub mod schedule;
+pub mod stream_pump;
 pub mod task_flow;
 pub mod worker;
 pub mod writer;
@@ -32,7 +34,7 @@ pub mod writer;
 #[cfg(test)]
 mod sim_tests;
 
-pub use config::{OutputTarget, PureDownloadConfig};
+pub use config::{NormalizedConfig, OutputTarget, PureDownloadConfig};
 pub use effect::{
     BatchId, ChunkId, ChunkMeta, Effect, Event, FileId, FsEffect, FsEvent, HeaderSlice,
     HookEffect, IdGen, NetEffect, NetEvent, OpId, OpenedFile, RequestId, ResponseHeadEvent,
@@ -42,7 +44,7 @@ pub use effect::{
 pub use engine::{DownloadEngine, EnginePhase};
 pub use error::{
     PureError, PureIoError, PureTaskFailure, PureTaskInitedError, PureTaskUninitedError,
-    PureTransportError,
+    PureTransportError, RedirectError,
 };
 pub use range_table::{RangeKey, RangeTable, SliceRange, SplitResult};
 pub use redirect::{
@@ -50,20 +52,26 @@ pub use redirect::{
     resolve_location, uri_host_and_port,
 };
 pub use resume::{
-    build_failure_checkpoint, collect_unfinished_ranges, is_local_resume_file_valid,
-    part_file_path, required_resume_file_len, resolve_output_path, resolve_working_path,
+    PartFileMode, ResumeTargetProbe, build_failure_checkpoint, collect_unfinished_ranges,
+    is_local_resume_file_valid, part_file_path, required_resume_file_len, resolve_output_path,
+    resolve_working_path,
 };
 pub use retry::{ErrorClass, MAX_RETRY_BACKOFF, classify_error, compute_retry_backoff};
 pub use schedule::{
-    ALIGN, SegmentEnds, align_down_4k_u64, align_up_4k_u64, align_up_4k_usize, first_align_remain,
-    plan_aligned_segments, plan_post_sniff_cutoff, segment_ends,
+    ALIGN, align_down_4k_u64, align_up_4k_u64, align_up_4k_usize, first_align_remain,
+    plan_aligned_segments, plan_post_sniff_cutoff,
+};
+pub use stream_pump::{
+    FixedMeta, PumpPhase, StreamCore, StreamPump, TimerTickResult, UnknownMeta, UnknownReadMode,
 };
 pub use task_flow::{
-    FailingStep, FinalizeStep, LocalCheckStep, OpenedInfo, PrepareStep, TaskPhase,
-    UnknownLengthState, UnknownStreamSubState,
+    CloseThen, ClosingFileState, ClosingFileStep, HandshakeState, LocalCheckState, LocalCheckStep,
+    MultiRunState, OpenedInfo, PrepareMode, PrepareState, PrepareStep, SingleRunState, SniffState,
+    UnknownRunState, UnknownRunSub, UnvalidatedState,
 };
 pub use worker::{
-    ActiveStreamCtx, TaskRangeStore, Worker, WorkerEnv, WorkerInit, WorkerRetryPolicy, WorkerState,
+    BackoffState, CloseDisposition, ClosingState, DialState, TaskRangeStore, Worker, WorkerEnv,
+    WorkerEvent, WorkerInit, WorkerRetryPolicy, WorkerState,
 };
 pub use writer::{
     HandleState, MAX_DIRECT_GATHER_BYTES, MAX_IOV_BUFFERS_PER_BATCH, PlannedWriteBatch,

@@ -363,62 +363,26 @@ impl DefaultHeaderStrategy {
     pub fn snapshot(&self) -> PackedTaskMeta {
         self.packed.clone()
     }
-}
 
-impl HeaderStrategy for DefaultHeaderStrategy {
-    type Packed = PackedTaskMeta;
-    type Error = HeaderError;
-
-    fn resume_download(packed: &Self::Packed) -> (Uri, RequestHeaders) {
-        let range_spec = if let Some(&(s0, e0)) = packed.unfinished_ranges.first()
-            && e0 > s0
-        {
-            Some(format!("bytes={s0}-{}", e0 - 1))
-        } else if packed.downloaded_offset > 0 {
-            Some(format!("bytes={}-", packed.downloaded_offset))
-        } else {
-            None
-        };
-
-        let mut range = None;
-        let mut if_range = None;
-        if let Some(spec) = range_spec {
-            if let Ok(val) = HeaderValue::from_str(&spec) {
-                range = Some(val);
-            }
-            if let Some(etag) = &packed.etag {
-                if let Ok(val) = HeaderValue::from_str(etag) {
-                    if_range = Some(val);
-                }
-            } else if let Some(lm) = &packed.last_modified
-                && let Ok(val) = HeaderValue::from_str(lm)
-            {
-                if_range = Some(val);
-            }
-        }
-        (
-            packed.raw_url.clone(),
-            RequestHeaders::with_range(packed.custom_headers.clone(), range, if_range),
-        )
-    }
-
-    fn from_full_response_header(
-        mut data: Self::Packed,
+    /// 校验首个连接的响应头并按值构造运行态策略；校验失败时原样归还 `data`，
+    /// 避免调用方为 `ValidatorMismatch` 重试而预先 `clone()` [`PackedTaskMeta`]。
+    pub fn try_from_full_response_header(
+        mut data: PackedTaskMeta,
         final_url: Uri,
         persistent_url: Uri,
         status: u16,
         headers: &[Header<'_>],
-    ) -> Result<Self, Self::Error> {
+    ) -> Result<Self, Box<(PackedTaskMeta, HeaderError)>> {
         let crossed_origin = !super::http_methods::is_same_origin(&data.raw_url, &final_url);
-        if !super::http_methods::is_same_origin(&data.raw_url, &persistent_url) {
-            // 发生跨域 301/308 永久重定向时，同步从持久化 custom_headers 剥离原站敏感凭据，
-            // 防止后续断点续传将原站 Authorization/Cookie 发送给第三方源
-            data.custom_headers.strip_cross_origin_sensitive_headers();
-        }
-        data.raw_url = persistent_url;
+        let persistent_crossed_origin =
+            !super::http_methods::is_same_origin(&data.raw_url, &persistent_url);
+
         let meta = ResponseMeta::from_headers(headers);
         if meta.invalid_content_length {
-            return Err(HeaderError::InvalidValue("Content-Length 冲突或格式非法"));
+            return Err(Box::new((
+                data,
+                HeaderError::InvalidValue("Content-Length 冲突或格式非法"),
+            )));
         }
 
         let resp_etag = meta
@@ -459,28 +423,26 @@ impl HeaderStrategy for DefaultHeaderStrategy {
                         || !cl_ok
                         || meta.transfer_encoding_chunked
                     {
-                        return Err(HeaderError::ValidatorMismatch);
+                        return Err(Box::new((data, HeaderError::ValidatorMismatch)));
                     }
                     effective_start_offset = s0;
                     file_size = meta.range_total().or(data.file_size);
                     if file_size.is_none() {
-                        return Err(HeaderError::ValidatorMismatch);
+                        return Err(Box::new((data, HeaderError::ValidatorMismatch)));
                     }
                 }
                 200 => {
                     // 服务端忽略 Range 或 If-Range 失效返回全量 200：清空所有断点区间并从 0 重下
                     restarted_from_zero = true;
                     effective_start_offset = 0;
-                    data.downloaded_offset = 0;
-                    data.unfinished_ranges.clear();
                     file_size = if meta.transfer_encoding_chunked {
                         None
                     } else {
                         meta.content_length
                     };
                 }
-                416 => return Err(HeaderError::ValidatorMismatch),
-                code => return Err(HeaderError::UnexpectedStatus(code)),
+                416 => return Err(Box::new((data, HeaderError::ValidatorMismatch))),
+                code => return Err(Box::new((data, HeaderError::UnexpectedStatus(code)))),
             }
         } else if data.downloaded_offset > 0 {
             match status {
@@ -500,7 +462,7 @@ impl HeaderStrategy for DefaultHeaderStrategy {
                         .is_some_and(|cr| cr.start == data.downloaded_offset);
 
                     if !etag_ok || !lm_ok || !range_ok {
-                        return Err(HeaderError::ValidatorMismatch);
+                        return Err(Box::new((data, HeaderError::ValidatorMismatch)));
                     }
                     effective_start_offset = data.downloaded_offset;
                     file_size = meta.range_total().or_else(|| {
@@ -512,8 +474,6 @@ impl HeaderStrategy for DefaultHeaderStrategy {
                     // 服务器忽略 Range 或 If-Range 校验不匹配而返回 200 全量响应：安全重置为从 0 开始
                     restarted_from_zero = true;
                     effective_start_offset = 0;
-                    data.downloaded_offset = 0;
-                    data.unfinished_ranges.clear();
                     file_size = if meta.transfer_encoding_chunked {
                         None
                     } else {
@@ -531,14 +491,14 @@ impl HeaderStrategy for DefaultHeaderStrategy {
                         effective_start_offset = data.downloaded_offset;
                         file_size = Some(data.downloaded_offset);
                     } else {
-                        return Err(HeaderError::ValidatorMismatch);
+                        return Err(Box::new((data, HeaderError::ValidatorMismatch)));
                     }
                 }
-                code => return Err(HeaderError::UnexpectedStatus(code)),
+                code => return Err(Box::new((data, HeaderError::UnexpectedStatus(code)))),
             }
         } else {
             if status != 200 {
-                return Err(HeaderError::UnexpectedStatus(status));
+                return Err(Box::new((data, HeaderError::UnexpectedStatus(status))));
             }
             file_size = if meta.transfer_encoding_chunked {
                 None
@@ -547,6 +507,17 @@ impl HeaderStrategy for DefaultHeaderStrategy {
             };
         }
 
+        // 所有校验均已通过，按需更新持久化元数据
+        if restarted_from_zero {
+            data.downloaded_offset = 0;
+            data.unfinished_ranges.clear();
+        }
+        if persistent_crossed_origin {
+            // 发生跨域 301/308 永久重定向时，同步从持久化 custom_headers 剥离原站敏感凭据，
+            // 防止后续断点续传将原站 Authorization/Cookie 发送给第三方源
+            data.custom_headers.strip_cross_origin_sensitive_headers();
+        }
+        data.raw_url = persistent_url;
         if resp_etag.is_some() {
             data.etag = resp_etag;
         }
@@ -574,6 +545,55 @@ impl HeaderStrategy for DefaultHeaderStrategy {
             restarted_from_zero,
             crossed_origin,
         })
+    }
+}
+
+impl HeaderStrategy for DefaultHeaderStrategy {
+    type Packed = PackedTaskMeta;
+    type Error = HeaderError;
+
+    fn resume_download(packed: &Self::Packed) -> (Uri, RequestHeaders) {
+        let range_spec = if let Some(&(s0, e0)) = packed.unfinished_ranges.first()
+            && e0 > s0
+        {
+            Some(format!("bytes={s0}-{}", e0 - 1))
+        } else if packed.downloaded_offset > 0 {
+            Some(format!("bytes={}-", packed.downloaded_offset))
+        } else {
+            None
+        };
+
+        let mut range = None;
+        let mut if_range = None;
+        if let Some(spec) = range_spec {
+            if let Ok(val) = HeaderValue::from_str(&spec) {
+                range = Some(val);
+            }
+            if let Some(etag) = &packed.etag {
+                if let Ok(val) = HeaderValue::from_str(etag) {
+                    if_range = Some(val);
+                }
+            } else if let Some(lm) = &packed.last_modified
+                && let Ok(val) = HeaderValue::from_str(lm)
+            {
+                if_range = Some(val);
+            }
+        }
+        (
+            packed.raw_url.clone(),
+            RequestHeaders::with_range(packed.custom_headers.clone(), range, if_range),
+        )
+    }
+
+    fn from_full_response_header(
+        data: Self::Packed,
+        final_url: Uri,
+        persistent_url: Uri,
+        status: u16,
+        headers: &[Header<'_>],
+    ) -> Result<Self, Self::Error> {
+        Self::try_from_full_response_header(data, final_url, persistent_url, status, headers)
+            .map_err(|boxed| boxed.1)
     }
 
     fn build_part_header(&self, start: u64, end: u64) -> (Uri, RequestHeaders) {

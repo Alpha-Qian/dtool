@@ -14,7 +14,6 @@ use http::Uri;
 use httparse::Header;
 use smallvec::SmallVec;
 
-use crate::download::interface::DownloadProgress;
 use crate::headers_dsl::RequestHeaders;
 use crate::pure::error::{PureError, PureIoError};
 use crate::transport::interface::HttpVersion;
@@ -94,9 +93,8 @@ impl IdGen {
     }
 
     pub fn next_worker(&mut self) -> WorkerId {
-        let id = self.next_worker;
         self.next_worker += 1;
-        WorkerId(id)
+        WorkerId(self.next_worker)
     }
 }
 
@@ -200,6 +198,7 @@ pub enum WriteEffect {
         handle_id: WriteHandleId,
         file_id: FileId,
         start_offset: u64,
+        direct_io_enabled: bool,
     },
     /// 将网络收到的零拷贝块截断至 `accept_len` 并推入集中写入句柄
     /// （运行时在背压解除或遇到写盘失败后回传 [`WriteEvent::ChunkAccepted`]）
@@ -240,13 +239,11 @@ pub enum TimerEffect {
     Cancel { timer_id: TimerId },
 }
 
-/// 外部观测回调副作用。
+/// 外部观测回调副作用（进度查询统一采用拉取式 [`crate::pure::engine::DownloadEngine::progress`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookEffect {
     /// 记录内部非致命错误（如嗅探回退、验证器重下、单段重试）
     RecordNonFatalError(PureError),
-    /// 上报实时下载进度快照
-    ReportProgress(DownloadProgress),
 }
 
 // ───────────────────────── 外部事件代数 ─────────────────────────

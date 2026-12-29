@@ -13,7 +13,7 @@ use crate::headers_dsl::RequestHeaders;
 use crate::pure::effect::{
     Effect, NetEffect, RequestId, ResponseHeadEvent, StreamId, TimerEffect, TimerId, TimerKind,
 };
-use crate::pure::error::{PureError, PureTransportError};
+use crate::pure::error::{PureError, PureTransportError, RedirectError};
 
 /// 提取 URI 中的主机名与默认端口（`https` 默认 443，其余默认 80）。
 pub fn uri_host_and_port(uri: &Uri) -> Result<(&str, u16), PureError> {
@@ -51,14 +51,14 @@ const MAX_INTERIM_1XX: usize = 16;
 fn validate_http_uri(uri: Uri) -> Result<Uri, PureError> {
     let scheme = uri.scheme_str().unwrap_or("");
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err(PureError::Transport(PureTransportError::InvalidUrl(
-            format!("不支持的重定向协议方案: {scheme}"),
-        )));
+        return Err(PureError::from(RedirectError::InvalidLocation(format!(
+            "不支持的重定向协议方案: {scheme}"
+        ))));
     }
     if uri.authority().is_none() || uri.host().is_none() {
-        return Err(PureError::Transport(PureTransportError::InvalidUrl(
-            format!("重定向 URL 缺少主机名: {uri}"),
-        )));
+        return Err(PureError::from(RedirectError::InvalidLocation(format!(
+            "重定向 URL 缺少主机名: {uri}"
+        ))));
     }
     Ok(normalize_uri_dot_segments(uri))
 }
@@ -134,15 +134,19 @@ fn has_explicit_scheme(s: &str) -> bool {
 /// - 对路径中的 `.` / `..` 执行 RFC 3986 §5.2.4 点段归并。
 pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureError> {
     let raw = std::str::from_utf8(location_bytes)
-        .map_err(|_| PureError::Transport(PureTransportError::H1("Location 包含非法 UTF-8".into())))?
+        .map_err(|_| {
+            PureError::from(RedirectError::InvalidLocation(
+                "Location 包含非法 UTF-8".into(),
+            ))
+        })?
         .trim();
     if raw.is_empty() {
-        return Err(PureError::Transport(PureTransportError::H1(
+        return Err(PureError::from(RedirectError::InvalidLocation(
             "Location 为空".into(),
         )));
     }
     if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-        return Err(PureError::Transport(PureTransportError::H1(
+        return Err(PureError::from(RedirectError::InvalidLocation(
             "Location 包含非法控制字符".into(),
         )));
     }
@@ -157,7 +161,9 @@ pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureEr
     if let Some(rest) = raw.strip_prefix("//") {
         let scheme = base.scheme_str().unwrap_or("http");
         let parsed = format!("{scheme}://{rest}").parse::<Uri>().map_err(|_| {
-            PureError::Transport(PureTransportError::H1("协议相对 Location 格式非法".into()))
+            PureError::from(RedirectError::InvalidLocation(
+                "协议相对 Location 格式非法".into(),
+            ))
         })?;
         return validate_http_uri(parsed);
     }
@@ -165,7 +171,9 @@ pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureEr
     // 2. 完整绝对 URL（含显式 scheme）
     if has_explicit_scheme(raw) {
         let parsed = raw.parse::<Uri>().map_err(|_| {
-            PureError::Transport(PureTransportError::H1("绝对 Location URL 格式非法".into()))
+            PureError::from(RedirectError::InvalidLocation(
+                "绝对 Location URL 格式非法".into(),
+            ))
         })?;
         return validate_http_uri(parsed);
     }
@@ -193,10 +201,15 @@ pub fn resolve_location(base: &Uri, location_bytes: &[u8]) -> Result<Uri, PureEr
         None => merged_path,
     };
     parts.path_and_query = Some(new_pq.parse().map_err(|_| {
-        PureError::Transport(PureTransportError::H1("相对 Location 路径非法".into()))
+        PureError::from(RedirectError::InvalidLocation(
+            "相对 Location 路径非法".into(),
+        ))
     })?);
-    Uri::from_parts(parts)
-        .map_err(|_| PureError::Transport(PureTransportError::H1("无法拼接重定向 URL".into())))
+    Uri::from_parts(parts).map_err(|_| {
+        PureError::from(RedirectError::InvalidLocation(
+            "无法拼接重定向 URL".into(),
+        ))
+    })
 }
 
 /// 从单跳响应头提取全部 `Set-Cookie` 字节值。
@@ -352,8 +365,8 @@ impl RedirectMachine {
                 out.push(Effect::Net(NetEffect::DiscardStream {
                     stream_id: head.stream_id,
                 }));
-                return Some(RedirectStep::Failed(PureError::Transport(
-                    PureTransportError::H1("超过连续 1xx 临时响应上限".into()),
+                return Some(RedirectStep::Failed(PureError::from(
+                    RedirectError::TooManyInterim1xx(MAX_INTERIM_1XX),
                 )));
             }
             return Some(RedirectStep::Continue);
@@ -381,8 +394,8 @@ impl RedirectMachine {
                     if let Some(tid) = self.timeout_timer.take() {
                         out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
                     }
-                    return Some(RedirectStep::Failed(PureError::Transport(
-                        PureTransportError::H1("重定向响应缺少 Location 头".into()),
+                    return Some(RedirectStep::Failed(PureError::from(
+                        RedirectError::MissingLocation,
                     )));
                 }
             };
@@ -402,8 +415,8 @@ impl RedirectMachine {
                 if let Some(tid) = self.timeout_timer.take() {
                     out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
                 }
-                return Some(RedirectStep::Failed(PureError::Transport(
-                    PureTransportError::MaxRedirect(self.max_redirects),
+                return Some(RedirectStep::Failed(PureError::from(
+                    RedirectError::MaxRedirect(self.max_redirects),
                 )));
             }
 
@@ -495,6 +508,120 @@ mod tests {
         assert!(resolve_location(&base, b"file:///etc/passwd").is_err());
         assert!(resolve_location(&base, b"https:///nohost").is_err());
         assert!(resolve_location(&base, b"///nohost").is_err());
+    }
+
+    #[test]
+    fn redirect_errors_are_structured_and_fatal() {
+        use crate::pure::retry::{ErrorClass, classify_error};
+
+        // 1. 缺少 Location
+        let (mut m, _) = RedirectMachine::start(
+            "http://origin.test/a".parse().unwrap(),
+            RequestHeaders::default(),
+            false,
+            5,
+            RequestId(1),
+            None,
+        );
+        let mut out = Vec::new();
+        let step = m
+            .on_hop_response(
+                RequestId(1),
+                Ok(ResponseHeadEvent::new(HttpVersion::Http11, 302, StreamId(1), false)),
+                || RequestId(2),
+                &mut out,
+            )
+            .unwrap();
+        match step {
+            RedirectStep::Failed(err) => {
+                assert_eq!(err, PureError::from(RedirectError::MissingLocation));
+                assert_eq!(classify_error(&err), ErrorClass::Fatal);
+            }
+            other => panic!("expected MissingLocation failure, got {other:?}"),
+        }
+
+        // 2. 非法 Location
+        let err = resolve_location(&"http://origin.test/a".parse().unwrap(), b"").unwrap_err();
+        assert!(matches!(
+            err,
+            PureError::Transport(PureTransportError::Redirect(RedirectError::InvalidLocation(_)))
+        ));
+        assert_eq!(classify_error(&err), ErrorClass::Fatal);
+
+        // 3. 超过连续 1xx 上限
+        let (mut m, _) = RedirectMachine::start(
+            "http://origin.test/a".parse().unwrap(),
+            RequestHeaders::default(),
+            false,
+            5,
+            RequestId(1),
+            None,
+        );
+        let mut last = None;
+        for _ in 0..=MAX_INTERIM_1XX {
+            out.clear();
+            last = m.on_hop_response(
+                RequestId(1),
+                Ok(ResponseHeadEvent::new(HttpVersion::Http11, 100, StreamId(1), false)),
+                || RequestId(2),
+                &mut out,
+            );
+        }
+        match last.unwrap() {
+            RedirectStep::Failed(err) => {
+                assert_eq!(
+                    err,
+                    PureError::from(RedirectError::TooManyInterim1xx(MAX_INTERIM_1XX))
+                );
+                assert_eq!(classify_error(&err), ErrorClass::Fatal);
+            }
+            other => panic!("expected TooManyInterim1xx failure, got {other:?}"),
+        }
+
+        // 4. 超过最大重定向次数
+        let (mut m, _) = RedirectMachine::start(
+            "http://origin.test/a".parse().unwrap(),
+            RequestHeaders::default(),
+            false,
+            1,
+            RequestId(1),
+            None,
+        );
+        out.clear();
+        let _ = m.on_hop_response(
+            RequestId(1),
+            Ok(ResponseHeadEvent::from_pairs(
+                HttpVersion::Http11,
+                302,
+                StreamId(1),
+                false,
+                [(b"Location".as_slice(), b"/b".as_slice())],
+            )),
+            || RequestId(2),
+            &mut out,
+        );
+        out.clear();
+        let step = m
+            .on_hop_response(
+                RequestId(2),
+                Ok(ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http11,
+                    302,
+                    StreamId(2),
+                    false,
+                    [(b"Location".as_slice(), b"/c".as_slice())],
+                )),
+                || RequestId(3),
+                &mut out,
+            )
+            .unwrap();
+        match step {
+            RedirectStep::Failed(err) => {
+                assert_eq!(err, PureError::from(RedirectError::MaxRedirect(1)));
+                assert_eq!(classify_error(&err), ErrorClass::Fatal);
+            }
+            other => panic!("expected MaxRedirect failure, got {other:?}"),
+        }
     }
 
     #[test]

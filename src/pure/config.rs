@@ -1,5 +1,6 @@
 //! 纯下载引擎配置与输出目标规范化。
 
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -137,5 +138,87 @@ impl From<&DownloadConfig> for PureDownloadConfig {
             h2_max_tcp_connections: cfg.h2_max_tcp_connections,
         }
         .into_normalized()
+    }
+}
+
+/// 已完成不变量校验与 4KB 对齐规范化的只读配置封装。
+///
+/// 内部字段私有且不实现 [`std::ops::DerefMut`]，确保引擎一旦构造即永久满足所有尺寸与超时不变量。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedConfig(PureDownloadConfig);
+
+impl NormalizedConfig {
+    /// 按值规范化并封装配置。
+    pub fn new(config: PureDownloadConfig) -> Self {
+        Self(config.into_normalized())
+    }
+
+    /// 获取只读内部配置引用。
+    #[inline]
+    pub const fn as_raw(&self) -> &PureDownloadConfig {
+        &self.0
+    }
+
+    /// 消费封装取回已规范化的 [`PureDownloadConfig`]。
+    #[inline]
+    pub fn into_inner(self) -> PureDownloadConfig {
+        self.0
+    }
+}
+
+impl Default for NormalizedConfig {
+    fn default() -> Self {
+        Self::new(PureDownloadConfig::default())
+    }
+}
+
+impl From<PureDownloadConfig> for NormalizedConfig {
+    fn from(config: PureDownloadConfig) -> Self {
+        Self::new(config)
+    }
+}
+
+impl AsRef<PureDownloadConfig> for NormalizedConfig {
+    #[inline]
+    fn as_ref(&self) -> &PureDownloadConfig {
+        &self.0
+    }
+}
+
+impl Deref for NormalizedConfig {
+    type Target = PureDownloadConfig;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_config_enforces_invariants_on_construction() {
+        let raw = PureDownloadConfig {
+            max_connections: 0,
+            buffer_size: 100,
+            suggest_flush_size: 1,
+            max_buffered_size: 0,
+            min_segment_size: 5000,
+            connect_timeout: Some(Duration::ZERO),
+            read_timeout: Some(Duration::ZERO),
+            h2_max_tcp_connections: Some(0),
+            ..Default::default()
+        };
+        let norm = NormalizedConfig::from(raw);
+        assert_eq!(norm.max_connections, 1);
+        assert_eq!(norm.buffer_size, PAGE_SIZE);
+        assert_eq!(norm.suggest_flush_size, PAGE_SIZE);
+        assert_eq!(norm.max_buffered_size, PAGE_SIZE);
+        assert_eq!(norm.min_segment_size, 8192);
+        assert_eq!(norm.connect_timeout, None);
+        assert_eq!(norm.read_timeout, None);
+        assert_eq!(norm.h2_max_tcp_connections, Some(1));
     }
 }

@@ -6,7 +6,7 @@
 /// 分段与 Direct I/O 边界对齐粒度（4KB）。
 pub const ALIGN: u64 = 4096;
 
-/// 将 `usize` 向上对齐至 4KB（4096 字节）整数倍（`0` 对齐为 `4096`）。
+/// 将 `usize` 向上对齐至 4KB（4096 字节）整数倍（`0` 对齐为 `4096`，溢出时饱和至最大 4KB 对齐值）。
 #[inline]
 pub const fn align_up_4k_usize(n: usize) -> usize {
     let align = ALIGN as usize;
@@ -14,13 +14,28 @@ pub const fn align_up_4k_usize(n: usize) -> usize {
         return align;
     }
     let rem = n % align;
-    if rem == 0 { n } else { n + (align - rem) }
+    if rem == 0 {
+        n
+    } else {
+        match n.checked_add(align - rem) {
+            Some(v) => v,
+            None => !(align - 1),
+        }
+    }
 }
 
-/// 将 `u64` 向上对齐至 4KB 整数倍（`0` 保持为 `0`）。
+/// 将 `u64` 向上对齐至 4KB 整数倍（`0` 保持为 `0`，溢出时饱和至最大 4KB 对齐值）。
 #[inline]
 pub const fn align_up_4k_u64(n: u64) -> u64 {
-    n.div_ceil(ALIGN).saturating_mul(ALIGN)
+    let rem = n % ALIGN;
+    if rem == 0 {
+        n
+    } else {
+        match n.checked_add(ALIGN - rem) {
+            Some(v) => v,
+            None => !(ALIGN - 1),
+        }
+    }
 }
 
 /// 将 `u64` 向下对齐至 4KB 整数倍。
@@ -39,48 +54,6 @@ pub const fn first_align_remain(start_pos: u64, buf_size: usize) -> usize {
     } else {
         let need = (ALIGN - rem) as usize;
         if need < buf_size { need } else { buf_size }
-    }
-}
-
-/// 对下载文件进行 4KB 对齐分段，返回每段半开区间末尾偏移的迭代器。
-///
-/// 除最后一段末尾恒等于 `file_size` 外，其余所有边界均向下对齐至 `4096` 的整数倍。
-pub fn segment_ends(file_size: u64, n: usize) -> SegmentEnds {
-    SegmentEnds {
-        file_size,
-        n: n as u64,
-        i: 0,
-    }
-}
-
-/// 按 4KB 对齐生成每段结束偏移（半开区间末尾）的纯迭代器。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentEnds {
-    file_size: u64,
-    n: u64,
-    i: u64,
-}
-
-impl Iterator for SegmentEnds {
-    type Item = u64;
-
-    fn next(&mut self) -> Option<u64> {
-        if self.i >= self.n {
-            return None;
-        }
-        self.i += 1;
-
-        if self.i == self.n {
-            return Some(self.file_size);
-        }
-
-        let ideal = (self.file_size as u128 * self.i as u128 / self.n as u128) as u64;
-        Some(align_down_4k_u64(ideal))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = (self.n - self.i) as usize;
-        (rem, Some(rem))
     }
 }
 
@@ -161,10 +134,14 @@ mod tests {
         assert_eq!(align_up_4k_usize(1), 4096);
         assert_eq!(align_up_4k_usize(4096), 4096);
         assert_eq!(align_up_4k_usize(4097), 8192);
+        assert_eq!(align_up_4k_usize(usize::MAX), !(ALIGN as usize - 1));
+        assert_eq!(align_up_4k_usize(usize::MAX) % ALIGN as usize, 0);
 
         assert_eq!(align_up_4k_u64(0), 0);
         assert_eq!(align_up_4k_u64(1), 4096);
         assert_eq!(align_up_4k_u64(4096), 4096);
+        assert_eq!(align_up_4k_u64(u64::MAX), !(ALIGN - 1));
+        assert_eq!(align_up_4k_u64(u64::MAX) % ALIGN, 0);
         assert_eq!(align_down_4k_u64(8191), 4096);
 
         assert_eq!(first_align_remain(0, 65536), 0);

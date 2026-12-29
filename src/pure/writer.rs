@@ -88,12 +88,13 @@ pub fn split_write_batches(
                 if !c.addr_aligned_4k
                     || c.len == 0
                     || !(c.len as u64).is_multiple_of(ALIGN)
-                    || (!selected.is_empty() && batch_bytes + c.len > MAX_DIRECT_GATHER_BYTES)
+                    || (!selected.is_empty()
+                        && batch_bytes.saturating_add(c.len) > MAX_DIRECT_GATHER_BYTES)
                 {
                     break;
                 }
                 selected.push(c);
-                batch_bytes += c.len;
+                batch_bytes = batch_bytes.saturating_add(c.len);
                 idx += 1;
             }
             batches.push(PlannedWriteBatch {
@@ -105,10 +106,13 @@ pub fn split_write_batches(
         } else {
             while idx < chunks.len() && selected.len() < MAX_IOV_BUFFERS_PER_BATCH {
                 let c = chunks[idx];
+                if !selected.is_empty() && batch_bytes.checked_add(c.len).is_none() {
+                    break;
+                }
                 // 若后续出现 4KB 对齐块且此时偏移刚好恢复对齐，切分批次以便后续走 Direct I/O
                 if !selected.is_empty()
                     && direct_io_available
-                    && (offset + batch_bytes as u64).is_multiple_of(ALIGN)
+                    && offset.saturating_add(batch_bytes as u64).is_multiple_of(ALIGN)
                     && c.addr_aligned_4k
                     && c.len > 0
                     && (c.len as u64).is_multiple_of(ALIGN)
@@ -116,7 +120,7 @@ pub fn split_write_batches(
                     break;
                 }
                 selected.push(c);
-                batch_bytes += c.len;
+                batch_bytes = batch_bytes.saturating_add(c.len);
                 idx += 1;
             }
             batches.push(PlannedWriteBatch {
@@ -127,7 +131,7 @@ pub fn split_write_batches(
             });
         }
 
-        offset += batch_bytes as u64;
+        offset = offset.saturating_add(batch_bytes as u64);
     }
 
     batches
@@ -184,7 +188,7 @@ impl WriteHandle {
         let drained = std::mem::replace(&mut self.chunks, replacement);
         let len = self.buffered_len;
         self.buffered_len = 0;
-        self.position += len as u64;
+        self.position = self.position.saturating_add(len as u64);
         (offset, len, drained)
     }
 }
@@ -416,8 +420,8 @@ impl WriterScheduler {
                 HandleState::Idle => {
                     let prev_bp = h.backpressured;
                     h.chunks.push(chunk);
-                    h.buffered_len += chunk.len;
-                    self.total_buffered += chunk.len;
+                    h.buffered_len = h.buffered_len.saturating_add(chunk.len);
+                    self.total_buffered = self.total_buffered.saturating_add(chunk.len);
                     let backpressured = self.total_buffered >= self.max_buffered_size;
                     let should_flush = h.buffered_len >= self.suggest_flush_size
                         || h.chunks.len() >= MAX_IOV_BUFFERS_PER_BATCH
@@ -437,8 +441,8 @@ impl WriterScheduler {
                 HandleState::Queued => {
                     let prev_bp = h.backpressured;
                     h.chunks.push(chunk);
-                    h.buffered_len += chunk.len;
-                    self.total_buffered += chunk.len;
+                    h.buffered_len = h.buffered_len.saturating_add(chunk.len);
+                    self.total_buffered = self.total_buffered.saturating_add(chunk.len);
                     let backpressured = self.total_buffered >= self.max_buffered_size;
                     h.backpressured = backpressured;
                     self.update_backpressure_count(prev_bp, backpressured);
@@ -451,8 +455,8 @@ impl WriterScheduler {
                 HandleState::Writing { requeued } => {
                     let prev_bp = h.backpressured;
                     h.chunks.push(chunk);
-                    h.buffered_len += chunk.len;
-                    self.total_buffered += chunk.len;
+                    h.buffered_len = h.buffered_len.saturating_add(chunk.len);
+                    self.total_buffered = self.total_buffered.saturating_add(chunk.len);
                     let backpressured = self.total_buffered >= self.max_buffered_size;
                     let should_flush = h.buffered_len >= self.suggest_flush_size
                         || h.chunks.len() >= MAX_IOV_BUFFERS_PER_BATCH
@@ -1244,5 +1248,49 @@ mod tests {
         assert_eq!(sched.handle_count(), 0);
         assert_eq!(sched.total_buffered(), 0);
         assert_eq!(sched.backpressured_count(), 0);
+    }
+
+    #[test]
+    fn split_write_batches_does_not_overflow_on_huge_chunk_lengths() {
+        let huge_aligned = usize::MAX & !(ALIGN as usize - 1);
+        let direct_batches = split_write_batches(
+            0,
+            &[
+                QueuedChunk {
+                    id: ChunkId(1),
+                    len: 4096,
+                    addr_aligned_4k: true,
+                },
+                QueuedChunk {
+                    id: ChunkId(2),
+                    len: huge_aligned,
+                    addr_aligned_4k: true,
+                },
+            ],
+            true,
+        );
+        assert_eq!(direct_batches.len(), 2);
+        assert_eq!(direct_batches[0].total_len, 4096);
+        assert_eq!(direct_batches[1].total_len, huge_aligned);
+
+        let buffered_batches = split_write_batches(
+            0,
+            &[
+                QueuedChunk {
+                    id: ChunkId(3),
+                    len: 100,
+                    addr_aligned_4k: false,
+                },
+                QueuedChunk {
+                    id: ChunkId(4),
+                    len: usize::MAX,
+                    addr_aligned_4k: false,
+                },
+            ],
+            false,
+        );
+        assert_eq!(buffered_batches.len(), 2);
+        assert_eq!(buffered_batches[0].total_len, 100);
+        assert_eq!(buffered_batches[1].total_len, usize::MAX);
     }
 }

@@ -23,6 +23,7 @@ pub fn classify_error(err: &PureError) -> ErrorClass {
         PureError::ValidatorMismatch
         | PureError::Io(_)
         | PureError::InvalidUrl { .. }
+        | PureError::RetriesExhausted { .. }
         | PureError::TaskCancelled => true,
         PureError::Transport(te) => match te {
             PureTransportError::Header(header_err) => match header_err {
@@ -36,7 +37,7 @@ pub fn classify_error(err: &PureError) -> ErrorClass {
                 }
             },
             PureTransportError::HeaderDsl(_)
-            | PureTransportError::MaxRedirect(_)
+            | PureTransportError::Redirect(_)
             | PureTransportError::HeadTooLarge
             | PureTransportError::InvalidUrl(_)
             | PureTransportError::TlsFatal(_)
@@ -52,8 +53,7 @@ pub fn classify_error(err: &PureError) -> ErrorClass {
         },
         PureError::UnexpectedEof { .. }
         | PureError::Timeout { .. }
-        | PureError::TooSlow
-        | PureError::RetriesExhausted { .. } => false,
+        | PureError::TooSlow => false,
     };
 
     if fatal {
@@ -78,7 +78,7 @@ pub fn compute_retry_backoff(base: Duration, retry_index: usize, seed: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pure::error::PureIoError;
+    use crate::pure::error::{PureIoError, RedirectError};
     use std::io;
 
     #[test]
@@ -96,6 +96,30 @@ mod tests {
         );
         assert_eq!(
             classify_error(&PureError::from(HeaderError::RangeRejected(403))),
+            ErrorClass::Fatal
+        );
+        assert_eq!(
+            classify_error(&PureError::from(RedirectError::MissingLocation)),
+            ErrorClass::Fatal
+        );
+        assert_eq!(
+            classify_error(&PureError::from(RedirectError::InvalidLocation("bad".into()))),
+            ErrorClass::Fatal
+        );
+        assert_eq!(
+            classify_error(&PureError::from(RedirectError::TooManyInterim1xx(16))),
+            ErrorClass::Fatal
+        );
+        assert_eq!(
+            classify_error(&PureError::from(RedirectError::MaxRedirect(10))),
+            ErrorClass::Fatal
+        );
+        assert_eq!(
+            classify_error(&PureError::RetriesExhausted {
+                start: 0,
+                end: 4096,
+                last_error: "timeout".into(),
+            }),
             ErrorClass::Fatal
         );
         assert_eq!(

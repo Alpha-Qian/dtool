@@ -37,26 +37,55 @@ pub fn resolve_output_path(
     }
 }
 
+/// 是否启用 `.dtool.part` 临时文件模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartFileMode {
+    /// 直接写入最终目标文件路径
+    Disabled,
+    /// 优先写入 `<output>.dtool.part` 并在完成后原子重命名
+    Enabled,
+}
+
+impl PartFileMode {
+    #[inline]
+    pub const fn from_bool(use_part_file: bool) -> Self {
+        if use_part_file {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// 续传场景下本地 `.dtool.part` 与最终目标文件的存在性探测结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeTargetProbe {
+    /// `.dtool.part` 临时文件存在（优先在其上续传）
+    PartExists,
+    /// `.dtool.part` 不存在，但最终目标文件已存在（直接在目标文件上续传且无需重命名）
+    OnlyTargetExists,
+    /// 两者均不存在
+    NeitherExists,
+}
+
 /// 推导实际工作写入路径以及完成后是否需要原子重命名 `(working_path, need_rename_part)`。
 ///
-/// 当启用 `use_part_file` 且处于续传模式、`.dtool.part` 不存在但目标文件已存在时，
-/// 直接在目标文件上续传且无需重命名。
+/// - `resume_probe = None` 表示全新下载（非续传）；
+/// - 当启用 [`PartFileMode::Enabled`] 且处于续传模式、探测结果为 [`ResumeTargetProbe::OnlyTargetExists`] 时，
+///   直接在目标文件上续传且无需重命名。
 pub fn resolve_working_path(
     output_path: &Path,
-    use_part_file: bool,
-    is_resuming: bool,
-    part_exists: bool,
-    target_exists: bool,
+    part_mode: PartFileMode,
+    resume_probe: Option<ResumeTargetProbe>,
 ) -> (PathBuf, bool) {
-    if use_part_file {
-        let part = part_file_path(output_path);
-        if is_resuming && !part_exists && target_exists {
-            (output_path.to_path_buf(), false)
-        } else {
-            (part, true)
-        }
-    } else {
-        (output_path.to_path_buf(), false)
+    match part_mode {
+        PartFileMode::Disabled => (output_path.to_path_buf(), false),
+        PartFileMode::Enabled => match resume_probe {
+            Some(ResumeTargetProbe::OnlyTargetExists) => (output_path.to_path_buf(), false),
+            None | Some(ResumeTargetProbe::PartExists | ResumeTargetProbe::NeitherExists) => {
+                (part_file_path(output_path), true)
+            }
+        },
     }
 }
 
@@ -104,14 +133,21 @@ pub fn required_resume_file_len(
     if unfinished_ranges.is_empty() {
         return downloaded_offset;
     }
-    let has_data_after_first_hole = unfinished_ranges.len() > 1
-        || unfinished_ranges
-            .last()
-            .is_some_and(|&(_, end)| file_size.is_some_and(|fs| end < fs));
+    let max_gap_end = unfinished_ranges
+        .windows(2)
+        .filter(|w| w[0].1 < w[1].0)
+        .map(|w| w[1].0)
+        .max()
+        .unwrap_or(0);
+    let tail_has_data = unfinished_ranges
+        .last()
+        .is_some_and(|&(_, end)| file_size.is_some_and(|fs| end < fs));
+    let has_data_after_first_hole = max_gap_end > 0 || tail_has_data;
     if has_data_after_first_hole {
-        file_size
-            .unwrap_or(downloaded_offset)
-            .max(downloaded_offset)
+        match file_size {
+            Some(fs) => fs.max(downloaded_offset).max(max_gap_end),
+            None => max_gap_end.max(downloaded_offset),
+        }
     } else {
         unfinished_ranges[0].0.max(downloaded_offset)
     }
@@ -177,6 +213,54 @@ mod tests {
         assert_eq!(
             required_resume_file_len(32768, &[(32768, 65536)], Some(65536)),
             32768
+        );
+        // file_size == None 且存在空洞间隙（[4096, 16384) 已落盘）时，至少要求 16384 字节
+        assert_eq!(
+            required_resume_file_len(0, &[(0, 4096), (16384, 24576)], None),
+            16384
+        );
+        // 相邻空洞间无已落盘数据时，不虚增要求长度
+        assert_eq!(
+            required_resume_file_len(0, &[(0, 4096), (4096, 8192)], None),
+            0
+        );
+    }
+
+    #[test]
+    fn resolve_working_path_respects_part_mode_and_resume_probe() {
+        let out = Path::new("/tmp/a.tar.gz");
+        let part = part_file_path(out);
+        assert_eq!(
+            resolve_working_path(out, PartFileMode::Disabled, None),
+            (out.to_path_buf(), false)
+        );
+        assert_eq!(
+            resolve_working_path(out, PartFileMode::Enabled, None),
+            (part.clone(), true)
+        );
+        assert_eq!(
+            resolve_working_path(
+                out,
+                PartFileMode::Enabled,
+                Some(ResumeTargetProbe::PartExists)
+            ),
+            (part.clone(), true)
+        );
+        assert_eq!(
+            resolve_working_path(
+                out,
+                PartFileMode::Enabled,
+                Some(ResumeTargetProbe::OnlyTargetExists)
+            ),
+            (out.to_path_buf(), false)
+        );
+        assert_eq!(
+            resolve_working_path(
+                out,
+                PartFileMode::Enabled,
+                Some(ResumeTargetProbe::NeitherExists)
+            ),
+            (part, true)
         );
     }
 
