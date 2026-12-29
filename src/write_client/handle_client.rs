@@ -506,6 +506,7 @@ pub(crate) unsafe fn push_buffer_with_hint(
 ///
 /// # Safety
 /// 调用方必须保证在单线程 `compio` 协程中调用，且跨 `.await` 期间不持有对这些 `UnsafeCell` 的借用。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async unsafe fn push_buffer_and_apply_backpressure(
     handles: &UnsafeCell<HandleClient>,
     channel: &UnsafeCell<WriteChannel>,
@@ -777,14 +778,28 @@ impl<'a> WriteHandleGuard<'a> {
     }
 
     /// 获取底层 `Slab<WriteHandle>` 索引。
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn index(&self) -> HandleIndex {
         self.handle_index
     }
 
+    /// 同步推入缓冲区并返回调度协作提示（[`PushHint`]），供事件驱动适配层按需异步让出或等待背压。
+    pub(crate) fn push_buf_sync(&self, buf: impl Into<WriteBuf>) -> io::Result<PushHint> {
+        // SAFETY: 单线程同步推入缓冲并立即释放 `UnsafeCell` 借用。
+        unsafe {
+            push_buffer_with_hint(
+                &self.writer.handles,
+                &self.writer.channel,
+                self.mem_pool,
+                self.handle_index,
+                buf,
+            )
+        }
+    }
+
     /// 推入缓冲区并在达到刷盘/集中缓冲软上限时协作让出或等待后台写入协程消费至上限以下，
     /// 保持「网络读 + Direct I/O 落盘」双缓冲并行流水线并限制集中缓冲区峰值内存膨胀。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn push_buf(&self, buf: impl Into<WriteBuf>) -> io::Result<()> {
         // SAFETY: 单线程协程先推入缓冲再按需让出或背压挂起，不跨 `.await` 持有借用。
         unsafe {
@@ -863,6 +878,36 @@ impl Drop for WriteHandleGuard<'_> {
             }
         }
     }
+}
+
+/// 等待集中写入缓冲区总积压回落至软上限以下，并在唤醒后检查该句柄是否在背压期间遭遇后台写盘错误。
+///
+/// # Safety
+/// 调用方必须保证在单线程 `compio` 协程中调用，且无其他跨 `.await` 借用。
+pub(crate) async unsafe fn wait_backpressure_and_check_error(
+    handles: &UnsafeCell<HandleClient>,
+    channel: &UnsafeCell<WriteChannel>,
+    mem_pool: &UnsafeCell<MemPool>,
+    handle_index: HandleIndex,
+) -> io::Result<()> {
+    // SAFETY: 透传单线程借用契约。
+    unsafe { wait_for_write_backpressure(handles, channel, handle_index).await };
+
+    // SAFETY: 单线程同步检查并释放借用。
+    let hc = unsafe { &mut *handles.get() };
+    if let Some(handle) = hc.handlers.get_mut(handle_index)
+        && let Some(err) = handle.take_error_and_discard()
+    {
+        let stale_len = handle.total_len;
+        handle.total_len = 0;
+        let stale_bufs = std::mem::take(&mut handle.vector_iobuf);
+        hc.total_len = hc.total_len.saturating_sub(stale_len);
+        hc.wake_backpressure_if_below_limit();
+        // SAFETY: `mem_pool` 与 `handles` 指向不同对象。
+        unsafe { (&mut *mem_pool.get()).extend_write_bufs(stale_bufs) };
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 等待集中写入缓冲区总积压回落至软上限以下（取消安全：不修改 `HandleState`）。

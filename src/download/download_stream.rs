@@ -1,65 +1,51 @@
-//! 单流与多流（H1 / H2 / H3）4KB 对齐分段下载核心执行引擎。
+//! 基于 [`crate::pure::DownloadEngine`] 的 `compio` 异步运行时适配层。
 //!
-//! 实现流程：
-//! 1. 在任务顶层通过 [`JoinWithCleanup`] 并发驱动无 `spawn` 的协议驱动协程 [`run_protocol_drivers`]
-//!    与下载逻辑主体，实现同源 H2 / H3 单连接多路复用与 H1 Keep-Alive 复用；
-//! 2. 首请求握手（跨协议多跳重定向、Cookie 传播、连接超时保护、断点续传与 `416` 已完成识别）；
-//! 3. 支持单偏移续传与多段离散空洞（`unfinished_ranges`）恢复，以及可选 `.dtool.part` 临时文件原子重命名；
-//! 4. 根据文件大小与服务器能力决定进入 `SingleConnect`（定长 / H1 `chunked` / EOF-FIN 流）或两阶段 `Sniffing`；
-//! 5. 嗅探成功切入 `MutiConnect`，按 4KB 对齐并发拉取剩余区间：
-//!    - H1 保留双缓冲向量化接收 `read_vectored((work_buf.uninit(), (next_buf,)))` 与 Keep-Alive 复用；
-//!    - H2 / H3 在同源多路复用连接上以 0 RTT 并发开启多条 `Range` 流（超对端并发上限时自动扩容连接），
-//!      嗅探收缩首流时由 `Drop` 自动发 `RST_STREAM(CANCEL)` / `STOP_SENDING` 而不中断底层多路复用连接；
-//! 6. 所有写入句柄由 RAII `WriteHandleGuard` 托管，确保超时或外部取消时零句柄与零缓冲泄漏。
+//! 将纯 Sans-I/O 下载引擎发射的五类统一副作用（`Fs` / `Net` / `Write` / `Timer` / `Hook`）
+//! 接入底层 `compio` 完成式异步 I/O、`transport::client_session`（H1 / H2 / H3）与
+//! `write_client` 集中式向量化落盘协程（零 `spawn`、零 `dyn Future`、零跨 `.await` `UnsafeCell` 借用）。
 
-mod context;
-mod io_resume;
-mod range_reader;
-mod single_stream;
-mod worker;
+mod io_ops;
+mod net_ops;
+mod stream_io;
+mod write_ops;
 
 use std::cell::{RefCell, UnsafeCell};
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
-use std::pin::pin;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use compio::fs::OpenOptions;
-use futures::future::{Either, select};
-use futures::stream::{FuturesUnordered, StreamExt};
-
-use crate::download::client::{ClientInner, DownloadConfig};
-use crate::download::error::{DownloadError, TransportError};
-use crate::download::interface::{ErrorHook, ProgressHook};
-use crate::download::result::{
-    ConnectionMode, DownloadReport, TaskFailure, TaskInitedError, TaskUninitedError,
+use crate::download::client::ClientInner;
+use crate::download::error::DownloadError;
+use crate::download::interface::{DownloadProgress, ErrorHook, ProgressHook};
+use crate::download::result::{DownloadReport, TaskFailure, TaskUninitedError};
+use crate::page_alloc::io_vector::WriteBuf;
+use crate::pure::config::PureDownloadConfig;
+use crate::pure::effect::{
+    ChunkMeta, Effect, Event, FsEffect, FsEvent, HookEffect, NetEffect, NetEvent, OpId, OpenedFile,
+    RequestId, ResponseHeadEvent, StreamId, TimerEffect, TimerEvent, TimerId, WriteEffect,
+    WriteEvent,
 };
-use crate::download::schedule::{ALIGN, plan_aligned_segments};
-use crate::download::task::{ConnectType, Task};
+use crate::pure::engine::DownloadEngine;
+use crate::pure::error::{PureError, PureIoError, PureTransportError};
 use crate::transport::client_session::{
-    DriverChannel, ExchangeBody, TaskSessions, recycle_exchange_body_on_discard,
-    run_protocol_drivers,
+    DriverChannel, ExchangeBody, TaskSessions, run_protocol_drivers,
 };
 use crate::transport::cookie_interface::CookieJar;
-use crate::transport::header_praser::{
-    DefaultHeaderStrategy, HeaderError, HeaderStrategy, PackedTaskMeta,
-};
 use crate::transport::interface::{DNS, TransportProvider};
-use crate::transport::prase_headers::infer_filename_from_uri;
+use crate::transport::tls::TlsConfig;
 use crate::utils::future::JoinWithCleanup;
-use crate::utils::type_alias::TaskId;
+use crate::write_client::handle_client::{PushHint, WriteHandleGuard};
 
-use context::{
-    SessionPageReclaimGuard, SharedRuntime, SharedTaskRanges, TaskSlotGuard,
-    report_direct_progress, request_with_redirects,
-};
-pub(crate) use io_resume::part_file_path;
-use io_resume::{
-    collect_unfinished_ranges, open_direct_io_file, rename_part_to_target,
-    required_resume_file_len,
-};
-use single_stream::{
-    finalize_unknown_length_download, run_chunked_single_stream, run_eof_single_stream,
-};
-use worker::{WorkerInit, await_all_workers, dial_range_stream, push_worker, run_segment_worker};
+#[cfg(feature = "cli")]
+pub(crate) use crate::pure::resume::part_file_path;
+
+use io_ops::{FsAsyncOutcome, FsAsyncReq, TaskFileTable, rename_part_to_target, run_fs_op};
+use net_ops::{HopCompletion, HopSharedCtx, SessionPageReclaimGuard, run_hop_op};
+use stream_io::{ActiveStream, ReadChunkOutcome, run_read_op};
+use write_ops::{ChunkStore, WriteAsyncReq, WriteHandleTable, WriteOpKey, run_write_op};
 
 /// 目标文件输出位置配置。
 #[derive(Debug, Clone)]
@@ -70,13 +56,15 @@ pub enum OutputTarget {
     Dir(PathBuf),
 }
 
-/// 顶层单任务下载入口：在单任务作用域内使用 [`JoinWithCleanup`] 并发驱动协议驱动协程与任务主体（零 `spawn`）。
+/// 顶层单任务下载入口：在单任务作用域内使用 [`JoinWithCleanup`] 并发驱动协议驱动协程与纯引擎事件循环（零 `spawn`）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_download_task<C, D, T, E, P>(
     client: &ClientInner<C, D, T>,
     error_hook: &RefCell<E>,
     progress_hook: &RefCell<P>,
-    config: &DownloadConfig,
-    packed: PackedTaskMeta,
+    pure_config: PureDownloadConfig,
+    tls_config: TlsConfig,
+    packed: crate::transport::header_praser::PackedTaskMeta,
     output_target: OutputTarget,
 ) -> Result<DownloadReport, TaskFailure>
 where
@@ -94,19 +82,20 @@ where
         mem_pool: &client.mem_pool,
     };
 
-    let rt = SharedRuntime {
-        client,
-        error_hook,
-        progress_hook,
-        dns_cache: &dns_cache,
-        sessions: &sessions,
-        drivers: &drivers,
-        config,
-    };
+    let engine = DownloadEngine::new(pure_config, packed, output_target.into());
 
     JoinWithCleanup::new(
         run_protocol_drivers(&drivers),
-        Box::pin(execute_download_task_inner(rt, packed, output_target)),
+        Box::pin(execute_pure_engine_task(
+            client,
+            error_hook,
+            progress_hook,
+            &dns_cache,
+            &sessions,
+            &drivers,
+            tls_config,
+            engine,
+        )),
         || {
             // SAFETY: 任务完成、报错或被外部取消时，单线程同步通知所有 H2/H3 会话与驱动协程退出。
             unsafe {
@@ -118,11 +107,157 @@ where
     .await
 }
 
-/// 执行完整的单任务下载流程（握手 -> 准备文件 -> 单流或两阶段嗅探多流 / 空洞续传 -> 落盘同步与原子重命名）。
-async fn execute_download_task_inner<C, D, T, E, P>(
-    rt: SharedRuntime<'_, C, D, T, E, P>,
-    mut packed: PackedTaskMeta,
-    output_target: OutputTarget,
+/// 零 `dyn Future` 的静态分发并发在途异步操作集合（支持按强类型 ID 即时取消）。
+struct PendingOps<FFs, FHop, FRead, FWrite, FTimer> {
+    fs: Vec<(OpId, Pin<Box<FFs>>)>,
+    hops: Vec<(RequestId, Pin<Box<FHop>>)>,
+    reads: Vec<(StreamId, Pin<Box<FRead>>)>,
+    writes: Vec<(WriteOpKey, Pin<Box<FWrite>>)>,
+    timers: Vec<(TimerId, Pin<Box<FTimer>>)>,
+}
+
+impl<FFs, FHop, FRead, FWrite, FTimer> PendingOps<FFs, FHop, FRead, FWrite, FTimer> {
+    fn new() -> Self {
+        Self {
+            fs: Vec::new(),
+            hops: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            timers: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.fs.is_empty()
+            && self.hops.is_empty()
+            && self.reads.is_empty()
+            && self.writes.is_empty()
+            && self.timers.is_empty()
+    }
+
+    #[inline(never)]
+    fn push_fs(&mut self, id: OpId, fut: FFs) {
+        self.fs.push((id, Box::pin(fut)));
+    }
+
+    #[inline(never)]
+    fn push_hop(&mut self, id: RequestId, fut: FHop) {
+        self.hops.push((id, Box::pin(fut)));
+    }
+
+    #[inline(never)]
+    fn push_read(&mut self, id: StreamId, fut: FRead) {
+        self.reads.push((id, Box::pin(fut)));
+    }
+
+    #[inline(never)]
+    fn push_write(&mut self, key: WriteOpKey, fut: FWrite) {
+        self.writes.push((key, Box::pin(fut)));
+    }
+
+    #[inline(never)]
+    fn push_timer(&mut self, id: TimerId, fut: FTimer) {
+        self.timers.push((id, Box::pin(fut)));
+    }
+
+    fn cancel_hop(&mut self, id: RequestId) {
+        if let Some(pos) = self.hops.iter().position(|(k, _)| *k == id) {
+            self.hops.swap_remove(pos);
+        }
+    }
+
+    fn cancel_read(&mut self, id: StreamId) {
+        if let Some(pos) = self.reads.iter().position(|(k, _)| *k == id) {
+            self.reads.swap_remove(pos);
+        }
+    }
+
+    fn cancel_write_push(&mut self, key: WriteOpKey) {
+        if let Some(pos) = self.writes.iter().position(|(k, _)| *k == key) {
+            self.writes.swap_remove(pos);
+        }
+    }
+
+    fn has_write(&self, key: WriteOpKey) -> bool {
+        self.writes.iter().any(|(k, _)| *k == key)
+    }
+
+    fn cancel_timer(&mut self, id: TimerId) {
+        if let Some(pos) = self.timers.iter().position(|(k, _)| *k == id) {
+            self.timers.swap_remove(pos);
+        }
+    }
+}
+
+/// 单轮轮询收集到的已完成异步操作载荷（按 `Fs -> Write -> Read -> Hop -> Timer` 优先级归并，
+/// 避免真实 I/O 与同 tick 竞态超时定时器同时就绪时误判超时）。
+struct CompletedBatch<'a, H1St: compio::io::AsyncRead> {
+    fs: Vec<FsAsyncOutcome>,
+    writes: Vec<WriteEvent>,
+    reads: Vec<(StreamId, ActiveStream<'a, H1St>, ReadChunkOutcome)>,
+    hops: Vec<HopCompletion<H1St>>,
+    timers: Vec<TimerId>,
+}
+
+impl<'a, H1St: compio::io::AsyncRead> CompletedBatch<'a, H1St> {
+    fn new() -> Self {
+        Self {
+            fs: Vec::new(),
+            writes: Vec::new(),
+            reads: Vec::new(),
+            hops: Vec::new(),
+            timers: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.fs.is_empty()
+            && self.writes.is_empty()
+            && self.reads.is_empty()
+            && self.hops.is_empty()
+            && self.timers.is_empty()
+    }
+}
+
+fn poll_vec<K, F, Out>(
+    list: &mut Vec<(K, Pin<Box<F>>)>,
+    cx: &mut Context<'_>,
+    out: &mut Vec<Out>,
+) where
+    F: Future<Output = Out>,
+{
+    let mut i = 0;
+    while i < list.len() {
+        match list[i].1.as_mut().poll(cx) {
+            Poll::Ready(val) => {
+                let _ = list.swap_remove(i);
+                out.push(val);
+            }
+            Poll::Pending => {
+                i += 1;
+            }
+        }
+    }
+}
+
+async fn run_timer_op(timer_id: TimerId, duration: Duration) -> TimerId {
+    compio::time::sleep(duration).await;
+    timer_id
+}
+
+/// 在单任务作用域内将 [`DownloadEngine`] 的全部副作用驱动至终态。
+#[allow(clippy::too_many_arguments)]
+async fn execute_pure_engine_task<C, D, T, E, P>(
+    client: &ClientInner<C, D, T>,
+    error_hook: &RefCell<E>,
+    progress_hook: &RefCell<P>,
+    dns_cache: &UnsafeCell<crate::transport::client_session::DnsCache>,
+    sessions: &UnsafeCell<TaskSessions<T::H1Stream>>,
+    drivers: &UnsafeCell<DriverChannel<T::H2Read, T::H2Write>>,
+    tls_config: TlsConfig,
+    mut engine: DownloadEngine,
 ) -> Result<DownloadReport, TaskFailure>
 where
     C: CookieJar,
@@ -131,743 +266,468 @@ where
     E: ErrorHook<DownloadError>,
     P: ProgressHook,
 {
-    // 0. 握手前先校验断点续传所需的本地文件是否存在且长度足够；
-    //    若本地文件已被删除或截断，立即重置为从 0 开始下载，绝不静默填零或按 416 误判完成
-    let mut force_restart_from_zero = false;
-    if (packed.downloaded_offset > 0 || !packed.unfinished_ranges.is_empty())
-        && let OutputTarget::File(ref target_path) = output_target
-    {
-        let required_len = required_resume_file_len(
-            packed.downloaded_offset,
-            &packed.unfinished_ranges,
-            packed.file_size,
-        );
-        let candidate_path = if rt.config.use_part_file {
-            let part = part_file_path(target_path);
-            if part.exists() {
-                part
-            } else {
-                target_path.clone()
-            }
-        } else {
-            target_path.clone()
-        };
-        let actual_len = std::fs::metadata(&candidate_path).ok().map(|m| m.len());
-        if actual_len.is_none_or(|len| len < required_len) {
-            packed.downloaded_offset = 0;
-            packed.unfinished_ranges.clear();
-            force_restart_from_zero = true;
-        }
-    }
+    let buf_size = engine.config().buffer_size();
+    let h3_idle_timeout_ms = engine
+        .config()
+        .read_timeout()
+        .or(engine.config().connect_timeout())
+        .map_or(30_000, |d| (d.as_millis() as u64).max(5_000));
 
-    // 1. 首请求握手（若断点续传遭遇 ETag/Last-Modified 不匹配，则自动清空偏移与空洞列表从 0 重新握手）
-    let (strategy, http_version, body0) = loop {
-        let (req_url, req_headers) = DefaultHeaderStrategy::resume_download(&packed);
-        let packed_attempt = packed.clone();
-
-        let req_res = request_with_redirects(
-            &rt,
-            req_url,
-            &req_headers,
-            false,
-            |final_url, persistent_url, version, status, hdrs| {
-                let strat = DefaultHeaderStrategy::from_full_response_header(
-                    packed_attempt,
-                    final_url,
-                    persistent_url,
-                    status,
-                    hdrs,
-                )
-                .map_err(DownloadError::from)?;
-                Ok((strat, version))
-            },
-        )
-        .await;
-
-        match req_res {
-            Ok((body, (mut strat, version))) => {
-                if force_restart_from_zero {
-                    strat.restarted_from_zero = true;
-                }
-                break (strat, version, body);
-            }
-            Err(DownloadError::Transport(TransportError::Header(
-                HeaderError::ValidatorMismatch,
-            ))) if packed.downloaded_offset > 0 || !packed.unfinished_ranges.is_empty() => {
-                rt.error_hook
-                    .borrow_mut()
-                    .record_inner_error(DownloadError::ValidatorMismatch);
-                packed.downloaded_offset = 0;
-                packed.unfinished_ranges.clear();
-                packed.etag = None;
-                packed.last_modified = None;
-                packed.file_size = None;
-                force_restart_from_zero = true;
-                continue;
-            }
-            Err(e) => {
-                return Err(TaskUninitedError::from(e).into());
-            }
-        }
+    let hop_ctx = HopSharedCtx {
+        client,
+        error_hook,
+        dns_cache,
+        sessions,
+        drivers,
+        tls_config: &tls_config,
+        buffer_size: buf_size,
+        h3_idle_timeout_ms,
     };
 
-    // 2. 推导最终落盘路径与实际工作文件路径（支持 `.dtool.part` 原子重命名）
-    let output_path = match output_target {
-        OutputTarget::File(p) => p,
-        OutputTarget::Dir(dir) => {
-            let name = strategy
-                .suggested_filename()
-                .map(ToString::to_string)
-                .or_else(|| infer_filename_from_uri(strategy.final_url()))
-                .or_else(|| infer_filename_from_uri(strategy.persistent_url()))
-                .unwrap_or_else(|| "download.bin".to_string());
-            dir.join(name)
-        }
-    };
+    let placeholder_uri: http::Uri = http::Uri::from_static("http://127.0.0.1/");
+    let mut files = TaskFileTable::new(&client.task_client, placeholder_uri);
+    let mut chunks = ChunkStore::new(&client.mem_pool);
+    let mut handles = WriteHandleTable::new();
+    let mut streams: Vec<(StreamId, ActiveStream<'_, T::H1Stream>)> = Vec::new();
+    let mut next_stream_id = 0u64;
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
-        return Err(TaskUninitedError::from(DownloadError::Io(e)).into());
-    }
+    let mut pending = PendingOps::new();
+    let mut effects: Vec<Effect> = Vec::new();
+    let mut events: VecDeque<Event> = VecDeque::new();
+    let mut completed: CompletedBatch<'_, T::H1Stream> = CompletedBatch::new();
+    let mut last_progress: Option<DownloadProgress> = None;
 
-    let has_holes = !strategy.packed.unfinished_ranges.is_empty();
-    let is_resuming = (strategy.effective_start_offset() > 0 || has_holes)
-        && !strategy.restarted_from_zero();
+    // 1. 启动引擎并派发首批副作用
+    engine.start_into(&mut effects);
 
-    let (working_path, need_rename_part) = if rt.config.use_part_file {
-        let part = part_file_path(&output_path);
-        if is_resuming && !part.exists() && output_path.exists() {
-            (output_path.clone(), false)
-        } else {
-            (part, true)
-        }
-    } else {
-        (output_path.clone(), false)
-    };
-
-    let start_offset = strategy.effective_start_offset();
-
-    // 续传路径二次防线：确认打开前磁盘上的工作文件确实存在且长度不小于已假定落盘偏移，
-    // 防止目录模式续传或握手期间外部截断文件导致 `set_len` 静默填零甚至 `416` 误判完成
-    if is_resuming {
-        let min_existing = required_resume_file_len(
-            start_offset,
-            &strategy.packed.unfinished_ranges,
-            strategy.file_size(),
-        );
-        let actual_len = std::fs::metadata(&working_path).ok().map(|m| m.len());
-        if actual_len.is_none_or(|len| len < min_existing) {
-            recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
-            let mut reset_cp = strategy.into_data();
-            reset_cp.downloaded_offset = 0;
-            reset_cp.unfinished_ranges.clear();
-            return Err(TaskInitedError {
-                source: DownloadError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "本地续传文件 {} 缺失或长度不足（期望至少 {} 字节，实际 {:?} 字节）",
-                        working_path.display(),
-                        min_existing,
-                        actual_len
-                    ),
-                )),
-                checkpoint: reset_cp,
-                output_path: Some(output_path),
-                working_path: need_rename_part.then_some(working_path),
-            }
-            .into());
-        }
-    }
-
-    let file_open_res = if is_resuming {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .open(&working_path)
-            .await
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&working_path)
-            .await
-    };
-
-    let file = match file_open_res {
-        Ok(f) => f,
-        Err(e) => {
-            recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
-            return Err(TaskUninitedError::from(DownloadError::Io(e)).into());
-        }
-    };
-
-    // 若已知文件总大小，预置目标文件长度以便多流随机偏移向量化落盘
-    if let Some(total_size) = strategy.file_size()
-        && let Err(e) = file.set_len(total_size).await
-    {
-        recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
-        return Err(TaskInitedError {
-            source: DownloadError::Io(e),
-            checkpoint: strategy.into_data(),
-            output_path: Some(output_path),
-            working_path: need_rename_part.then_some(working_path),
-        }
-        .into());
-    }
-
-    // 尝试打开同路径 Direct I/O 句柄，专供 4KB 地址、偏移与长度均对齐的内存页块使用
-    let direct_file = open_direct_io_file(&working_path).await;
-
-    let mut task_slot = TaskSlotGuard::insert(
-        &rt.client.task_client,
-        Task::new(
-            0,
-            strategy.persistent_url().clone(),
-            strategy.final_url().clone(),
-            strategy.packed.etag.clone(),
-            strategy.packed.last_modified.clone(),
-            strategy.file_size(),
-            strategy.suggested_filename().map(ToString::to_string),
-            file,
-            ConnectType::Sniffing(start_offset),
-        )
-        .with_direct_file(direct_file),
-    );
-    let task_id = task_slot.task_id();
-
-    // 3. 处理 0 字节文件或 `416` 识别已完成快速路径
-    if !strategy.is_chunked() && !has_holes && strategy.file_size() == Some(start_offset) {
-        recycle_exchange_body_on_discard(body0, &rt.client.mem_pool);
-        if let Some(f) = task_slot.clone_file() {
-            let _ = f.sync_data().await;
-        }
-        task_slot.release();
-        if need_rename_part && let Err(e) = rename_part_to_target(&working_path, &output_path) {
-            return Err(TaskInitedError {
-                source: DownloadError::Io(e),
-                checkpoint: strategy.into_data(),
-                output_path: Some(output_path),
-                working_path: Some(working_path),
-            }
-            .into());
-        }
-        report_direct_progress(&rt, start_offset, Some(start_offset), 0);
-        let final_url = strategy.final_url().clone();
-        let persistent_url = strategy.persistent_url().clone();
-        let suggested_filename = strategy.suggested_filename().map(ToString::to_string);
-        let restarted_from_zero = strategy.restarted_from_zero();
-        let mut checkpoint = strategy.into_data();
-        checkpoint.downloaded_offset = start_offset;
-        checkpoint.unfinished_ranges.clear();
-        return Ok(DownloadReport {
-            output_path,
-            final_url,
-            persistent_url,
-            http_version,
-            total_bytes: start_offset,
-            mode: ConnectionMode::SingleConnect,
-            suggested_filename,
-            checkpoint,
-            restarted_from_zero,
-        });
-    }
-
-    // 4. 分支 A：HTTP/1.1 Transfer-Encoding: chunked（原地解码 + 4KB 聚合落盘，多空洞续传禁止进入）
-    if !has_holes
-        && strategy.is_chunked()
-        && matches!(body0, ExchangeBody::H1 { .. })
-    {
-        let ExchangeBody::H1 {
-            stream: stream0,
-            head_buf,
-            head_len,
-            ..
-        } = body0
-        else {
-            unreachable!()
-        };
-        task_slot.mark_single_connect(start_offset);
-        let written_res =
-            run_chunked_single_stream(&rt, stream0, head_buf, head_len, task_id, start_offset)
-                .await;
-
-        return finalize_unknown_length_download(
-            written_res,
-            &mut task_slot,
-            need_rename_part,
-            &working_path,
-            output_path,
-            start_offset,
-            http_version,
-            strategy,
-        )
-        .await;
-    }
-
-    // 5. 分支 B：未知总长度（H1 读至 EOF，或 H2/H3 读至 END_STREAM / FIN）
-    let Some(file_size) = strategy.file_size() else {
-        task_slot.mark_single_connect(start_offset);
-        let written_res = run_eof_single_stream(&rt, body0, task_id, start_offset).await;
-
-        return finalize_unknown_length_download(
-            written_res,
-            &mut task_slot,
-            need_rename_part,
-            &working_path,
-            output_path,
-            start_offset,
-            http_version,
-            strategy,
-        )
-        .await;
-    };
-
-    // 6. 分支 C：已知总长度（支持离散空洞续传、单流或两阶段并发嗅探多流）
-    let use_holes = has_holes && !strategy.restarted_from_zero();
-    let initial_downloaded = if use_holes {
-        let holes_bytes: u64 = strategy
-            .packed
-            .unfinished_ranges
-            .iter()
-            .map(|&(s, e)| e.saturating_sub(s))
-            .sum();
-        file_size.saturating_sub(holes_bytes)
-    } else {
-        start_offset
-    };
-
-    let task_state = UnsafeCell::new(SharedTaskRanges::new(initial_downloaded, Some(file_size)));
-
-    let run_res = if use_holes {
-        run_holes_resume(&rt, &task_state, &task_slot, &strategy, task_id, body0).await
-    } else {
-        run_standard_or_sniffed(
-            &rt,
-            &task_state,
-            &task_slot,
-            &strategy,
-            task_id,
-            start_offset,
-            file_size,
-            body0,
-        )
-        .await
-    };
-
-    match run_res {
-        Ok(mode) => {
-            if let Some(f) = task_slot.clone_file() {
-                let sync_res = f.sync_data().await;
-                drop(f);
-                if let Err(e) = sync_res {
-                    let mut cp = strategy.into_data();
-                    cp.downloaded_offset = start_offset;
-                    return Err(TaskInitedError {
-                        source: DownloadError::Io(e),
-                        checkpoint: cp,
-                        output_path: Some(output_path),
-                        working_path: need_rename_part.then_some(working_path),
+    loop {
+        // 2. 派发所有引擎产出的副作用（同步效应立即执行并可能产生同步事件，异步效应压入 pending）
+        for eff in effects.drain(..) {
+            match eff {
+                Effect::Fs(fs_eff) => match fs_eff {
+                    FsEffect::StatFile { op_id, path } => {
+                        let file_size = std::fs::metadata(&path).ok().map(|m| m.len());
+                        events.push_back(Event::Fs(FsEvent::StatResult { op_id, file_size }));
                     }
-                    .into());
-                }
-            }
-            task_slot.release();
-            if need_rename_part && let Err(e) = rename_part_to_target(&working_path, &output_path) {
-                let mut cp = strategy.into_data();
-                cp.downloaded_offset = file_size;
-                cp.unfinished_ranges.clear();
-                return Err(TaskInitedError {
-                    source: DownloadError::Io(e),
-                    checkpoint: cp,
-                    output_path: Some(output_path),
-                    working_path: Some(working_path),
-                }
-                .into());
-            }
-            let final_url = strategy.final_url().clone();
-            let persistent_url = strategy.persistent_url().clone();
-            let suggested_filename = strategy.suggested_filename().map(ToString::to_string);
-            let restarted_from_zero = strategy.restarted_from_zero();
-            let mut checkpoint = strategy.into_data();
-            checkpoint.downloaded_offset = file_size;
-            checkpoint.unfinished_ranges.clear();
-            Ok(DownloadReport {
-                output_path,
-                final_url,
-                persistent_url,
-                http_version,
-                total_bytes: file_size,
-                mode,
-                suggested_filename,
-                checkpoint,
-                restarted_from_zero,
-            })
-        }
-        Err(err) => {
-            if let Some(f) = task_slot.clone_file() {
-                let _ = f.sync_data().await;
-            }
-            let mut checkpoint = strategy.into_data();
-            let st = task_state.into_inner();
-            let unfinished = collect_unfinished_ranges(
-                &st.ranges,
-                st.pending_ranges.iter().copied(),
-                &st.dirty_ranges,
-            );
-            let safe_prefix = if unfinished.is_empty() && matches!(err, DownloadError::Io(_)) {
-                // 兜底防御：若发生磁盘 I/O 错误但未收集到脏区间，保守回退至本次任务起点，绝不虚报 100% 完成
-                start_offset.min(file_size)
-            } else {
-                unfinished.first().map_or(file_size, |&(s, _)| s)
-            };
-            checkpoint.downloaded_offset = safe_prefix;
-            if unfinished.len() > 1
-                || unfinished
-                    .first()
-                    .is_some_and(|&(_, end)| end < file_size)
-            {
-                checkpoint.unfinished_ranges = unfinished;
-            } else {
-                checkpoint.unfinished_ranges.clear();
-            }
-            Err(TaskInitedError {
-                source: err,
-                checkpoint,
-                output_path: Some(output_path),
-                working_path: need_rename_part.then_some(working_path),
-            }
-            .into())
-        }
-    }
-}
-
-/// 分支 6a：多段离散空洞恢复路径（首流已握手 `[s0, e0)`，并发拉取其余未完成空洞并支持动态窃取）。
-async fn run_holes_resume<C, D, T, E, P>(
-    rt: &SharedRuntime<'_, C, D, T, E, P>,
-    task_state: &UnsafeCell<SharedTaskRanges>,
-    task_slot: &TaskSlotGuard<'_>,
-    strategy: &DefaultHeaderStrategy,
-    task_id: TaskId,
-    body0: ExchangeBody<T::H1Stream>,
-) -> Result<ConnectionMode, DownloadError>
-where
-    C: CookieJar,
-    D: DNS,
-    T: TransportProvider,
-    E: ErrorHook<DownloadError>,
-    P: ProgressHook,
-{
-    let holes = &strategy.packed.unfinished_ranges;
-    let (s0, e0) = holes[0];
-
-    let (range_idx_0, direct_jobs) = {
-        // SAFETY: 单线程同步注册全部未完成区间，并严格按 `max_connections` 上限分配初始并发工作协程，
-        // 超出并发上限的空洞子分段存入 `pending_ranges`，由完成当前分段的工作协程接力认领。
-        let st = unsafe { &mut *task_state.get() };
-        let idx0 = st
-            .ranges
-            .insert_range(s0, e0)
-            .expect("空洞首区间必然非空");
-        let max_extra_workers = rt.config.max_connections.saturating_sub(1);
-        let mut direct = Vec::with_capacity(max_extra_workers);
-        let other_holes = &holes[1..];
-        if !other_holes.is_empty() {
-            let per_hole_max = if max_extra_workers == 0 {
-                1
-            } else {
-                (max_extra_workers / other_holes.len()).max(1)
-            };
-            for &(hs, he) in other_holes {
-                let sub_segs =
-                    plan_aligned_segments(hs, he, per_hole_max, rt.config.min_segment_size);
-                for (ss, se) in sub_segs {
-                    if ss >= se {
-                        continue;
+                    FsEffect::CreateDirAll { op_id, path } => {
+                        let result = std::fs::create_dir_all(&path).map_err(PureIoError::from);
+                        events.push_back(Event::Fs(FsEvent::DirCreated { op_id, result }));
                     }
-                    if direct.len() < max_extra_workers {
-                        if let Some(idx) = st.ranges.insert_range(ss, se) {
-                            direct.push(idx);
-                        }
-                    } else {
-                        st.pending_ranges.push_back((ss, se));
+                    FsEffect::OpenFile {
+                        op_id,
+                        path,
+                        truncate,
+                        try_direct_io,
+                    } => {
+                        pending.push_fs(
+                            op_id,
+                            run_fs_op(FsAsyncReq::OpenFile {
+                                op_id,
+                                path,
+                                truncate,
+                                try_direct_io,
+                            }),
+                        );
                     }
-                }
-            }
-        }
-        let total_workers = 1 + direct.len();
-        if total_workers > 1 || rt.config.max_connections > 1 || !st.pending_ranges.is_empty() {
-            st.multi_enabled = true;
-            st.mode = if total_workers > 1 {
-                ConnectionMode::MutiConnect(total_workers)
-            } else {
-                ConnectionMode::SingleConnect
-            };
-        }
-        (idx0, direct)
-    };
-
-    {
-        // SAFETY: 单线程同步刷新 `Slab<Task>` 状态。
-        let st = unsafe { &*task_state.get() };
-        task_slot.sync_muti_connect(st);
-    }
-
-    let workers = FuturesUnordered::new();
-
-    push_worker(&workers, || {
-        run_segment_worker(
-            *rt,
-            task_state,
-            strategy,
-            task_id,
-            WorkerInit::ExistingWithRetry {
-                range_index: range_idx_0,
-                initial_start: s0,
-                requested_len: e0 - s0,
-                body: body0,
-            },
-        )
-    });
-
-    for idx in direct_jobs {
-        push_worker(&workers, || {
-            run_segment_worker(
-                *rt,
-                task_state,
-                strategy,
-                task_id,
-                WorkerInit::DialRange { range_index: idx },
-            )
-        });
-    }
-
-    let extra_stealers = rt.config.max_connections.saturating_sub(workers.len());
-    if extra_stealers > 0 && !strategy.explicitly_rejects_range() {
-        for _ in 0..extra_stealers {
-            push_worker(&workers, || {
-                run_segment_worker(*rt, task_state, strategy, task_id, WorkerInit::StealOnly)
-            });
-        }
-    }
-
-    await_all_workers(workers, task_state).await
-}
-
-/// 分支 6b：常规全新下载 / 单偏移连续续传路径（按配置单流直下或两阶段并发嗅探切入多流）。
-#[allow(clippy::too_many_arguments)]
-async fn run_standard_or_sniffed<C, D, T, E, P>(
-    rt: &SharedRuntime<'_, C, D, T, E, P>,
-    task_state: &UnsafeCell<SharedTaskRanges>,
-    task_slot: &TaskSlotGuard<'_>,
-    strategy: &DefaultHeaderStrategy,
-    task_id: TaskId,
-    start_offset: u64,
-    file_size: u64,
-    body0: ExchangeBody<T::H1Stream>,
-) -> Result<ConnectionMode, DownloadError>
-where
-    C: CookieJar,
-    D: DNS,
-    T: TransportProvider,
-    E: ErrorHook<DownloadError>,
-    P: ProgressHook,
-{
-    let planned = plan_aligned_segments(
-        start_offset,
-        file_size,
-        rt.config.max_connections,
-        rt.config.min_segment_size,
-    );
-    let can_sniff = rt.config.max_connections > 1
-        && !strategy.explicitly_rejects_range()
-        && planned.len() >= 2;
-
-    let range_idx_0 = {
-        // SAFETY: 单线程同步插入首流覆盖的全区间 `[start_offset, file_size)`。
-        let st = unsafe { &mut *task_state.get() };
-        st.ranges
-            .insert_range(start_offset, file_size)
-            .expect("start_offset < file_size 已在上方检查")
-    };
-
-    let requested_len_0 = file_size - start_offset;
-
-    if !can_sniff {
-        task_slot.mark_single_connect(start_offset);
-        let mut workers = FuturesUnordered::new();
-        push_worker(&workers, || {
-            run_segment_worker(
-                *rt,
-                task_state,
-                strategy,
-                task_id,
-                WorkerInit::ExistingDirect {
-                    range_index: range_idx_0,
-                    start_pos: start_offset,
-                    requested_len: requested_len_0,
-                    body: body0,
-                },
-            )
-        });
-        return workers
-            .next()
-            .await
-            .expect("单流 workers 包含首流")
-            .map(|()| ConnectionMode::SingleConnect);
-    }
-
-    // 两阶段并发嗅探：流 1 立即在结构化并发集合中开跑，同时流 2 发起 Range 探测
-    let mut workers = FuturesUnordered::new();
-    push_worker(&workers, || {
-        run_segment_worker(
-            *rt,
-            task_state,
-            strategy,
-            task_id,
-            WorkerInit::ExistingDirect {
-                range_index: range_idx_0,
-                start_pos: start_offset,
-                requested_len: requested_len_0,
-                body: body0,
-            },
-        )
-    });
-
-    let (probe_start, probe_end) = planned[1];
-    let sniffer_fut = pin!(dial_range_stream(rt, strategy, probe_start, probe_end));
-
-    match select(workers.next(), sniffer_fut).await {
-        Either::Left((first_res, _dropped_sniffer)) => {
-            task_slot.mark_single_connect(file_size);
-            first_res
-                .expect("workers 包含首流")
-                .map(|()| ConnectionMode::SingleConnect)
-        }
-        Either::Right((sniff_res, pending_next)) => {
-            drop(pending_next);
-            match sniff_res {
-                Err(sniff_err) => {
-                    task_slot.mark_single_connect(start_offset);
-                    rt.error_hook.borrow_mut().record_inner_error(sniff_err);
-                    workers
-                        .next()
-                        .await
-                        .expect("首流仍在 workers 中")
-                        .map(|()| ConnectionMode::SingleConnect)
-                }
-                Ok(body2) => {
-                    let p1_opt = {
-                        // SAFETY: 单线程同步读取流 1 进度。
-                        let st = unsafe { &*task_state.get() };
-                        st.ranges.current_pos(range_idx_0)
-                    };
-
-                    if let Some(p1) = p1_opt {
-                        if p1 <= probe_start {
-                            let (range_idx_1, extra_jobs) = {
-                                // SAFETY: 单线程同步更新区间集合。
-                                let st = unsafe { &mut *task_state.get() };
-                                st.ranges.shrink_end(range_idx_0, probe_start);
-                                let idx1 = st
-                                    .ranges
-                                    .insert_range(probe_start, probe_end)
-                                    .expect("probe_start < probe_end");
-                                let mut extras = Vec::new();
-                                for &(s, e) in &planned[2..] {
-                                    if let Some(idx) = st.ranges.insert_range(s, e) {
-                                        extras.push((idx, s, e));
-                                    }
-                                }
-                                let used = 2 + extras.len();
-                                st.multi_enabled = true;
-                                st.mode = ConnectionMode::MutiConnect(used);
-                                task_slot.sync_muti_connect(st);
-                                (idx1, extras)
-                            };
-
-                            push_worker(&workers, || {
-                                run_segment_worker(
-                                    *rt,
-                                    task_state,
-                                    strategy,
-                                    task_id,
-                                    WorkerInit::ExistingWithRetry {
-                                        range_index: range_idx_1,
-                                        initial_start: probe_start,
-                                        requested_len: probe_end - probe_start,
-                                        body: body2,
-                                    },
-                                )
-                            });
-
-                            for (idx, _seg_start, _seg_end) in extra_jobs {
-                                push_worker(&workers, || {
-                                    run_segment_worker(
-                                        *rt,
-                                        task_state,
-                                        strategy,
-                                        task_id,
-                                        WorkerInit::DialRange { range_index: idx },
-                                    )
-                                });
-                            }
+                    FsEffect::SetFileLen {
+                        op_id,
+                        file_id,
+                        len,
+                    } => {
+                        if let Some(file) = files.clone_file(file_id) {
+                            pending.push_fs(
+                                op_id,
+                                run_fs_op(FsAsyncReq::SetFileLen { op_id, file, len }),
+                            );
                         } else {
-                            recycle_exchange_body_on_discard(body2, &rt.client.mem_pool);
-
-                            let cutoff = p1.div_ceil(ALIGN) * ALIGN;
-                            let rem_segs = if cutoff < file_size {
-                                plan_aligned_segments(
-                                    cutoff,
-                                    file_size,
-                                    rt.config.max_connections.saturating_sub(1).max(1),
-                                    rt.config.min_segment_size,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-
-                            if !rem_segs.is_empty() {
-                                let jobs = {
-                                    // SAFETY: 单线程同步收缩流 1 并注册剩余 4KB 对齐区间。
-                                    let st = unsafe { &mut *task_state.get() };
-                                    st.ranges.shrink_end(range_idx_0, cutoff);
-                                    let mut jobs = Vec::new();
-                                    for (s, e) in rem_segs {
-                                        if let Some(idx) = st.ranges.insert_range(s, e) {
-                                            jobs.push((idx, s));
-                                        }
-                                    }
-                                    st.multi_enabled = true;
-                                    st.mode = ConnectionMode::MutiConnect(1 + jobs.len());
-                                    task_slot.sync_muti_connect(st);
-                                    jobs
-                                };
-
-                                for (idx, _seg_start) in jobs {
-                                    push_worker(&workers, || {
-                                        run_segment_worker(
-                                            *rt,
-                                            task_state,
-                                            strategy,
-                                            task_id,
-                                            WorkerInit::DialRange { range_index: idx },
-                                        )
-                                    });
-                                }
+                            events.push_back(Event::Fs(FsEvent::FileLenSet {
+                                op_id,
+                                result: Err(PureIoError::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "目标文件句柄不存在",
+                                )),
+                            }));
+                        }
+                    }
+                    FsEffect::SyncFile { op_id, file_id } => {
+                        if let Some(file) = files.clone_file(file_id) {
+                            pending.push_fs(
+                                op_id,
+                                run_fs_op(FsAsyncReq::SyncFile { op_id, file }),
+                            );
+                        } else {
+                            events.push_back(Event::Fs(FsEvent::FileSynced {
+                                op_id,
+                                result: Ok(()),
+                            }));
+                        }
+                    }
+                    FsEffect::CloseFile { op_id, file_id } => {
+                        files.close(file_id);
+                        events.push_back(Event::Fs(FsEvent::FileClosed { op_id }));
+                    }
+                    FsEffect::RenameFile(rename) => {
+                        let result = rename_part_to_target(&rename.from, &rename.to)
+                            .map_err(PureIoError::from);
+                        events.push_back(Event::Fs(FsEvent::FileRenamed {
+                            op_id: rename.op_id,
+                            result,
+                        }));
+                    }
+                },
+                Effect::Net(net_eff) => match net_eff {
+                    NetEffect::SendHop(hop) => {
+                        let req_id = hop.req_id;
+                        pending.push_hop(req_id, run_hop_op(hop_ctx, hop));
+                    }
+                    NetEffect::CancelRequest { req_id } => {
+                        pending.cancel_hop(req_id);
+                    }
+                    NetEffect::StoreCookies(sc) => {
+                        // SAFETY: 单线程同步写入外部 CookieJar，块结束立即释放借用。
+                        let jar = unsafe { &mut *client.cookie_jar.get() };
+                        for raw in &sc.set_cookies {
+                            let _ = jar.set_cookie(&sc.url, raw);
+                        }
+                    }
+                    NetEffect::ReadChunk {
+                        stream_id,
+                        max_bytes,
+                        is_exact_tail,
+                        mode,
+                    } => {
+                        if let Some(pos) = streams.iter().position(|(sid, _)| *sid == stream_id) {
+                            let (_, stream) = streams.swap_remove(pos);
+                            pending.push_read(
+                                stream_id,
+                                run_read_op(
+                                    stream_id,
+                                    stream,
+                                    max_bytes,
+                                    is_exact_tail,
+                                    mode,
+                                    buf_size,
+                                ),
+                            );
+                        } else {
+                            events.push_back(Event::Net(NetEvent::StreamError {
+                                stream_id,
+                                error: PureError::Transport(PureTransportError::H1(
+                                    "目标响应体流不存在".to_string(),
+                                )),
+                            }));
+                        }
+                    }
+                    NetEffect::DiscardStream { stream_id } => {
+                        pending.cancel_read(stream_id);
+                        if let Some(pos) = streams.iter().position(|(sid, _)| *sid == stream_id) {
+                            let _ = streams.swap_remove(pos);
+                        }
+                    }
+                    NetEffect::ReturnIdleH1 { stream_id } => {
+                        pending.cancel_read(stream_id);
+                        if let Some(pos) = streams.iter().position(|(sid, _)| *sid == stream_id) {
+                            let (_, stream) = streams.swap_remove(pos);
+                            if let Some((origin, h1)) = stream.into_idle_h1() {
+                                // SAFETY: 单线程同步归还完好空闲的 HTTP/1.1 Keep-Alive 流。
+                                unsafe { (&mut *sessions.get()).put_idle_h1(origin, h1) };
                             }
                         }
-                    } else {
-                        recycle_exchange_body_on_discard(body2, &rt.client.mem_pool);
                     }
-
-                    await_all_workers(workers, task_state).await
+                    NetEffect::ShutdownSessions => {
+                        // SAFETY: 单线程同步通知所有 H2/H3 会话与后台驱动退出。
+                        unsafe {
+                            (&mut *sessions.get()).shutdown_all();
+                            (&mut *drivers.get()).request_shutdown();
+                        }
+                    }
+                },
+                Effect::Write(write_eff) => match write_eff {
+                    WriteEffect::OpenHandle {
+                        handle_id,
+                        file_id,
+                        start_offset,
+                        ..
+                    } => {
+                        if let Some(task_id) = files.task_id(file_id) {
+                            let guard = WriteHandleGuard::new(
+                                &client.writer,
+                                &client.task_client,
+                                &client.mem_pool,
+                                task_id,
+                                start_offset,
+                            );
+                            handles.insert(handle_id, guard);
+                        }
+                    }
+                    WriteEffect::PushChunk {
+                        handle_id,
+                        chunk_id,
+                        accept_len,
+                    } => {
+                        let Some(mut buf) = chunks.take(chunk_id) else {
+                            events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                handle_id,
+                                chunk_id,
+                                result: Err(PureIoError::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "写入块令牌不存在",
+                                )),
+                            }));
+                            continue;
+                        };
+                        match &mut buf {
+                            WriteBuf::Aligned(p) => p.truncate(accept_len),
+                            WriteBuf::Vec(v) => v.truncate(accept_len),
+                        }
+                        let Some(guard) = handles.get(handle_id) else {
+                            // SAFETY: 句柄不存在时归还缓冲避免泄漏。
+                            unsafe { (&mut *client.mem_pool.get()).recycle_write_buf(buf) };
+                            events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                handle_id,
+                                chunk_id,
+                                result: Err(PureIoError::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "写入句柄已关闭或不存在",
+                                )),
+                            }));
+                            continue;
+                        };
+                        let handle_index = guard.index();
+                        match guard.push_buf_sync(buf) {
+                            Ok(PushHint::Continue) => {
+                                events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                    handle_id,
+                                    chunk_id,
+                                    result: Ok(()),
+                                }));
+                            }
+                            Ok(PushHint::Yield) => {
+                                pending.push_write(
+                                    WriteOpKey::Push(handle_id),
+                                    run_write_op(WriteAsyncReq::Yield {
+                                        handle_id,
+                                        chunk_id,
+                                    }),
+                                );
+                            }
+                            Ok(PushHint::Backpressure) => {
+                                pending.push_write(
+                                    WriteOpKey::Push(handle_id),
+                                    run_write_op(WriteAsyncReq::Backpressure {
+                                        handle_id,
+                                        chunk_id,
+                                        writer: &client.writer,
+                                        mem_pool: &client.mem_pool,
+                                        handle_index,
+                                    }),
+                                );
+                            }
+                            Err(io_err) => {
+                                events.push_back(Event::Write(WriteEvent::ChunkAccepted {
+                                    handle_id,
+                                    chunk_id,
+                                    result: Err(PureIoError::from(io_err)),
+                                }));
+                            }
+                        }
+                    }
+                    WriteEffect::RecycleChunk { chunk_id } => {
+                        chunks.recycle(chunk_id);
+                    }
+                    WriteEffect::FlushAndClose { handle_id } => {
+                        pending.cancel_write_push(WriteOpKey::Push(handle_id));
+                        if let Some(guard) = handles.take(handle_id) {
+                            pending.push_write(
+                                WriteOpKey::Close(handle_id),
+                                run_write_op(WriteAsyncReq::FlushAndClose { handle_id, guard }),
+                            );
+                        } else if !pending.has_write(WriteOpKey::Close(handle_id)) {
+                            events.push_back(Event::Write(WriteEvent::HandleClosed {
+                                handle_id,
+                                result: Ok(()),
+                            }));
+                        }
+                    }
+                    WriteEffect::AbortAndClose { handle_id } => {
+                        pending.cancel_write_push(WriteOpKey::Push(handle_id));
+                        if let Some(guard) = handles.take(handle_id) {
+                            pending.push_write(
+                                WriteOpKey::Close(handle_id),
+                                run_write_op(WriteAsyncReq::AbortAndClose { handle_id, guard }),
+                            );
+                        } else if !pending.has_write(WriteOpKey::Close(handle_id)) {
+                            events.push_back(Event::Write(WriteEvent::HandleClosed {
+                                handle_id,
+                                result: Ok(()),
+                            }));
+                        }
+                    }
+                },
+                Effect::Timer(timer_eff) => match timer_eff {
+                    TimerEffect::Start {
+                        timer_id, duration, ..
+                    } => {
+                        pending.push_timer(timer_id, run_timer_op(timer_id, duration));
+                    }
+                    TimerEffect::Cancel { timer_id } => {
+                        pending.cancel_timer(timer_id);
+                    }
+                },
+                Effect::Hook(HookEffect::RecordNonFatalError(pure_err)) => {
+                    error_hook
+                        .borrow_mut()
+                        .record_inner_error(DownloadError::from(*pure_err));
                 }
             }
         }
+
+        // 3. 若进度有推进则通知外部 ProgressHook（拉取式转推式，保证单调非递减）
+        if let Some(cur) = engine.progress()
+            && last_progress != Some(cur)
+        {
+            last_progress = Some(cur);
+            progress_hook.borrow_mut().on_progress(cur);
+        }
+
+        // 4. 终态退出
+        if engine.is_terminal() {
+            break;
+        }
+
+        // 5. 优先同步喂回已就绪事件
+        if let Some(ev) = events.pop_front() {
+            engine.handle_event_into(ev, &mut effects);
+            continue;
+        }
+
+        // 6. 所有同步事件已消费，若无任何在途异步操作则防御退出避免死锁
+        if pending.is_empty() {
+            debug_assert!(false, "DownloadEngine 未达终态但无任何在途异步操作");
+            return Err(TaskUninitedError::from(DownloadError::TaskCancelled).into());
+        }
+
+        // 7. 单次全量轮询所有在途异步操作（保证新提交的 compio I/O 立即入队且无饥饿）
+        std::future::poll_fn(|cx| {
+            poll_vec(&mut pending.fs, cx, &mut completed.fs);
+            poll_vec(&mut pending.writes, cx, &mut completed.writes);
+            poll_vec(&mut pending.reads, cx, &mut completed.reads);
+            poll_vec(&mut pending.hops, cx, &mut completed.hops);
+            poll_vec(&mut pending.timers, cx, &mut completed.timers);
+            if completed.is_empty() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+
+        // 8. 按 Fs -> Write -> Read -> Hop -> Timer 顺序将完成结果翻译回纯引擎 Event
+        for fs_out in completed.fs.drain(..) {
+            match fs_out {
+                FsAsyncOutcome::Opened { op_id, result } => {
+                    let ev_res = result.map(|(file, direct_file)| {
+                        let direct_io_enabled = direct_file.is_some();
+                        let file_id = files.register(file, direct_file);
+                        OpenedFile {
+                            file_id,
+                            direct_io_enabled,
+                        }
+                    });
+                    events.push_back(Event::Fs(FsEvent::FileOpened {
+                        op_id,
+                        result: ev_res,
+                    }));
+                }
+                FsAsyncOutcome::LenSet { op_id, result } => {
+                    events.push_back(Event::Fs(FsEvent::FileLenSet { op_id, result }));
+                }
+                FsAsyncOutcome::Synced { op_id, result } => {
+                    events.push_back(Event::Fs(FsEvent::FileSynced { op_id, result }));
+                }
+            }
+        }
+
+        for write_ev in completed.writes.drain(..) {
+            events.push_back(Event::Write(write_ev));
+        }
+
+        for (stream_id, stream, outcome) in completed.reads.drain(..) {
+            streams.push((stream_id, stream));
+            match outcome {
+                ReadChunkOutcome::Chunk {
+                    buf,
+                    wire_len,
+                    tail,
+                } => {
+                    let len = buf.len();
+                    let chunk_id = chunks.insert(buf);
+                    events.push_back(Event::Net(NetEvent::StreamChunk {
+                        stream_id,
+                        chunk: ChunkMeta {
+                            id: chunk_id,
+                            len,
+                            wire_len,
+                            tail,
+                        },
+                    }));
+                }
+                ReadChunkOutcome::Eof(tail) => {
+                    events.push_back(Event::Net(NetEvent::StreamEof { stream_id, tail }));
+                }
+                ReadChunkOutcome::Error(error) => {
+                    events.push_back(Event::Net(NetEvent::StreamError { stream_id, error }));
+                }
+            }
+        }
+
+        for (req_id, res) in completed.hops.drain(..) {
+            let hop_ev = match res {
+                Ok((head, body)) => {
+                    next_stream_id += 1;
+                    let stream_id = StreamId(next_stream_id);
+                    let connection_close = match &body {
+                        ExchangeBody::H1 {
+                            connection_close, ..
+                        } => *connection_close,
+                        ExchangeBody::H2(_) | ExchangeBody::H3(_) => false,
+                    };
+                    let active = ActiveStream::from_exchange_body(body, &client.mem_pool);
+                    match ResponseHeadEvent::try_from_pairs(
+                        head.version,
+                        head.status,
+                        stream_id,
+                        connection_close,
+                        head.headers
+                            .iter()
+                            .map(|(k, v)| (k.as_bytes(), v.as_slice())),
+                    ) {
+                        Ok(head_ev) => {
+                            streams.push((stream_id, active));
+                            Ok(head_ev)
+                        }
+                        Err(_) => {
+                            drop(active);
+                            Err(PureError::Transport(PureTransportError::HeadTooLarge))
+                        }
+                    }
+                }
+                Err(dl_err) => Err(PureError::from(&dl_err)),
+            };
+            events.push_back(Event::Net(NetEvent::HopResponse {
+                req_id,
+                result: hop_ev,
+            }));
+        }
+
+        for timer_id in completed.timers.drain(..) {
+            events.push_back(Event::Timer(TimerEvent::Fired { timer_id }));
+        }
+    }
+
+    match engine.into_outcome() {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(pure_failure)) => Err(TaskFailure::from(pure_failure)),
+        Err(_) => Err(TaskUninitedError::from(DownloadError::TaskCancelled).into()),
     }
 }

@@ -58,34 +58,7 @@ pub fn plan_aligned_segments(
     max_segments: usize,
     min_segment_size: u64,
 ) -> Vec<(u64, u64)> {
-    if start >= end {
-        return Vec::new();
-    }
-    let total = end - start;
-    let min_seg = min_segment_size.max(ALIGN);
-    let max_by_size = (total / min_seg).max(1) as usize;
-    let count = max_segments.max(1).min(max_by_size);
-
-    if count <= 1 {
-        return vec![(start, end)];
-    }
-
-    let mut result = Vec::with_capacity(count);
-    let mut cur = start;
-
-    for i in 1..count {
-        let ideal = start + ((total as u128 * i as u128) / count as u128) as u64;
-        let boundary = ideal & !(ALIGN - 1);
-        if boundary > cur && boundary < end {
-            result.push((cur, boundary));
-            cur = boundary;
-        }
-    }
-
-    if cur < end {
-        result.push((cur, end));
-    }
-    result
+    crate::pure::schedule::plan_aligned_segments(start, end, max_segments, min_segment_size)
 }
 
 #[cfg(test)]

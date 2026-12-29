@@ -4,7 +4,6 @@ pub mod client;
 pub(crate) mod download_stream;
 pub mod error;
 pub mod interface;
-pub(crate) mod manager;
 pub mod result;
 pub mod schedule;
 pub mod task;

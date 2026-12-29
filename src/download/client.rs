@@ -19,11 +19,12 @@ use crate::download::error::DownloadError;
 use crate::download::interface::{
     ErrorHook, MutErrorHook, MutProgressHook, NoopErrorHook, NoopProgressHook, ProgressHook,
 };
-use crate::download::result::{DownloadReport, TaskFailure, TaskUninitedError};
+use crate::download::result::{DownloadReport, TaskFailure};
 use crate::download::schedule::ALIGN;
 use crate::download::task::Task;
 use crate::headers_dsl::{CaseHeaderName, HeaderPlan};
 use crate::page_alloc::{DEFAULT_BUFFER_SIZE, MemPool, PAGE_SIZE, align_up_4k};
+use crate::pure::config::PureDownloadConfig;
 use crate::transport::header_praser::PackedTaskMeta;
 use crate::transport::interface::{
     CookieJar, DNS, DefaultConnector, HttpStream, HttpVersionPref, MemoryCookieJar,
@@ -497,45 +498,18 @@ where
         E: ErrorHook<DownloadError>,
         P: ProgressHook,
     {
-        if req.packed.raw_url.host().is_none() {
-            return Err(TaskUninitedError::from(DownloadError::InvalidUrl(
-                req.packed.raw_url.to_string(),
-                "URL 缺少主机名".to_string(),
-            ))
-            .into());
-        }
-
-        let mut cfg = self.inner.config.clone();
-        if let Some(n) = req.max_connections_override {
-            cfg.max_connections = n.max(1);
-        }
-        if let Some(min_seg) = req.min_segment_size_override {
-            cfg.min_segment_size = min_seg;
-        }
-        if let Some(use_part) = req.use_part_file_override {
-            cfg.use_part_file = use_part;
-        }
-        if let Some(pref) = req.http_version_override {
-            cfg.http_version = pref;
-        }
-        if let Some(h2_max) = req.h2_max_tcp_connections_override {
-            cfg.h2_max_tcp_connections = Some(h2_max.max(1));
-        }
-        if let Some(tls) = req.tls_override {
-            cfg.tls = tls;
-        }
-        let cfg = cfg.normalized();
-        let mut packed = req.packed;
-        if !cfg.default_headers.is_empty() {
-            packed.custom_headers = packed.custom_headers.merge_defaults(&cfg.default_headers);
-        }
+        let pure_cfg = PureDownloadConfig::from_config_and_request(&self.inner.config, &req);
+        let tls = req
+            .tls_override
+            .unwrap_or_else(|| self.inner.config.tls.clone());
 
         execute_download_task(
             &self.inner,
             error_hook,
             progress_hook,
-            &cfg,
-            packed,
+            pure_cfg,
+            tls,
+            req.packed,
             req.output,
         )
         .await

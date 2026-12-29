@@ -65,26 +65,40 @@ src/
 ├── utils/                      # [基础工具层] 与业务解耦的 Future 组合器与类型别名
 │   ├── future.rs               # EitherFuture/EitherOutput、JoinWithCleanup、merge_either_futures/merge_writer_and_futures
 │   └── type_alias.rs           # Slab 索引别名：TaskIndex, TaskId, HandleIndex, ConnectIndex
-├── download/                   # [顶层下载层] 任务生命周期、状态机与区间调度
+├── download/                   # [顶层下载层] 客户端门面与基于 pure::DownloadEngine 的 compio 运行时适配
 │   ├── client.rs               # Client<C, D, H>（外提单 Rc<ClientInner<C, D, H>>，无内置 Runtime/spawn，返回写入 Future）、DownloadConfig、DownloadRequest
 │   ├── task.rs                 # Task 元数据与连接状态机（Sniffing -> MutiConnect / SingleConnect）
-│   ├── schedule.rs             # SegmentEnds 与 plan_aligned_segments：按 4KB (4096B) 向下对齐切分分段边界
-│   ├── manager.rs              # DownloadTasks（仅维护活跃下载中区间）、RangeKey（代数校验防 Slab 复用 ABA）与 SliceRange：区间剩余量推进与 4KB 对齐动态二分窃取
-│   ├── download_stream.rs      # 多流下载核心引擎入口与任务编排：握手、文件准备、两阶段嗅探、空洞续传与落盘同步
-│   ├── download_stream/        # [多流下载子模块] 按职责拆分上下文、续传工具、工作协程与多协议响应体接收
-│   │   ├── context.rs          # SharedRuntime、SharedTaskRanges、RAII 守卫、超时、进度上报与跨协议重定向请求封装
-│   │   ├── io_resume.rs        # .dtool.part 路径与原子重命名、Direct I/O 句柄与断点未完成区间合并/长度校验
-│   │   ├── worker.rs           # 同构分段工作协程 run_segment_worker、Range 重拨、动态二分窃取与指数退避重试
-│   │   ├── range_reader.rs     # 定长分段接收引擎：H1 双缓冲向量化接收与 H2/H3 共享 4KB 对齐零拷贝接收（AlignedPageStream）
-│   │   └── single_stream.rs    # 未知长度单流接收引擎：H1 原地 chunked 解码、H1 EOF 与 H2/H3 END_STREAM/FIN 接收及收尾
+│   ├── schedule.rs             # SegmentEnds 与 plan_aligned_segments（委托 pure::schedule）：按 4KB (4096B) 向下对齐切分分段边界
+│   ├── download_stream.rs      # 基于 pure::DownloadEngine 的单任务事件循环与零 dyn Future 静态分发在途操作调度器
+│   ├── download_stream/        # [pure 引擎 compio 运行时适配子模块] 分别执行 Fs / Net / Stream / Write 效应
+│   │   ├── io_ops.rs           # TaskFileTable（Slab<Task> 槽位托管）、Direct I/O 句柄打开、.dtool.part 原子重命名与异步文件操作
+│   │   ├── net_ops.rs          # 单跳 send_single_hop 适配（透传 HopOptions）与会话 4KB 页池回收守卫
+│   │   ├── stream_io.rs        # ActiveStream（Drop 自动归还缓冲）：H1 双缓冲向量化 / Keep-Alive / chunked / EOF 与 H2/H3 4KB 对齐零拷贝页
+│   │   └── write_ops.rs        # ChunkStore（Drop 自动归还块）、WriteHandleTable 与 write_client 集中写入背压/收尾桥接
 │   ├── result.rs               # 分层结果与错误建模（DownloadReport、ConnectionMode、TaskUninitedError / TaskInitedError）
-│   ├── interface.rs            # 外部观测钩子：ErrorHook<E>、NoopErrorHook、ErrorLog<E>
+│   ├── interface.rs            # 外部观测钩子：ErrorHook<E>、NoopErrorHook、ErrorLog<E>、ProgressHook
 │   └── error.rs                # 统一 DownloadError 与 TransportError 定义
+├── pure.rs                     # 纯 Sans-I/O 下载引擎内核入口与公开重导出
+├── pure/                       # [纯 Sans-I/O 引擎层] 零 I/O、零 async、零 UnsafeCell 的核心下载状态机与纯函数
+│   ├── config.rs               # PureDownloadConfig / NormalizedConfig / OutputTarget 配置规范化
+│   ├── effect.rs               # 统一副作用代数 Effect（Fs/Net/Write/Timer/Hook）与外部事件 Event
+│   ├── engine.rs               # DownloadEngine 顶层门面、TaskState 独占阶段状态树与取消清理（拆分 prepare / sniff / closing 子模块）
+│   ├── error.rs                # 可克隆可比较的纯值错误体系及与 DownloadError / TaskFailure 的映射
+│   ├── range_table.rs          # RangeTable / RangeKey（代数校验防 ABA）与 4KB 对齐动态二分窃取
+│   ├── redirect.rs             # Sans-I/O 跨协议多跳重定向、1xx 跳过与跨域敏感头剥离状态机
+│   ├── resume.rs               # .dtool.part 路径、断点区间合并、续传最小长度校验与安全断点构造
+│   ├── retry.rs                # 错误致命/可重试分类与有界抖动指数退避
+│   ├── schedule.rs             # 4KB 对齐与分段边界规划纯函数
+│   ├── stream_pump.rs          # 定长/未知长度流共用的稳态读取/背压/看门狗泵送状态机
+│   ├── task_flow.rs            # 生命周期独占阶段载荷与统一文件收尾枚举
+│   ├── worker.rs               # 定长分段工作状态机 Worker / TaskRangeStore
+│   ├── writer.rs               # Sans-I/O 集中写入调度器 WriterScheduler 与 WriterBridge
+│   └── sim_tests.rs            # 零真实 I/O 的纯内存确定性仿真测试套件
 ├── transport/                  # [传输与协议层] 可插拔网络抽象、BoringSSL TLS、HTTP/1.1、自研 HTTP/2 与 quiche HTTP/3
 │   ├── note.md                 # 传输层设计备忘（外部注入 DNS/TLS/代理/Cookie 的原因）
 │   ├── interface.rs            # 外部注入 Trait：CookieJar, DNS, HttpStream, TransportProvider 与 DefaultConnector / BoringTlsConnector / TcpConnector / StreamTransport
 │   ├── tls.rs                  # 基于 quiche 内置 BoringSSL 的 TlsConfig、根证书加载、Sans-I/O BioBuf/TlsCodec 与 compio TlsStream/MaybeTlsStream
-│   ├── client_session.rs       # 统一多协议会话池（H2/H3 复用与扩容 + H1 Keep-Alive）、静态分发 run_protocol_drivers 与跨协议重定向协调层
+│   ├── client_session.rs       # 统一多协议会话池（H2/H3 复用与扩容 + H1 Keep-Alive）、静态分发 run_protocol_drivers 与单跳交换 send_single_hop
 │   ├── h2.rs                   # 自研 HTTP/2 子系统入口、H2Config 与 H2Error
 │   ├── h2/                     # [自研 HTTP/2 协议栈] RFC 9113 + RFC 7541
 │   │   ├── huffman.rs          # RFC 7541 附录 B 静态 Huffman 编解码
@@ -145,10 +159,10 @@ benches/
    - 必须先完成异步等待并同步从共享容器移除条目后，再撤防；确保在收尾等待期间被外部取消（Drop）时，`Drop` 仍能接管清理或切入延迟回收态（如 `HandleState::Aborted`）。
    - 多路复用驱动（`drive_h2_connection`、`drive_h3_connection`）在 `select` 循环中必须通过 `pin!` + `Pin::set` 持久化在途读（`read_net_chunk` / `recv_dgram`），**绝不在另一侧写/命令/定时器唤醒时取消底层 `compio` 读操作**，避免丢失字节或破坏 TLS/QUIC 状态流。
 5. **Debug 栈帧与顶层 Future 体积红线（Windows 1 MiB 主线程栈）**：
-   - 顶层协调协程与冷建连路径（如 `execute_download_task_inner`、`exchange_with_redirects`、`send_over_h3`、`connect_tcp_or_tls`）通过静态分发的 `Box::pin(...)`（具体 `Pin<Box<F>>`，零 `dyn Future`）控制单 Future 体积与递归展开栈深，`download_request` / `run_cli` Future 体积受单元测试 `debug_future_sizes_stay_bounded` 门禁保护，避免在 Windows 默认 1 MiB 主线程栈的 debug 构建下发生栈溢出。
+   - 顶层协调协程与冷建连路径（如 `execute_pure_engine_task`、`send_over_h3`、`connect_tcp_or_tls`）通过静态分发的 `Box::pin(...)`（具体 `Pin<Box<F>>`，零 `dyn Future`）控制单 Future 体积与递归展开栈深，`download_request` / `run_cli` Future 体积受单元测试 `debug_future_sizes_stay_bounded` 门禁保护，避免在 Windows 默认 1 MiB 主线程栈的 debug 构建下发生栈溢出。
 
 ### 4.3 4KB（4096 字节）对齐与集中落盘不变量
-1. **区间表示与活跃/空闲分离约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。`DownloadTasks` 仅存放已分配给活跃工作协程、正在下载中的区间（`RangeKey` 通过 `generation` 防止嗅探 `shrink_end` 移除并立即复用 `Slab` 槽位导致的 ABA 误操作）；超出并发上限的未认领空洞以纯 `(u64, u64)` 暂存于 `SharedTaskRanges::pending_ranges`，由协程整块认领后才注册进 `DownloadTasks`，确保 `try_split_largest_aligned` 仅对活跃下载区间执行二分窃取，且任务状态同步与失败断点汇总均联合覆盖活跃区间与空闲队列。
+1. **区间表示与活跃/空闲分离约定**：内部调度（`SegmentEnds`、`plan_aligned_segments`、`RangeTable` / `SliceRange`、文件偏移）统一使用**半开区间 `[start, end)`**；HTTP 报文头 `Range` 与 `Content-Range` 按 RFC 9110 使用**闭区间 `bytes={start}-{end - 1}`**。除文件末尾外，所有分段起止偏移均为 `4096` 的整数倍。`pure::range_table::RangeTable` 仅存放已分配给活跃工作状态机、正在下载中的区间（`RangeKey` 通过 `generation` 防止嗅探 `shrink_end` 移除并立即复用 `Slab` 槽位导致的 ABA 误操作）；超出并发上限的未认领空洞以纯 `(u64, u64)` 暂存于 `TaskRangeStore::pending_ranges`，由工作者整块认领后才注册进 `RangeTable`，确保 `try_split_largest_aligned` 仅对活跃下载区间执行二分窃取，且失败断点汇总均联合覆盖活跃区间、空闲队列与写盘失败脏区间。
 2. **首包裁剪与双缓冲向量化接收**：HTTP 响应头长度不固定，首包残余响应体（`head_buf[head_len..]`）须搬移至池化 4KB 倍数缓冲区并回收 `head_buf`；后续通过 `stream.read_vectored((work_buf.uninit(), (next_buf,)))` 持续填满 4KB 倍数缓冲块后提交。
 3. **集中式边缘触发落盘、软上限写入背压与取消安全**：下载流通过 `WriteHandleGuard::push_buf` 托管写入句柄并推入缓冲区，单句柄积压达 `suggest_flush_size`、块数达 `MAX_IOV_BUFFERS_PER_BATCH (512)` 或集中缓冲区总积压 `HandleClient::total_len` 达到全局软上限 `max_buffered_size`（默认 `16MB`）时，在 `HandleState::Idle` / `Writing { requeued: false }` 态入队 `flush_quene` 并唤醒 `execute_forever` 分批落盘并归还 `MemPool`（防 `UIO_MAXIOV` 溢出）；集中缓冲上限采用**软上限背压**——写端发现达到上限时仍先将当前缓冲 `push` 进句柄，再挂起在各自 `WriteHandle::backpressure_waker: Option<Waker>` 上，由文件写入端 `execute_until_shutdown` 在消费缓冲使 `HandleClient::total_len < max_buffered_size` 后于轮询时顺便唤醒全部等待句柄（队列空闲但总积压仍超限时自动兜底刷出最大 `Idle` 句柄防死锁）；其中连续 4KB 对齐页优先走 Direct I/O（Windows 下通过 `windows_gather::WriteFileGatherAt` 原生 `OpCode` 合并为单次 IOCP `WriteFileGather` 提交，单次上限 `MAX_GATHER_BYTES = 4 MiB` 并复用 `GatherScratch`，正确处理 `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` 与 `CancelIoEx`，文件系统/驱动不支持时自动降级至普通缓冲 `write_vectored_all_at`）；正常结束调用 `flush_and_close`，协程超时或被外部取消 Drop 时由 `WriteHandleGuard::drop` 与 `HandleState::Aborted` 闭环安全回收槽位与缓冲并在总积压降回上限以下时唤醒其他挂起句柄。
 4. **安全与协议加固约定**：`MemPool::recycle_buffer` 仅接纳 4KB 对齐且在合理容量范围内的缓冲区，防止小 `Vec` 污染池；`redirect_loop_with_cookies` 自动跳过 `1xx` 临时响应并在跨域重定向时剥离 `Authorization`/`Proxy-Authorization`/`Cookie`/`Host`；`MemoryCookieJar` 拦截跨域 Cookie Tossing、禁用 IP 后缀匹配、支持 `Expires` 与长 Path 优先排序；`sanitize_filename` 额外规避 Windows 保留设备名；H1/H2/H3 与 `DefaultHeaderStrategy` 统一执行内置头强制覆盖（`Host`/`:authority`、`Connection`/逐跳头、`Range`、`If-Range` 始终强制覆盖；`CookieJar` 非空时强制覆盖 `Cookie`；显式配置 `user_agent` 时强制覆盖 `User-Agent`，未配置时允许自定义 UA）。

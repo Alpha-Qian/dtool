@@ -19,8 +19,7 @@ use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures::future::{Either, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use http::Uri;
-use httparse::{EMPTY_HEADER, Header, Response as RawResponse, Status};
-use smallvec::SmallVec;
+use httparse::{EMPTY_HEADER, Response as RawResponse, Status};
 
 use crate::download::error::{DownloadError, TransportError};
 use crate::download::interface::ErrorHook;
@@ -34,8 +33,7 @@ use crate::transport::h3::{
     H3ClientHandle, H3Config, H3DriverInit, H3Error, H3ResponseStream, drive_h3_connection,
 };
 use crate::transport::http_methods::{
-    H1Error, MAX_HEADERS, build_request_with_cookies, is_same_origin, read_head, resolve_location,
-    uri_host_and_port,
+    H1Error, MAX_HEADERS, build_request_with_cookies, read_head, uri_host_and_port,
 };
 use crate::transport::interface::{
     DNS, HttpVersion, HttpVersionPref, NegotiatedTransport, TransportProvider,
@@ -508,19 +506,6 @@ pub(crate) struct OwnedResponseHead {
     pub(crate) headers: Vec<(String, Vec<u8>)>,
 }
 
-impl OwnedResponseHead {
-    /// 零分配（栈上 SmallVec）构造临时 `httparse::Header` 切片，供 `HeaderStrategy` 与 `ResponseMeta` 统一校验。
-    pub(crate) fn as_raw_headers(&self) -> SmallVec<[Header<'_>; 32]> {
-        self.headers
-            .iter()
-            .map(|(k, v)| Header {
-                name: k.as_str(),
-                value: v.as_slice(),
-            })
-            .collect()
-    }
-}
-
 /// 统一多协议响应体流枚举。
 pub(crate) enum ExchangeBody<H1St> {
     /// HTTP/1.1 响应体流（保留双缓冲向量化接收、原地 `ChunkedDecoder` 与 Keep-Alive 复用）
@@ -535,14 +520,6 @@ pub(crate) enum ExchangeBody<H1St> {
     H2(H2ResponseStream),
     /// 基于 `quiche` 的 HTTP/3 多路复用响应体流
     H3(H3ResponseStream),
-}
-
-/// 单次带多跳重定向 HTTP 交换的完整结果。
-pub(crate) struct ExchangeResult<H1St> {
-    pub(crate) final_url: Uri,
-    pub(crate) persistent_url: Uri,
-    pub(crate) head: OwnedResponseHead,
-    pub(crate) body: ExchangeBody<H1St>,
 }
 
 /// 传入统一交换层的只读/同步共享依赖集合。
@@ -562,7 +539,6 @@ pub(crate) struct SessionContext<'a, C, D, T: TransportProvider, E> {
     pub(crate) h3_config: H3Config,
     pub(crate) buffer_size: usize,
     pub(crate) user_agent: Option<&'a str>,
-    pub(crate) max_redirects: usize,
 }
 
 /// 解析目标主机（带单任务 DNS 缓存）。
@@ -625,7 +601,7 @@ fn invalidate_dns_cache<C, D, T: TransportProvider, E>(
 }
 
 /// 在单跳上执行完整的请求发送与响应头读取（自动复用 H2 / H3 多路复用会话或 H1 Keep-Alive）。
-async fn send_single_hop<C, D, T, E>(
+pub(crate) async fn send_single_hop<C, D, T, E>(
     ctx: &SessionContext<'_, C, D, T, E>,
     url: &Uri,
     send_headers: &RequestHeaders,
@@ -999,97 +975,6 @@ fn parse_h1_head_owned(head_bytes: &[u8]) -> Result<Option<ParsedH1Head>, H1Erro
         .map(|h| (h.name.to_string(), h.value.to_vec()))
         .collect();
     Ok(Some((code, owned, meta.connection_close)))
-}
-
-/// 跨协议（H1 / H2 / H3）多跳重定向循环，统一管理 Cookie 读写、跨域敏感头剥离与永久/临时 URL 更新。
-pub(crate) async fn exchange_with_redirects<C, D, T, E>(
-    ctx: &SessionContext<'_, C, D, T, E>,
-    mut url: Uri,
-    send_headers: &RequestHeaders,
-    allow_idle_h1_reuse: bool,
-) -> Result<ExchangeResult<T::H1Stream>, DownloadError>
-where
-    C: CookieJar,
-    D: DNS,
-    T: TransportProvider,
-    E: ErrorHook<DownloadError>,
-{
-    let initial_url = url.clone();
-    let mut persistent_url = url.clone();
-    let mut redirected = 0usize;
-    let mut crossed_origin = false;
-
-    loop {
-        let filtered;
-        let effective_headers: &RequestHeaders = if crossed_origin {
-            filtered = send_headers.without_cross_origin_sensitive_headers();
-            &filtered
-        } else {
-            send_headers
-        };
-
-        let (head, body) = send_single_hop(ctx, &url, effective_headers, allow_idle_h1_reuse).await?;
-
-        // 同步保存当前跳的所有 Set-Cookie（不跨 `.await`）
-        {
-            // SAFETY: 单线程同步写入 CookieJar。
-            let jar = unsafe { &mut *ctx.cookie_jar.get() };
-            for (k, v) in &head.headers {
-                if k.eq_ignore_ascii_case("set-cookie") {
-                    let _ = jar.set_cookie(&url, v);
-                }
-            }
-        }
-
-        if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
-            // 回收可能属于 H1 的头部缓冲区，H2/H3 响应流 Drop 自动取消该单流而不影响多路复用连接
-            recycle_exchange_body_on_discard(body, ctx.mem_pool);
-
-            let loc = head
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                .ok_or(DownloadError::from(H1Error::BadResponse(
-                    "重定向响应缺少 Location 头",
-                )))?;
-            let next_url = resolve_location(&url, &loc.1)?;
-
-            redirected += 1;
-            if redirected > ctx.max_redirects {
-                return Err(DownloadError::from(H1Error::MaxRedirect(ctx.max_redirects)));
-            }
-            if !is_same_origin(&initial_url, &next_url) {
-                crossed_origin = true;
-            }
-            if matches!(head.status, 301 | 308) {
-                persistent_url = next_url.clone();
-            }
-            url = next_url;
-            continue;
-        }
-
-        return Ok(ExchangeResult {
-            final_url: url,
-            persistent_url,
-            head,
-            body,
-        });
-    }
-}
-
-/// 丢弃不再需要的响应体流并立即归还可能持有的池化头部缓冲（杜绝 MemPool 泄漏）。
-pub(crate) fn recycle_exchange_body_on_discard<H1St>(
-    body: ExchangeBody<H1St>,
-    mem_pool: &UnsafeCell<MemPool>,
-) {
-    match body {
-        ExchangeBody::H1 { head_buf, .. } => {
-            // SAFETY: 单线程同步归还池化缓冲区。
-            unsafe { (&mut *mem_pool.get()).recycle_buffer(head_buf) };
-        }
-        ExchangeBody::H2(stream) => drop(stream),
-        ExchangeBody::H3(stream) => drop(stream),
-    }
 }
 
 #[cfg(test)]
