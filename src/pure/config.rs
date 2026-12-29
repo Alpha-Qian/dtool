@@ -98,25 +98,22 @@ impl Default for PureDownloadConfig {
 }
 
 impl PureDownloadConfig {
+    /// 按值规范化：确保所有 4KB 对齐尺寸、并发下限与零超时过滤满足不变量（零额外克隆）。
+    pub fn into_normalized(mut self) -> Self {
+        self.max_connections = self.max_connections.max(1);
+        self.buffer_size = align_up_4k_usize(self.buffer_size.max(PAGE_SIZE));
+        self.suggest_flush_size = self.suggest_flush_size.max(PAGE_SIZE);
+        self.max_buffered_size = self.max_buffered_size.max(PAGE_SIZE);
+        self.min_segment_size = align_up_4k_u64(self.min_segment_size.max(ALIGN));
+        self.connect_timeout = self.connect_timeout.filter(|d| !d.is_zero());
+        self.read_timeout = self.read_timeout.filter(|d| !d.is_zero());
+        self.h2_max_tcp_connections = self.h2_max_tcp_connections.map(|n| n.max(1));
+        self
+    }
+
     /// 纯函数规范化：确保所有 4KB 对齐尺寸、并发下限与零超时过滤满足不变量。
     pub fn normalized(&self) -> Self {
-        Self {
-            max_connections: self.max_connections.max(1),
-            buffer_size: align_up_4k_usize(self.buffer_size.max(PAGE_SIZE)),
-            suggest_flush_size: self.suggest_flush_size.max(PAGE_SIZE),
-            max_buffered_size: self.max_buffered_size.max(PAGE_SIZE),
-            min_segment_size: align_up_4k_u64(self.min_segment_size.max(ALIGN)),
-            max_redirects: self.max_redirects,
-            max_retries: self.max_retries,
-            user_agent: self.user_agent.clone(),
-            default_headers: self.default_headers.clone(),
-            connect_timeout: self.connect_timeout.filter(|d| !d.is_zero()),
-            read_timeout: self.read_timeout.filter(|d| !d.is_zero()),
-            retry_initial_backoff: self.retry_initial_backoff,
-            use_part_file: self.use_part_file,
-            http_version: self.http_version,
-            h2_max_tcp_connections: self.h2_max_tcp_connections.map(|n| n.max(1)),
-        }
+        self.clone().into_normalized()
     }
 }
 
@@ -139,6 +136,6 @@ impl From<&DownloadConfig> for PureDownloadConfig {
             http_version: cfg.http_version,
             h2_max_tcp_connections: cfg.h2_max_tcp_connections,
         }
-        .normalized()
+        .into_normalized()
     }
 }

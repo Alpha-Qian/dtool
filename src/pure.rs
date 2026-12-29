@@ -62,7 +62,10 @@ pub use task_flow::{
     PreparingFile, RunningMulti, RunningSingle, RunningUnknownLength, Sniffing, TaskFlow,
     TaskSpec, Unvalidated, Validated,
 };
-pub use worker::{TaskRangeStore, WorkerEnv, WorkerFlow, WorkerInit, WorkerMachine, WorkerRetryPolicy};
+pub use worker::{
+    TaskRangeStore, WorkerEnv, WorkerFlow, WorkerInit, WorkerMachine, WorkerRetryPolicy,
+    WorkerRouteKeys,
+};
 pub use writer::{
     HandleAborted, HandleClosing, HandleCore, HandleFailed, HandleIdle, HandlePoisoned,
     HandleQueued, HandleWriting, MAX_DIRECT_GATHER_BYTES, MAX_IOV_BUFFERS_PER_BATCH,

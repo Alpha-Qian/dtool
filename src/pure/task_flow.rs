@@ -8,6 +8,7 @@
 //! - `.dtool.part` 原子重命名绝不可能在 `SyncFile` 与 `CloseFile` 完成前触发；
 //! - 终态 [`Completed`] 与 [`Failed`] 在类型层面不再接受任何事件推进。
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 
@@ -15,9 +16,9 @@ use crate::download::interface::DownloadProgress;
 use crate::download::result::{ConnectionMode, DownloadReport};
 use crate::pure::config::{OutputTarget, PureDownloadConfig};
 use crate::pure::effect::{
-    ChunkId, Effect, FileId, FsEffect, FsEvent, HookEffect, IdGen, NetEffect, NetEvent, OpId,
-    RequestId, ResponseHeadEvent, StreamId, StreamReadMode, TimerEffect, TimerId, TimerKind,
-    WriteEffect, WriteHandleId,
+    ChunkId, ChunkMeta, Effect, FileId, FsEffect, FsEvent, HookEffect, IdGen, NetEffect, NetEvent,
+    OpId, RequestId, ResponseHeadEvent, StreamId, StreamReadMode, TimerEffect, TimerId, TimerKind,
+    WorkerId, WriteEffect, WriteHandleId,
 };
 use crate::pure::error::{
     PureError, PureIoError, PureTaskFailure, PureTaskInitedError, PureTaskUninitedError,
@@ -29,7 +30,7 @@ use crate::pure::resume::{
     resolve_output_path, resolve_working_path,
 };
 use crate::pure::schedule::{first_align_remain, plan_aligned_segments, plan_post_sniff_cutoff};
-use crate::pure::worker::{TaskRangeStore, WorkerEnv, WorkerInit, WorkerMachine};
+use crate::pure::worker::{TaskRangeStore, WorkerEnv, WorkerInit, WorkerMachine, WorkerRouteKeys};
 use crate::transport::header_praser::{
     DefaultHeaderStrategy, HeaderError, HeaderStrategy, PackedTaskMeta,
 };
@@ -112,7 +113,7 @@ impl TaskFlow<Unvalidated> {
                 reason: "URL 缺少主机名".to_string(),
             }));
         }
-        let config = self.state.config.normalized();
+        let config = self.state.config.into_normalized();
         let mut packed = self.state.packed;
         if !config.default_headers.is_empty() {
             packed.custom_headers = packed.custom_headers.merge_defaults(&config.default_headers);
@@ -922,9 +923,7 @@ pub struct OpenedTaskMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownStreamSubState {
-    Reading {
-        read_timer: Option<TimerId>,
-    },
+    Reading,
     PushingWrite {
         chunk_id: ChunkId,
         len: usize,
@@ -943,7 +942,26 @@ pub struct RunningUnknownLength {
     pub handle_id: WriteHandleId,
     pub first_align_remain: usize,
     pub total_written: u64,
+    /// 看门狗读超时定时器（流期间单次启动、到期按需续期，避免每块 Cancel+Start）
+    pub read_timer: Option<TimerId>,
+    /// 当前读超时窗口内是否收到过有效数据块
+    pub read_activity: bool,
     pub sub: UnknownStreamSubState,
+}
+
+impl RunningUnknownLength {
+    /// 零副作用查询未知长度流当前下载进度快照。
+    #[inline]
+    pub fn progress(&self) -> DownloadProgress {
+        DownloadProgress {
+            downloaded_bytes: self.meta.start_offset + self.total_written,
+            total_bytes: None,
+            active_connections: usize::from(!matches!(
+                self.sub,
+                UnknownStreamSubState::ClosingWriter { .. }
+            )),
+        }
+    }
 }
 
 /// 运行态统一后继枚举。
@@ -975,7 +993,9 @@ fn start_unknown_length(
         handle_id,
         first_align_remain: first_align,
         total_written: 0,
-        sub: UnknownStreamSubState::Reading { read_timer: None },
+        read_timer: None,
+        read_activity: false,
+        sub: UnknownStreamSubState::Reading,
     };
     issue_unknown_read(&mut state, ids, out);
     state
@@ -993,33 +1013,35 @@ fn issue_unknown_read(state: &mut RunningUnknownLength, ids: &mut IdGen, out: &m
         is_exact_tail: false,
         mode: state.mode,
     }));
-    let read_timer = state.meta.spec.config.read_timeout.map(|dur| {
+    if state.read_timer.is_none()
+        && let Some(dur) = state.meta.spec.config.read_timeout
+    {
         let tid = ids.next_timer();
         out.push(Effect::Timer(TimerEffect::Start {
             timer_id: tid,
             duration: dur,
             kind: TimerKind::ReadTimeout(state.stream_id),
         }));
-        tid
-    });
-    state.sub = UnknownStreamSubState::Reading { read_timer };
+        state.read_timer = Some(tid);
+        state.read_activity = false;
+    }
+    state.sub = UnknownStreamSubState::Reading;
 }
 
 impl TaskFlow<RunningUnknownLength> {
-    /// 处理网络响应体块、EOF 或错误事件。
+    /// 处理网络响应体块、EOF 或错误事件（纯引用匹配，零 `sub` 克隆）。
     pub fn on_net_event(
         mut self,
         ev: NetEvent,
         out: &mut Vec<Effect>,
     ) -> UnknownLengthNext {
-        let UnknownStreamSubState::Reading { mut read_timer } = self.state.sub.clone() else {
+        if !matches!(self.state.sub, UnknownStreamSubState::Reading) {
             return UnknownLengthNext::Running(self);
-        };
+        }
         match ev {
             NetEvent::StreamChunk { stream_id, chunk } if stream_id == self.state.stream_id => {
-                if let Some(tid) = read_timer.take() {
-                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                }
+                // 标记窗口内收到活跃数据，复用看门狗定时器而不在每块 Cancel+Start
+                self.state.read_activity = true;
                 if chunk.len == 0 {
                     out.push(Effect::Write(WriteEffect::RecycleChunk {
                         chunk_id: chunk.id,
@@ -1039,16 +1061,10 @@ impl TaskFlow<RunningUnknownLength> {
                 UnknownLengthNext::Running(self)
             }
             NetEvent::StreamEof { stream_id, .. } if stream_id == self.state.stream_id => {
-                if let Some(tid) = read_timer.take() {
-                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                }
                 self.enter_close_writer(None, out);
                 UnknownLengthNext::Running(self)
             }
             NetEvent::StreamError { stream_id, error } if stream_id == self.state.stream_id => {
-                if let Some(tid) = read_timer.take() {
-                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-                }
                 self.enter_abort_writer(error, out);
                 UnknownLengthNext::Running(self)
             }
@@ -1080,11 +1096,6 @@ impl TaskFlow<RunningUnknownLength> {
                             self.state.first_align_remain.saturating_sub(len);
                     }
                     self.state.total_written += len as u64;
-                    out.push(Effect::Hook(HookEffect::ReportProgress(DownloadProgress {
-                        downloaded_bytes: self.state.meta.start_offset + self.state.total_written,
-                        total_bytes: None,
-                        active_connections: 1,
-                    })));
                     issue_unknown_read(&mut self.state, ids, out);
                 }
                 Err(io_err) => {
@@ -1095,9 +1106,9 @@ impl TaskFlow<RunningUnknownLength> {
         }
 
         if let Some(res) = closed_result
-            && let UnknownStreamSubState::ClosingWriter { pending_err } = self.state.sub
+            && let UnknownStreamSubState::ClosingWriter { ref mut pending_err } = self.state.sub
         {
-            let outcome = match (pending_err, res) {
+            let outcome = match (pending_err.take(), res) {
                 (Some(e), _) => Err(e),
                 (None, Err(io_err)) => Err(PureError::Io(io_err)),
                 (None, Ok(())) => Ok(()),
@@ -1126,26 +1137,47 @@ impl TaskFlow<RunningUnknownLength> {
         UnknownLengthNext::Running(self)
     }
 
-    /// 处理读超时事件。
-    pub fn on_timer_fired(mut self, timer_id: TimerId, out: &mut Vec<Effect>) -> UnknownLengthNext {
-        if let UnknownStreamSubState::Reading { read_timer } = self.state.sub
-            && read_timer == Some(timer_id)
-        {
-            let stage = match self.state.mode {
-                StreamReadMode::Chunked => "分块响应体读取",
-                _ => "EOF 响应体读取",
-            };
-            self.enter_abort_writer(PureError::Timeout { stage }, out);
+    /// 处理看门狗读超时事件。
+    pub fn on_timer_fired(
+        mut self,
+        timer_id: TimerId,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> UnknownLengthNext {
+        if self.state.read_timer != Some(timer_id) {
+            return UnknownLengthNext::Running(self);
+        }
+        self.state.read_timer = None;
+
+        match self.state.sub {
+            UnknownStreamSubState::Reading if !self.state.read_activity => {
+                let stage = match self.state.mode {
+                    StreamReadMode::Chunked => "分块响应体读取",
+                    _ => "EOF 响应体读取",
+                };
+                self.enter_abort_writer(PureError::Timeout { stage }, out);
+            }
+            UnknownStreamSubState::Reading | UnknownStreamSubState::PushingWrite { .. } => {
+                // 窗口内收到过数据或正处于写入背压等待：按需续期看门狗定时器
+                self.state.read_activity = false;
+                if let Some(dur) = self.state.meta.spec.config.read_timeout {
+                    let next_tid = ids.next_timer();
+                    out.push(Effect::Timer(TimerEffect::Start {
+                        timer_id: next_tid,
+                        duration: dur,
+                        kind: TimerKind::ReadTimeout(self.state.stream_id),
+                    }));
+                    self.state.read_timer = Some(next_tid);
+                }
+            }
+            UnknownStreamSubState::ClosingWriter { .. } => {}
         }
         UnknownLengthNext::Running(self)
     }
 
     /// 外部取消。
-    pub fn cancel(self, ids: &mut IdGen, out: &mut Vec<Effect>) -> TaskFlow<Failing> {
-        if let UnknownStreamSubState::Reading {
-            read_timer: Some(tid),
-        } = self.state.sub
-        {
+    pub fn cancel(mut self, ids: &mut IdGen, out: &mut Vec<Effect>) -> TaskFlow<Failing> {
+        if let Some(tid) = self.state.read_timer.take() {
             out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
         }
         if !matches!(self.state.sub, UnknownStreamSubState::ClosingWriter { .. }) {
@@ -1167,6 +1199,9 @@ impl TaskFlow<RunningUnknownLength> {
     }
 
     fn enter_close_writer(&mut self, pending_err: Option<PureError>, out: &mut Vec<Effect>) {
+        if let Some(tid) = self.state.read_timer.take() {
+            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
+        }
         out.push(Effect::Net(NetEffect::DiscardStream {
             stream_id: self.state.stream_id,
         }));
@@ -1177,6 +1212,9 @@ impl TaskFlow<RunningUnknownLength> {
     }
 
     fn enter_abort_writer(&mut self, err: PureError, out: &mut Vec<Effect>) {
+        if let Some(tid) = self.state.read_timer.take() {
+            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
+        }
         out.push(Effect::Net(NetEffect::DiscardStream {
             stream_id: self.state.stream_id,
         }));
@@ -1426,13 +1464,12 @@ impl TaskFlow<Sniffing> {
                         ));
                     }
 
-                    SniffNext::UpgradedMulti(Self::transition(RunningMulti {
-                        meta: self.state.meta,
-                        file_size: self.state.file_size,
-                        store: self.state.store,
+                    SniffNext::UpgradedMulti(Self::transition(RunningMulti::new(
+                        self.state.meta,
+                        self.state.file_size,
+                        self.state.store,
                         workers,
-                        first_err: None,
-                    }))
+                    )))
                 } else {
                     // 流 1 跑得太快已越过 probe_start：丢弃探测流，在 4KB 向上对齐点 cutoff 切分剩余空间
                     out.push(Effect::Net(NetEffect::DiscardStream {
@@ -1484,13 +1521,12 @@ impl TaskFlow<Sniffing> {
                         ));
                     }
 
-                    SniffNext::UpgradedMulti(Self::transition(RunningMulti {
-                        meta: self.state.meta,
-                        file_size: self.state.file_size,
-                        store: self.state.store,
+                    SniffNext::UpgradedMulti(Self::transition(RunningMulti::new(
+                        self.state.meta,
+                        self.state.file_size,
+                        self.state.store,
                         workers,
-                        first_err: None,
-                    }))
+                    )))
                 }
             }
         }
@@ -1594,6 +1630,9 @@ impl TaskFlow<Sniffing> {
 // ───────────────────────── 阶段 4D：多流并发分段运行态 ─────────────────────────
 
 /// 多流并发分段运行态（嗅探升级或多段空洞恢复后进入）。
+///
+/// 内部维护 O(1) 反向路由索引（`req_id`/`stream_id`/`handle_id`/`timer_id` -> `worker_idx`）
+/// 与 `active_workers` 计数，实现零 `Vec` 重建的原地槽位推进与 O(1) 终态判定。
 #[derive(Debug, Clone)]
 pub struct RunningMulti {
     pub meta: OpenedTaskMeta,
@@ -1601,6 +1640,97 @@ pub struct RunningMulti {
     pub store: TaskRangeStore,
     pub workers: Vec<WorkerMachine>,
     pub first_err: Option<PureError>,
+    active_workers: usize,
+    req_index: HashMap<RequestId, usize>,
+    stream_index: HashMap<StreamId, usize>,
+    handle_index: HashMap<WriteHandleId, usize>,
+    timer_index: HashMap<TimerId, usize>,
+}
+
+impl RunningMulti {
+    /// 构造多流并发运行态并初始化反向事件路由索引与活跃工作者计数。
+    pub fn new(
+        meta: OpenedTaskMeta,
+        file_size: u64,
+        store: TaskRangeStore,
+        workers: Vec<WorkerMachine>,
+    ) -> Self {
+        let cap = workers.len();
+        let mut active_workers = 0usize;
+        let mut req_index = HashMap::with_capacity(cap);
+        let mut stream_index = HashMap::with_capacity(cap);
+        let mut handle_index = HashMap::with_capacity(cap);
+        let mut timer_index = HashMap::with_capacity(cap);
+
+        for (idx, w) in workers.iter().enumerate() {
+            if !w.is_terminal() {
+                active_workers += 1;
+            }
+            let keys = w.route_keys();
+            if let Some(id) = keys.req_id {
+                req_index.insert(id, idx);
+            }
+            if let Some(id) = keys.stream_id {
+                stream_index.insert(id, idx);
+            }
+            if let Some(id) = keys.handle_id {
+                handle_index.insert(id, idx);
+            }
+            if let Some(id) = keys.timer_id {
+                timer_index.insert(id, idx);
+            }
+        }
+
+        Self {
+            meta,
+            file_size,
+            store,
+            workers,
+            first_err: None,
+            active_workers,
+            req_index,
+            stream_index,
+            handle_index,
+            timer_index,
+        }
+    }
+
+    /// 差量同步单个工作者槽位的反向路由索引（键未变化时零 `HashMap` 写入）。
+    #[inline]
+    fn sync_worker_index(&mut self, idx: usize, old: WorkerRouteKeys, new: WorkerRouteKeys) {
+        if old.req_id != new.req_id {
+            if let Some(id) = old.req_id {
+                self.req_index.remove(&id);
+            }
+            if let Some(id) = new.req_id {
+                self.req_index.insert(id, idx);
+            }
+        }
+        if old.stream_id != new.stream_id {
+            if let Some(id) = old.stream_id {
+                self.stream_index.remove(&id);
+            }
+            if let Some(id) = new.stream_id {
+                self.stream_index.insert(id, idx);
+            }
+        }
+        if old.handle_id != new.handle_id {
+            if let Some(id) = old.handle_id {
+                self.handle_index.remove(&id);
+            }
+            if let Some(id) = new.handle_id {
+                self.handle_index.insert(id, idx);
+            }
+        }
+        if old.timer_id != new.timer_id {
+            if let Some(id) = old.timer_id {
+                self.timer_index.remove(&id);
+            }
+            if let Some(id) = new.timer_id {
+                self.timer_index.insert(id, idx);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1618,7 +1748,7 @@ fn start_holes_resume(
     ids: &mut IdGen,
     out: &mut Vec<Effect>,
 ) -> RunningMulti {
-    let holes = meta.strategy.packed.unfinished_ranges.clone();
+    let holes = meta.strategy.packed.unfinished_ranges.as_slice();
     let holes_bytes: u64 = holes.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
     let initial_downloaded = file_size.saturating_sub(holes_bytes);
 
@@ -1719,32 +1849,155 @@ fn start_holes_resume(
         }
     }
 
-    RunningMulti {
-        meta,
-        file_size,
-        store,
-        workers,
-        first_err: None,
-    }
+    RunningMulti::new(meta, file_size, store, workers)
 }
 
 impl TaskFlow<RunningMulti> {
-    /// 将事件路由给匹配的工作者，并检查全体工作者是否均已结束。
-    pub fn route_to_workers(
-        mut self,
-        mut apply: impl FnMut(WorkerMachine, &mut WorkerEnv<'_>, &mut Vec<Effect>) -> (WorkerMachine, bool),
+    /// O(1) 定向路由单跳响应事件。
+    pub fn on_hop_response(
+        self,
+        req_id: RequestId,
+        result: Result<ResponseHeadEvent, PureError>,
         ids: &mut IdGen,
         out: &mut Vec<Effect>,
-    ) -> MultiNext {
-        let mut handled = false;
-        let old_workers = std::mem::take(&mut self.state.workers);
-        let mut next_workers = Vec::with_capacity(old_workers.len());
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.req_index.get(&req_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(
+            idx,
+            |w, env, o| w.on_hop_response(req_id, result, env, o),
+            ids,
+            out,
+        )
+    }
 
-        for w in old_workers {
-            if handled {
-                next_workers.push(w);
-                continue;
-            }
+    /// O(1) 定向路由响应体块事件。
+    pub fn on_stream_chunk(
+        self,
+        stream_id: StreamId,
+        chunk: ChunkMeta,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.stream_index.get(&stream_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(
+            idx,
+            |w, env, o| w.on_stream_chunk(stream_id, chunk, env, o),
+            ids,
+            out,
+        )
+    }
+
+    /// O(1) 定向路由响应体 EOF 事件。
+    pub fn on_stream_eof(
+        self,
+        stream_id: StreamId,
+        has_trailing_bytes: bool,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.stream_index.get(&stream_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(
+            idx,
+            |w, env, o| w.on_stream_eof(stream_id, has_trailing_bytes, env, o),
+            ids,
+            out,
+        )
+    }
+
+    /// O(1) 定向路由响应体错误事件。
+    pub fn on_stream_error(
+        self,
+        stream_id: StreamId,
+        error: PureError,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.stream_index.get(&stream_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(
+            idx,
+            |w, env, o| w.on_stream_error(stream_id, error, env, o),
+            ids,
+            out,
+        )
+    }
+
+    /// O(1) 定向路由写入块接收确认事件。
+    pub fn on_chunk_accepted(
+        self,
+        handle_id: WriteHandleId,
+        chunk_id: ChunkId,
+        result: Result<(), PureIoError>,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.handle_index.get(&handle_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(
+            idx,
+            |w, env, o| w.on_chunk_accepted(handle_id, chunk_id, result, env, o),
+            ids,
+            out,
+        )
+    }
+
+    /// O(1) 定向路由写入句柄关闭事件。
+    pub fn on_handle_closed(
+        self,
+        handle_id: WriteHandleId,
+        result: Result<(), PureIoError>,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.handle_index.get(&handle_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(
+            idx,
+            |w, env, o| w.on_handle_closed(handle_id, result, env, o),
+            ids,
+            out,
+        )
+    }
+
+    /// O(1) 定向路由定时器触发事件。
+    pub fn on_timer_fired(
+        self,
+        timer_id: TimerId,
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let Some(&idx) = self.state.timer_index.get(&timer_id) else {
+            return (MultiNext::Running(self), false);
+        };
+        self.step_worker_at(idx, |w, env, o| w.on_timer_fired(timer_id, env, o), ids, out)
+    }
+
+    /// 原地推进指定下标的工作者槽位（零 `Vec` 分配、差量索引同步、O(1) 终态计数）。
+    fn step_worker_at(
+        mut self,
+        idx: usize,
+        apply: impl FnOnce(WorkerMachine, &mut WorkerEnv<'_>, &mut Vec<Effect>) -> (WorkerMachine, bool),
+        ids: &mut IdGen,
+        out: &mut Vec<Effect>,
+    ) -> (MultiNext, bool) {
+        let old_keys = self.state.workers[idx].route_keys();
+        let was_active = !self.state.workers[idx].is_terminal();
+
+        // 原地替换出当前槽位（WorkerMachine::Done 为零堆分配占位）
+        let worker = std::mem::replace(
+            &mut self.state.workers[idx],
+            WorkerMachine::Done(WorkerId(usize::MAX)),
+        );
+        let (updated, did_handle) = {
             let mut env = WorkerEnv {
                 config: &self.state.meta.spec.config,
                 strategy: &self.state.meta.strategy,
@@ -1752,21 +2005,27 @@ impl TaskFlow<RunningMulti> {
                 store: &mut self.state.store,
                 ids,
             };
-            let (updated, did_handle) = apply(w, &mut env, out);
-            if did_handle {
-                handled = true;
-                if let Some(err) = updated.failed_error().cloned() {
-                    self.state.store.aborted = true;
-                    if self.state.first_err.is_none() {
-                        self.state.first_err = Some(err);
-                    }
-                }
-            }
-            next_workers.push(updated);
-        }
-        self.state.workers = next_workers;
+            apply(worker, &mut env, out)
+        };
 
-        if self.state.workers.iter().all(WorkerMachine::is_terminal) {
+        let new_keys = updated.route_keys();
+        let is_active = !updated.is_terminal();
+        if did_handle && let Some(err) = updated.failed_error().cloned() {
+            self.state.store.aborted = true;
+            if self.state.first_err.is_none() {
+                self.state.first_err = Some(err);
+            }
+        }
+        self.state.workers[idx] = updated;
+        self.state.sync_worker_index(idx, old_keys, new_keys);
+
+        if was_active && !is_active {
+            self.state.active_workers = self.state.active_workers.saturating_sub(1);
+        } else if !was_active && is_active {
+            self.state.active_workers += 1;
+        }
+
+        if self.state.active_workers == 0 {
             if let Some(err) = self.state.first_err.take() {
                 let cp = build_failure_checkpoint(
                     self.state.meta.strategy.snapshot(),
@@ -1778,19 +2037,24 @@ impl TaskFlow<RunningMulti> {
                     matches!(err, PureError::Io(_)),
                 );
                 let failing = start_failing(self.state.meta, err, cp, ids, out);
-                return MultiNext::Failing(Self::transition(failing));
+                return (MultiNext::Failing(Self::transition(failing)), did_handle);
             }
             let mode = self.state.store.mode;
             let fin = start_finalizing(self.state.meta, self.state.file_size, mode, false, ids, out);
-            return MultiNext::Finalizing(Self::transition(fin));
+            return (MultiNext::Finalizing(Self::transition(fin)), did_handle);
         }
 
-        MultiNext::Running(self)
+        (MultiNext::Running(self), did_handle)
     }
 
     /// 外部取消。
     pub fn cancel(mut self, ids: &mut IdGen, out: &mut Vec<Effect>) -> TaskFlow<Failing> {
         self.state.store.aborted = true;
+        self.state.req_index.clear();
+        self.state.stream_index.clear();
+        self.state.handle_index.clear();
+        self.state.timer_index.clear();
+        self.state.active_workers = 0;
         let workers = std::mem::take(&mut self.state.workers);
         for w in workers {
             let _ = w.cancel(&mut self.state.store, out);

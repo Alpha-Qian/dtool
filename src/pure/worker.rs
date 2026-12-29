@@ -75,8 +75,15 @@ impl TaskRangeStore {
     }
 
     /// 累加进度并生成实时进度快照。
+    #[inline]
     pub fn advance_progress(&mut self, delta: u64) -> DownloadProgress {
         self.downloaded_bytes = self.downloaded_bytes.saturating_add(delta);
+        self.progress()
+    }
+
+    /// 零副作用查询当前下载进度快照（供外部按时间/字节节流拉取）。
+    #[inline]
+    pub const fn progress(&self) -> DownloadProgress {
         DownloadProgress {
             downloaded_bytes: self.downloaded_bytes,
             total_bytes: self.total_bytes,
@@ -143,6 +150,10 @@ pub struct ActiveStreamCtx {
     pub committed_bytes: u64,
     pub advanced_bytes: u64,
     pub has_trailing_bytes: bool,
+    /// 看门狗读超时定时器（流期间单次启动、仅在窗口到期时按需续期，避免每块 Cancel+Start）
+    pub read_timer: Option<TimerId>,
+    /// 当前读超时窗口内是否收到过有效数据块
+    pub read_activity: bool,
 }
 
 impl ActiveStreamCtx {
@@ -157,11 +168,19 @@ impl ActiveStreamCtx {
     }
 }
 
+/// 工作者当前等待路由的外部事件关联键快照（供 `RunningMulti` 零拷贝差量维护 O(1) 反向索引）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkerRouteKeys {
+    pub req_id: Option<RequestId>,
+    pub stream_id: Option<StreamId>,
+    pub handle_id: Option<WriteHandleId>,
+    pub timer_id: Option<TimerId>,
+}
+
 /// 工作者类型状态：正在等待下一块响应体数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadingState {
     pub ctx: ActiveStreamCtx,
-    pub read_timer: Option<TimerId>,
 }
 
 /// 工作者类型状态：已将块推入集中写入句柄，等待背压解除/接收确认。
@@ -332,13 +351,51 @@ impl WorkerMachine {
         }
     }
 
+    /// 提取当前状态关联的事件路由键（用于在 `RunningMulti` 中 O(1) 定向派发事件）。
+    #[inline]
+    pub fn route_keys(&self) -> WorkerRouteKeys {
+        match self {
+            Self::Reading(w) => WorkerRouteKeys {
+                req_id: None,
+                stream_id: Some(w.state.ctx.stream_id),
+                handle_id: Some(w.state.ctx.handle_id),
+                timer_id: w.state.ctx.read_timer,
+            },
+            Self::PushingWrite(w) => WorkerRouteKeys {
+                req_id: None,
+                stream_id: Some(w.state.ctx.stream_id),
+                handle_id: Some(w.state.ctx.handle_id),
+                timer_id: w.state.ctx.read_timer,
+            },
+            Self::ClosingWriter(w) => WorkerRouteKeys {
+                req_id: None,
+                stream_id: None,
+                handle_id: Some(w.state.handle_id),
+                timer_id: None,
+            },
+            Self::Backoff(w) => WorkerRouteKeys {
+                req_id: None,
+                stream_id: None,
+                handle_id: None,
+                timer_id: Some(w.state.timer_id),
+            },
+            Self::Dialing(w) => WorkerRouteKeys {
+                req_id: Some(w.state.redirect.active_req()),
+                stream_id: None,
+                handle_id: None,
+                timer_id: w.state.redirect.timeout_timer(),
+            },
+            Self::Done(_) | Self::Failed(_, _) => WorkerRouteKeys::default(),
+        }
+    }
+
     /// 取消当前工作者持有的所有在途请求、流、定时器，并中止开放写入句柄。
     pub fn cancel(self, store: &mut TaskRangeStore, out: &mut Vec<Effect>) -> Self {
         let wid = self.worker_id();
         match self {
             Self::Reading(mut w) => {
                 store.active_connections = store.active_connections.saturating_sub(1);
-                if let Some(tid) = w.state.read_timer.take() {
+                if let Some(tid) = w.state.ctx.read_timer.take() {
                     out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
                 }
                 out.push(Effect::Net(NetEffect::DiscardStream {
@@ -355,8 +412,11 @@ impl WorkerMachine {
                 }));
                 Self::Done(wid)
             }
-            Self::PushingWrite(w) => {
+            Self::PushingWrite(mut w) => {
                 store.active_connections = store.active_connections.saturating_sub(1);
+                if let Some(tid) = w.state.ctx.read_timer.take() {
+                    out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
+                }
                 out.push(Effect::Net(NetEffect::DiscardStream {
                     stream_id: w.state.ctx.stream_id,
                 }));
@@ -500,9 +560,8 @@ impl WorkerMachine {
             return (Self::Reading(w), false);
         }
 
-        if let Some(tid) = w.state.read_timer.take() {
-            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-        }
+        // 标记当前读超时窗口存在活跃数据，复用看门狗定时器而不在每块 Cancel+Start
+        w.state.ctx.read_activity = true;
 
         w.state.ctx.wire_body_bytes = w
             .state
@@ -557,9 +616,6 @@ impl WorkerMachine {
         if w.state.ctx.stream_id != stream_id {
             return (Self::Reading(w), false);
         }
-        if let Some(tid) = w.state.read_timer.take() {
-            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
-        }
         w.state.ctx.has_trailing_bytes |= has_trailing_bytes;
 
         let cur_rem = env.store.ranges.remaining(w.state.ctx.range_key);
@@ -583,14 +639,11 @@ impl WorkerMachine {
         env: &mut WorkerEnv<'_>,
         out: &mut Vec<Effect>,
     ) -> (Self, bool) {
-        let Self::Reading(mut w) = self else {
+        let Self::Reading(w) = self else {
             return (self, false);
         };
         if w.state.ctx.stream_id != stream_id {
             return (Self::Reading(w), false);
-        }
-        if let Some(tid) = w.state.read_timer.take() {
-            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
         }
         let next =
             Self::enter_closing_writer(w.worker_id, w.state.ctx, Some(error), env.store, out);
@@ -622,8 +675,7 @@ impl WorkerMachine {
                         .first_align_remain
                         .saturating_sub(w.state.accepted as usize);
                 }
-                let snap = env.store.advance_progress(w.state.accepted);
-                out.push(Effect::Hook(HookEffect::ReportProgress(snap)));
+                env.store.advance_progress(w.state.accepted);
 
                 let remain = env.store.ranges.remaining(ctx.range_key);
                 if w.state.range_finished || env.store.aborted || remain == 0 {
@@ -701,7 +753,7 @@ impl WorkerMachine {
         (next, true)
     }
 
-    /// 尝试消费定时器触发事件（读超时、建连超时或指数退避）。
+    /// 尝试消费定时器触发事件（看门狗读超时、建连超时或指数退避）。
     pub fn on_timer_fired(
         self,
         timer_id: TimerId,
@@ -709,18 +761,48 @@ impl WorkerMachine {
         out: &mut Vec<Effect>,
     ) -> (Self, bool) {
         match self {
-            Self::Reading(mut w) if w.state.read_timer == Some(timer_id) => {
-                w.state.read_timer = None;
-                let next = Self::enter_closing_writer(
-                    w.worker_id,
-                    w.state.ctx,
-                    Some(PureError::Timeout {
-                        stage: "响应体读取",
-                    }),
-                    env.store,
-                    out,
-                );
-                (next, true)
+            Self::Reading(mut w) if w.state.ctx.read_timer == Some(timer_id) => {
+                w.state.ctx.read_timer = None;
+                if w.state.ctx.read_activity {
+                    // 窗口内收到过数据：按需续期看门狗定时器，不判定超时
+                    w.state.ctx.read_activity = false;
+                    if let Some(dur) = env.config.read_timeout {
+                        let next_tid = env.ids.next_timer();
+                        out.push(Effect::Timer(TimerEffect::Start {
+                            timer_id: next_tid,
+                            duration: dur,
+                            kind: TimerKind::ReadTimeout(w.state.ctx.stream_id),
+                        }));
+                        w.state.ctx.read_timer = Some(next_tid);
+                    }
+                    (Self::Reading(w), true)
+                } else {
+                    let next = Self::enter_closing_writer(
+                        w.worker_id,
+                        w.state.ctx,
+                        Some(PureError::Timeout {
+                            stage: "响应体读取",
+                        }),
+                        env.store,
+                        out,
+                    );
+                    (next, true)
+                }
+            }
+            Self::PushingWrite(mut w) if w.state.ctx.read_timer == Some(timer_id) => {
+                // 等待集中写入背压解除期间不属于网络读停滞，续期看门狗定时器
+                w.state.ctx.read_timer = None;
+                w.state.ctx.read_activity = false;
+                if let Some(dur) = env.config.read_timeout {
+                    let next_tid = env.ids.next_timer();
+                    out.push(Effect::Timer(TimerEffect::Start {
+                        timer_id: next_tid,
+                        duration: dur,
+                        kind: TimerKind::ReadTimeout(w.state.ctx.stream_id),
+                    }));
+                    w.state.ctx.read_timer = Some(next_tid);
+                }
+                (Self::PushingWrite(w), true)
             }
             Self::Backoff(w) if w.state.timer_id == timer_id => {
                 let next = Self::begin_dial_attempt(
@@ -790,6 +872,8 @@ impl WorkerMachine {
             committed_bytes: 0,
             advanced_bytes: 0,
             has_trailing_bytes: false,
+            read_timer: None,
+            read_activity: false,
         };
 
         let remain = env.store.ranges.remaining(range_key);
@@ -802,7 +886,7 @@ impl WorkerMachine {
 
     fn issue_next_read(
         worker_id: WorkerId,
-        ctx: ActiveStreamCtx,
+        mut ctx: ActiveStreamCtx,
         remain: u64,
         env: &mut WorkerEnv<'_>,
         out: &mut Vec<Effect>,
@@ -823,26 +907,32 @@ impl WorkerMachine {
             mode: StreamReadMode::FixedRange,
         }));
 
-        let read_timer = env.config.read_timeout.map(|dur| {
+        if ctx.read_timer.is_none()
+            && let Some(dur) = env.config.read_timeout
+        {
             let tid = env.ids.next_timer();
             out.push(Effect::Timer(TimerEffect::Start {
                 timer_id: tid,
                 duration: dur,
                 kind: TimerKind::ReadTimeout(ctx.stream_id),
             }));
-            tid
-        });
+            ctx.read_timer = Some(tid);
+            ctx.read_activity = false;
+        }
 
-        Self::Reading(WorkerFlow::new(worker_id, ReadingState { ctx, read_timer }))
+        Self::Reading(WorkerFlow::new(worker_id, ReadingState { ctx }))
     }
 
     fn enter_closing_writer(
         worker_id: WorkerId,
-        ctx: ActiveStreamCtx,
+        mut ctx: ActiveStreamCtx,
         pending_err: Option<PureError>,
         store: &mut TaskRangeStore,
         out: &mut Vec<Effect>,
     ) -> Self {
+        if let Some(tid) = ctx.read_timer.take() {
+            out.push(Effect::Timer(TimerEffect::Cancel { timer_id: tid }));
+        }
         store.active_connections = store.active_connections.saturating_sub(1);
         let h1_keep_alive_stream = if ctx.can_reuse_h1_keep_alive(pending_err.is_none()) {
             Some(ctx.stream_id)

@@ -2,13 +2,14 @@
 //!
 //! 将 [`TaskFlow<S>`] 的全部编译期类型状态收敛为单一可步进状态机：
 //! - 通过 [`DownloadEngine::new`] 创建任务；
-//! - 调用 [`DownloadEngine::start`] 校验并生成首批 [`Effect`]；
-//! - 在外部运行时主循环中不断消费 [`DownloadEngine::poll_effect`] / [`DownloadEngine::drain_effects`]，
-//!   并将执行结果通过 [`DownloadEngine::handle_event`] 喂回引擎；
+//! - 调用 [`DownloadEngine::start_into`]（推荐，复用外部 `Vec<Effect>` 零分配）或 [`DownloadEngine::start`]
+//!   校验并生成首批 [`Effect`]；
+//! - 在外部运行时主循环中将执行结果通过 [`DownloadEngine::handle_event_into`] / [`DownloadEngine::handle_event`]
+//!   喂回引擎并消费本步产生的副作用（单一消费通道，零 `clone()`、零重复排队）；
+//! - 外部可按需通过 [`DownloadEngine::progress`] 按时间或字节节流拉取进度快照；
 //! - 到达终态后通过 [`DownloadEngine::into_outcome`] 零拷贝提取 `Result<DownloadReport, PureTaskFailure>`。
 
-use std::collections::VecDeque;
-
+use crate::download::interface::DownloadProgress;
 use crate::download::result::DownloadReport;
 use crate::pure::config::{OutputTarget, PureDownloadConfig};
 use crate::pure::effect::{
@@ -63,7 +64,6 @@ enum PhaseState {
 pub struct DownloadEngine {
     phase: PhaseState,
     ids: IdGen,
-    outbox: VecDeque<Effect>,
 }
 
 impl DownloadEngine {
@@ -76,7 +76,6 @@ impl DownloadEngine {
         Self {
             phase: PhaseState::Unvalidated(TaskFlow::create(config, packed, output)),
             ids: IdGen::new(),
-            outbox: VecDeque::new(),
         }
     }
 
@@ -105,30 +104,40 @@ impl DownloadEngine {
         matches!(self.phase, PhaseState::Completed(_) | PhaseState::Failed(_))
     }
 
-    /// 待外部运行时执行的排队效应数量。
+    /// 零副作用查询当前下载进度快照（供外部按时间/字节节流拉取，避免每块发射 `ReportProgress` 效应）。
     #[inline]
-    pub fn pending_effects(&self) -> usize {
-        self.outbox.len()
+    pub fn progress(&self) -> Option<DownloadProgress> {
+        match &self.phase {
+            PhaseState::RunningUnknownLength(s) => Some(s.state.progress()),
+            PhaseState::RunningSingle(s) => Some(s.state.store.progress()),
+            PhaseState::Sniffing(s) => Some(s.state.store.progress()),
+            PhaseState::RunningMulti(s) => Some(s.state.store.progress()),
+            PhaseState::Finalizing(s) => Some(DownloadProgress {
+                downloaded_bytes: s.state.total_bytes,
+                total_bytes: Some(s.state.total_bytes),
+                active_connections: 0,
+            }),
+            PhaseState::Completed(s) => Some(DownloadProgress {
+                downloaded_bytes: s.state.report.total_bytes,
+                total_bytes: Some(s.state.report.total_bytes),
+                active_connections: 0,
+            }),
+            PhaseState::Unvalidated(_)
+            | PhaseState::LocalFileCheck(_)
+            | PhaseState::Handshaking(_)
+            | PhaseState::PreparingFile(_)
+            | PhaseState::Failing(_)
+            | PhaseState::Failed(_)
+            | PhaseState::Transitioning => None,
+        }
     }
 
-    /// 取出队列中下一条待执行的副作用。
-    #[inline]
-    pub fn poll_effect(&mut self) -> Option<Effect> {
-        self.outbox.pop_front()
-    }
-
-    /// 一次性取出当前积压的全部副作用。
-    pub fn drain_effects(&mut self) -> Vec<Effect> {
-        self.outbox.drain(..).collect()
-    }
-
-    /// 启动下载引擎（仅在 `Unvalidated` 态有效），返回首批生成的副作用。
-    pub fn start(&mut self) -> Vec<Effect> {
-        let mut emitted = Vec::new();
+    /// 启动下载引擎（仅在 `Unvalidated` 态有效），将首批生成的副作用追加到调用方复用的 `out` 中。
+    pub fn start_into(&mut self, out: &mut Vec<Effect>) {
         let current = std::mem::replace(&mut self.phase, PhaseState::Transitioning);
         self.phase = match current {
             PhaseState::Unvalidated(flow) => match flow.validate() {
-                Ok(validated) => match validated.begin(&mut self.ids, &mut emitted) {
+                Ok(validated) => match validated.begin(&mut self.ids, out) {
                     ValidatedNext::LocalCheck(s) => PhaseState::LocalFileCheck(s),
                     ValidatedNext::Handshaking(s) => PhaseState::Handshaking(s),
                 },
@@ -138,16 +147,25 @@ impl DownloadEngine {
             },
             other => other,
         };
-        self.outbox.extend(emitted.iter().cloned());
+    }
+
+    /// 启动下载引擎的便捷版本：分配单个 `Vec<Effect>` 返回（零重复克隆）。
+    pub fn start(&mut self) -> Vec<Effect> {
+        let mut emitted = Vec::new();
+        self.start_into(&mut emitted);
         emitted
     }
 
-    /// 向引擎喂入一条外部完成事件，同步推进状态机并返回本步新产生的副作用（同时追加进 `outbox`）。
+    /// 向引擎喂入一条外部完成事件，同步推进状态机并将本步新产生的副作用追加到 `out` 中（推荐热路径）。
+    pub fn handle_event_into(&mut self, event: Event, out: &mut Vec<Effect>) {
+        let current = std::mem::replace(&mut self.phase, PhaseState::Transitioning);
+        self.phase = self.advance(current, event, out);
+    }
+
+    /// 向引擎喂入一条外部完成事件的便捷版本：分配单个 `Vec<Effect>` 返回（零重复克隆）。
     pub fn handle_event(&mut self, event: Event) -> Vec<Effect> {
         let mut emitted = Vec::new();
-        let current = std::mem::replace(&mut self.phase, PhaseState::Transitioning);
-        self.phase = self.advance(current, event, &mut emitted);
-        self.outbox.extend(emitted.iter().cloned());
+        self.handle_event_into(event, &mut emitted);
         emitted
     }
 
@@ -251,7 +269,7 @@ impl DownloadEngine {
                             && *stream_id == s.state.stream_id
                             && matches!(
                                 s.state.sub,
-                                crate::pure::task_flow::UnknownStreamSubState::Reading { .. }
+                                crate::pure::task_flow::UnknownStreamSubState::Reading
                             )
                         {
                             consumed = true;
@@ -278,7 +296,7 @@ impl DownloadEngine {
                     }
                     Event::Timer(TimerEvent::Fired { timer_id }) => {
                         consumed = true;
-                        s.on_timer_fired(timer_id, out)
+                        s.on_timer_fired(timer_id, &mut self.ids, out)
                     }
                     Event::Fs(_) | Event::Cancel => UnknownLengthNext::Running(s),
                 };
@@ -404,108 +422,34 @@ impl DownloadEngine {
                 }
             }
             PhaseState::RunningMulti(s) => {
-                let next = match event {
+                let (next, did) = match event {
                     Event::Net(NetEvent::HopResponse { req_id, result }) => {
-                        let mut res_opt = Some(result);
-                        s.route_to_workers(
-                            |w, env, o| {
-                                if let crate::pure::worker::WorkerMachine::Dialing(ref d) = w
-                                    && d.state.redirect.active_req() == req_id
-                                {
-                                    let r = res_opt.take().expect("唯一匹配 req_id");
-                                    let (nw, did) = w.on_hop_response(req_id, r, env, o);
-                                    consumed = did;
-                                    (nw, did)
-                                } else {
-                                    (w, false)
-                                }
-                            },
-                            &mut self.ids,
-                            out,
-                        )
+                        s.on_hop_response(req_id, result, &mut self.ids, out)
                     }
-                    Event::Net(NetEvent::StreamChunk { stream_id, chunk }) => s.route_to_workers(
-                        |w, env, o| {
-                            let (nw, did) = w.on_stream_chunk(stream_id, chunk, env, o);
-                            if did {
-                                consumed = true;
-                            }
-                            (nw, did)
-                        },
-                        &mut self.ids,
-                        out,
-                    ),
+                    Event::Net(NetEvent::StreamChunk { stream_id, chunk }) => {
+                        s.on_stream_chunk(stream_id, chunk, &mut self.ids, out)
+                    }
                     Event::Net(NetEvent::StreamEof {
                         stream_id,
                         has_trailing_bytes,
-                    }) => s.route_to_workers(
-                        |w, env, o| w.on_stream_eof(stream_id, has_trailing_bytes, env, o),
-                        &mut self.ids,
-                        out,
-                    ),
+                    }) => s.on_stream_eof(stream_id, has_trailing_bytes, &mut self.ids, out),
                     Event::Net(NetEvent::StreamError { stream_id, error }) => {
-                        let mut err_opt = Some(error);
-                        s.route_to_workers(
-                            |w, env, o| {
-                                if let crate::pure::worker::WorkerMachine::Reading(ref r) = w
-                                    && r.state.ctx.stream_id == stream_id
-                                {
-                                    let e = err_opt.take().expect("唯一匹配 stream_id");
-                                    w.on_stream_error(stream_id, e, env, o)
-                                } else {
-                                    (w, false)
-                                }
-                            },
-                            &mut self.ids,
-                            out,
-                        )
+                        s.on_stream_error(stream_id, error, &mut self.ids, out)
                     }
                     Event::Write(WriteEvent::ChunkAccepted {
                         handle_id,
                         chunk_id,
                         result,
-                    }) => {
-                        let mut res_opt = Some(result);
-                        s.route_to_workers(
-                            |w, env, o| {
-                                if let crate::pure::worker::WorkerMachine::PushingWrite(ref p) = w
-                                    && p.state.ctx.handle_id == handle_id
-                                    && p.state.pending_chunk == chunk_id
-                                {
-                                    let r = res_opt.take().expect("唯一匹配 handle_id");
-                                    w.on_chunk_accepted(handle_id, chunk_id, r, env, o)
-                                } else {
-                                    (w, false)
-                                }
-                            },
-                            &mut self.ids,
-                            out,
-                        )
-                    }
+                    }) => s.on_chunk_accepted(handle_id, chunk_id, result, &mut self.ids, out),
                     Event::Write(WriteEvent::HandleClosed { handle_id, result }) => {
-                        let mut res_opt = Some(result);
-                        s.route_to_workers(
-                            |w, env, o| {
-                                if let crate::pure::worker::WorkerMachine::ClosingWriter(ref c) = w
-                                    && c.state.handle_id == handle_id
-                                {
-                                    let r = res_opt.take().expect("唯一匹配 handle_id");
-                                    w.on_handle_closed(handle_id, r, env, o)
-                                } else {
-                                    (w, false)
-                                }
-                            },
-                            &mut self.ids,
-                            out,
-                        )
+                        s.on_handle_closed(handle_id, result, &mut self.ids, out)
                     }
-                    Event::Timer(TimerEvent::Fired { timer_id }) => s.route_to_workers(
-                        |w, env, o| w.on_timer_fired(timer_id, env, o),
-                        &mut self.ids,
-                        out,
-                    ),
-                    Event::Fs(_) | Event::Cancel => MultiNext::Running(s),
+                    Event::Timer(TimerEvent::Fired { timer_id }) => {
+                        s.on_timer_fired(timer_id, &mut self.ids, out)
+                    }
+                    Event::Fs(_) | Event::Cancel => (MultiNext::Running(s), false),
                 };
+                consumed = did;
                 match next {
                     MultiNext::Running(m) => PhaseState::RunningMulti(m),
                     MultiNext::Finalizing(f) => PhaseState::Finalizing(f),

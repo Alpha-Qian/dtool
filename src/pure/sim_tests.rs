@@ -73,6 +73,8 @@ struct SimRuntime {
     cancelled_requests: Vec<RequestId>,
     stored_cookies: Vec<(Uri, Vec<Vec<u8>>)>,
     active_timers: HashMap<TimerId, TimerKind>,
+    read_timer_starts: usize,
+    read_timer_cancels: usize,
     fs_trace: Vec<&'static str>,
     sessions_shutdown: bool,
     /// 延迟响应队列（用于精确控制嗅探与流 1 竞争顺序）
@@ -108,6 +110,8 @@ impl SimRuntime {
             cancelled_requests: Vec::new(),
             stored_cookies: Vec::new(),
             active_timers: HashMap::new(),
+            read_timer_starts: 0,
+            read_timer_cancels: 0,
             fs_trace: Vec::new(),
             sessions_shutdown: false,
             hold_requests_after_first: false,
@@ -358,6 +362,9 @@ impl SimRuntime {
                 TimerEffect::Start {
                     timer_id, kind, ..
                 } => {
+                    if matches!(kind, TimerKind::ReadTimeout(_)) {
+                        self.read_timer_starts += 1;
+                    }
                     self.active_timers.insert(timer_id, kind);
                     if matches!(kind, TimerKind::RetryBackoff(_)) {
                         // 确定性仿真中立即推进重试退避定时器
@@ -366,7 +373,11 @@ impl SimRuntime {
                     }
                 }
                 TimerEffect::Cancel { timer_id } => {
-                    self.active_timers.remove(&timer_id);
+                    if let Some(kind) = self.active_timers.remove(&timer_id)
+                        && matches!(kind, TimerKind::ReadTimeout(_))
+                    {
+                        self.read_timer_cancels += 1;
+                    }
                 }
             },
             Effect::Hook(h_eff) => match h_eff {
@@ -443,13 +454,14 @@ impl SimRuntime {
                     };
                     let mut next_out = Vec::new();
                     self.writer
-                        .on_batch_completed(batch_id, batch_res, &mut next_out);
+                        .on_batch_completed(batch_id, chunks, batch_res, &mut next_out);
                     queue.extend(next_out);
                 }
-                WriterEffect::RecycleChunks(ids) => {
-                    for id in ids {
-                        self.chunks.remove(&id);
+                WriterEffect::RecycleChunks(chunks) => {
+                    for c in &chunks {
+                        self.chunks.remove(&c.id);
                     }
+                    self.writer.return_chunk_vec(chunks);
                 }
                 WriterEffect::WakeBackpressured(hids) => {
                     for hid in hids {
@@ -479,10 +491,11 @@ impl SimRuntime {
         engine: &mut DownloadEngine,
     ) -> Result<DownloadReport, PureTaskFailure> {
         let mut events = VecDeque::new();
-        for eff in engine.start() {
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
             self.execute_effect(eff, &mut events);
         }
-        let _ = engine.drain_effects();
 
         let mut steps = 0usize;
         while !engine.is_terminal() {
@@ -494,9 +507,8 @@ impl SimRuntime {
                     engine.phase()
                 );
             };
-            let emitted = engine.handle_event(ev);
-            let _ = engine.drain_effects();
-            for eff in emitted {
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
                 self.execute_effect(eff, &mut events);
             }
         }
@@ -506,6 +518,7 @@ impl SimRuntime {
         assert!(self.open_files.is_empty(), "终态不得残留未关闭文件句柄");
         assert!(self.chunks.is_empty(), "终态不得泄漏零拷贝缓冲块");
         assert_eq!(self.writer.total_buffered(), 0, "终态集中写入缓冲区应清空");
+        assert_eq!(self.writer.backpressured_count(), 0, "终态背压计数应归零");
         assert!(self.active_timers.is_empty(), "终态不得残留未取消定时器");
 
         let cloned = engine.clone();
@@ -687,6 +700,23 @@ fn sim_sniff_multi_segment_with_part_file_backpressure_and_direct_io_fallback() 
     assert_eq!(tail, &["sync", "close", "rename"]);
     // 校验 H1 分段流在精确读满且非 close 时正确归还 Keep-Alive 池
     assert!(!sim.returned_idle_h1.is_empty());
+    // 校验看门狗读超时：每流仅 1 次 Start + 1 次 Cancel，而非每块（100KB / 4KB = 25 次）
+    assert!(
+        sim.read_timer_starts <= 6 && sim.read_timer_starts == sim.read_timer_cancels,
+        "看门狗读定时器不应每块重启，starts={}, cancels={}",
+        sim.read_timer_starts,
+        sim.read_timer_cancels
+    );
+    // 校验拉取式进度：热路径不每块发射 ReportProgress，而 engine.progress() 精确反映完成进度
+    assert!(sim.progress_log.is_empty());
+    assert_eq!(
+        engine.progress(),
+        Some(DownloadProgress {
+            downloaded_bytes: payload.len() as u64,
+            total_bytes: Some(payload.len() as u64),
+            active_connections: 0,
+        })
+    );
 }
 
 #[test]
@@ -733,16 +763,17 @@ fn sim_sniff_stream0_outruns_probe_start_and_uses_post_sniff_cutoff() {
     sim.hold_requests_after_first = true;
 
     let mut events = VecDeque::new();
-    for eff in engine.start() {
+    let mut effects = Vec::new();
+    engine.start_into(&mut effects);
+    for eff in effects.drain(..) {
         sim.execute_effect(eff, &mut events);
     }
-    let _ = engine.drain_effects();
 
     let mut released_probe = false;
     while !engine.is_terminal() {
         if !released_probe
             && engine.phase() == EnginePhase::Sniffing
-            && sim.progress_log.last().is_some_and(|p| p.downloaded_bytes >= 24_576)
+            && engine.progress().is_some_and(|p| p.downloaded_bytes >= 24_576)
         {
             sim.hold_requests_after_first = false;
             while let Some((rid, req)) = sim.held_requests.pop_front() {
@@ -751,9 +782,8 @@ fn sim_sniff_stream0_outruns_probe_start_and_uses_post_sniff_cutoff() {
             released_probe = true;
         }
         let ev = events.pop_front().expect("event");
-        let emitted = engine.handle_event(ev);
-        let _ = engine.drain_effects();
-        for eff in emitted {
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
             sim.execute_effect(eff, &mut events);
         }
     }
@@ -1144,26 +1174,25 @@ fn sim_external_cancel_before_and_after_init() {
             standard_range_handler(payload, "\"c2\"", HttpVersion::Http2, 4096, true),
         );
         let mut events = VecDeque::new();
-        for eff in engine.start() {
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
             sim.execute_effect(eff, &mut events);
         }
-        let _ = engine.drain_effects();
 
         let mut cancelled = false;
         while !engine.is_terminal() {
             if !cancelled && matches!(engine.phase(), EnginePhase::Sniffing | EnginePhase::RunningMulti) {
                 cancelled = true;
-                let emitted = engine.handle_event(Event::Cancel);
-                let _ = engine.drain_effects();
-                for eff in emitted {
+                engine.handle_event_into(Event::Cancel, &mut effects);
+                for eff in effects.drain(..) {
                     sim.execute_effect(eff, &mut events);
                 }
                 continue;
             }
             let ev = events.pop_front().expect("event");
-            let emitted = engine.handle_event(ev);
-            let _ = engine.drain_effects();
-            for eff in emitted {
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
                 sim.execute_effect(eff, &mut events);
             }
         }
@@ -1178,5 +1207,181 @@ fn sim_external_cancel_before_and_after_init() {
         let cp = fail.checkpoint().unwrap();
         let covered: HashSet<u64> = cp.unfinished_ranges.iter().map(|&(s, _)| s).collect();
         assert!(cp.downloaded_offset < 65_536 || !covered.is_empty());
+    }
+}
+
+#[test]
+fn sim_watchdog_read_timer_rearms_on_activity_and_times_out_when_stalled() {
+    // 1. 定长单流：收到首块后看门狗到期 -> 按需续期不报错；随后无新块再次到期 -> 判定读超时
+    {
+        let payload = make_payload(16_384);
+        let cfg = PureDownloadConfig {
+            max_connections: 1,
+            buffer_size: 4096,
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(
+            cfg,
+            PackedTaskMeta::new("https://example.test/wd_fixed.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/wd_fixed.bin")),
+        );
+        let mut sim = SimRuntime::new(
+            8192,
+            65536,
+            standard_range_handler(payload, "\"wd1\"", HttpVersion::Http2, 4096, true),
+        );
+        let mut events = VecDeque::new();
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+
+        // 推进直到首个 4KB 块被接收确认，且已发出第 2 次 ReadChunk
+        while engine.progress().is_none_or(|p| p.downloaded_bytes < 4096) {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert_eq!(sim.read_timer_starts, 1, "首块期间不应重建读超时定时器");
+        assert_eq!(sim.read_timer_cancels, 0);
+
+        // 扣留后续网络读事件，触发第 1 次看门狗到期：因窗口内有活跃数据，应续期而不超时
+        events.clear();
+        let first_tid = *sim
+            .active_timers
+            .iter()
+            .find(|(_, k)| matches!(k, TimerKind::ReadTimeout(_)))
+            .map(|(id, _)| id)
+            .expect("应存在活跃读超时定时器");
+        sim.active_timers.remove(&first_tid);
+        engine.handle_event_into(Event::Timer(TimerEvent::Fired { timer_id: first_tid }), &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+        assert_eq!(engine.phase(), EnginePhase::RunningSingle);
+        assert_eq!(sim.read_timer_starts, 2, "有活跃数据时看门狗应按需续期一次");
+
+        // 再次无新数据触发第 2 次看门狗到期 -> 真正超时失败并完整清理
+        let second_tid = *sim
+            .active_timers
+            .iter()
+            .find(|(_, k)| matches!(k, TimerKind::ReadTimeout(_)))
+            .map(|(id, _)| id)
+            .expect("应存在续期后的读超时定时器");
+        sim.active_timers.remove(&second_tid);
+        events.push_back(Event::Timer(TimerEvent::Fired {
+            timer_id: second_tid,
+        }));
+        while !engine.is_terminal() {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert!(sim.active_timers.is_empty());
+        assert!(sim.open_files.is_empty());
+        let fail = engine.into_outcome().unwrap().unwrap_err();
+        assert_eq!(
+            fail.pure_error(),
+            &PureError::Timeout {
+                stage: "响应体读取"
+            }
+        );
+    }
+
+    // 2. 未知长度流：同样验证看门狗续期与停滞超时，以及非 Reading 态零克隆
+    {
+        let payload = make_payload(16_384);
+        let p_clone = payload.clone();
+        let cfg = PureDownloadConfig {
+            buffer_size: 4096,
+            read_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(
+            cfg,
+            PackedTaskMeta::new("https://example.test/wd_eof.bin".parse().unwrap()),
+            OutputTarget::File(PathBuf::from("/out/wd_eof.bin")),
+        );
+        let mut sim = SimRuntime::new(8192, 65536, move |_req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            Ok((
+                ResponseHeadEvent {
+                    version: HttpVersion::Http2,
+                    status: 200,
+                    headers: Vec::new(),
+                    stream_id: sid,
+                    connection_close: true,
+                },
+                Some(SimStream {
+                    data: p_clone.clone(),
+                    pos: 0,
+                    chunk_step: 4096,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ))
+        });
+
+        let mut events = VecDeque::new();
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+        while engine.progress().is_none_or(|p| p.downloaded_bytes < 4096) {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert_eq!(sim.read_timer_starts, 1);
+
+        events.clear();
+        let t1 = *sim
+            .active_timers
+            .iter()
+            .find(|(_, k)| matches!(k, TimerKind::ReadTimeout(_)))
+            .map(|(id, _)| id)
+            .unwrap();
+        sim.active_timers.remove(&t1);
+        engine.handle_event_into(Event::Timer(TimerEvent::Fired { timer_id: t1 }), &mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+        assert_eq!(engine.phase(), EnginePhase::RunningUnknownLength);
+        assert_eq!(sim.read_timer_starts, 2);
+
+        let t2 = *sim
+            .active_timers
+            .iter()
+            .find(|(_, k)| matches!(k, TimerKind::ReadTimeout(_)))
+            .map(|(id, _)| id)
+            .unwrap();
+        sim.active_timers.remove(&t2);
+        events.push_back(Event::Timer(TimerEvent::Fired { timer_id: t2 }));
+        while !engine.is_terminal() {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert!(sim.active_timers.is_empty());
+        assert!(sim.open_files.is_empty());
+        let fail = engine.into_outcome().unwrap().unwrap_err();
+        assert_eq!(
+            fail.pure_error(),
+            &PureError::Timeout {
+                stage: "EOF 响应体读取"
+            }
+        );
     }
 }
