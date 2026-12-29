@@ -15,8 +15,9 @@ use httparse::Header;
 use smallvec::SmallVec;
 
 use crate::headers_dsl::RequestHeaders;
+use crate::pure::config::NormalizedConfig;
 use crate::pure::error::{PureError, PureIoError};
-use crate::transport::interface::HttpVersion;
+use crate::transport::interface::{HttpVersion, HttpVersionPref};
 
 // ───────────────────────── 强类型相关性标识 ─────────────────────────
 
@@ -158,16 +159,57 @@ pub enum StreamReadMode {
     Eof,
 }
 
+/// 单跳 HTTP 请求的会话级协议与标识选项（来自已规范化的 [`NormalizedConfig`]）。
+///
+/// 随 [`NetEffect::SendHop`] 显式透传给传输运行时，确保 `user_agent`、`http_version`
+/// 与 `h2_max_tcp_connections` 在每跳建连/多路复用中均有单一确定数据源、无隐式死字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopOptions {
+    /// 可选自定义 `User-Agent`（为 `Some` 时强制覆盖自定义头中的 `User-Agent`）
+    pub user_agent: Option<String>,
+    /// HTTP 协议版本协商偏好（`Auto` / `Http11` / `Http2` / `Http3` / `Http3Only`）
+    pub http_version: HttpVersionPref,
+    /// HTTP/2 同源最大并发 TCP 连接数（已规范化下限为 `1`）
+    pub h2_max_tcp_connections: Option<usize>,
+}
+
+impl Default for HopOptions {
+    fn default() -> Self {
+        Self {
+            user_agent: None,
+            http_version: HttpVersionPref::Auto,
+            h2_max_tcp_connections: None,
+        }
+    }
+}
+
+impl HopOptions {
+    /// 从已规范化配置构造单跳请求选项。
+    pub fn from_config(config: &NormalizedConfig) -> Self {
+        Self {
+            user_agent: config.user_agent.clone(),
+            http_version: config.http_version,
+            h2_max_tcp_connections: config.h2_max_tcp_connections,
+        }
+    }
+}
+
+/// 单跳 HTTP 请求的冷路径载荷（装箱放入 [`NetEffect::SendHop`]，
+/// 将热路径 [`Effect`] 枚举体积压缩至 80 字节以内，避免逐块 `ReadChunk`/`PushChunk` 携带大结构体）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendHopRequest {
+    pub req_id: RequestId,
+    pub url: Uri,
+    pub headers: RequestHeaders,
+    pub allow_idle_h1_reuse: bool,
+    pub options: HopOptions,
+}
+
 /// 网络与协议会话副作用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetEffect {
     /// 发送单跳 HTTP 请求（多跳重定向由纯引擎内的 `RedirectMachine` 驱动）
-    SendHop {
-        req_id: RequestId,
-        url: Uri,
-        headers: RequestHeaders,
-        allow_idle_h1_reuse: bool,
-    },
+    SendHop(Box<SendHopRequest>),
     /// 取消尚未完成的在途 HTTP 请求（如流 1 先完成时取消嗅探探测）
     CancelRequest { req_id: RequestId },
     /// 将单跳响应中的所有 `Set-Cookie` 值写入外部 Cookie 容器
@@ -441,12 +483,21 @@ impl ChunkMeta {
 /// 网络事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetEvent {
-    /// 单跳 HTTP 请求的响应头已就绪或失败
+    /// 单跳 HTTP 请求的响应头已就绪或失败。
+    ///
+    /// **1xx 临时响应续投契约**：若对端返回非 `101` 的 `1xx` 临时响应（如 `100`/`103`），
+    /// 引擎内部 [`crate::pure::redirect::RedirectMachine`] 会跳过该响应且保持当前 `req_id` 不变
+    /// （不发新 `SendHop`，也不发 `DiscardStream`）；外部运行时须在同一 `req_id` 上继续投递后续正式响应头。
     HopResponse {
         req_id: RequestId,
         result: Result<ResponseHeadEvent, PureError>,
     },
-    /// 响应体流读出一块数据
+    /// 响应体流读出一块数据。
+    ///
+    /// **零长度块契约**：
+    /// - 未知长度流（`Chunked` / `Eof`）收到 `chunk.len == 0` 视作正常 EOF；
+    /// - 定长流（`FixedRange`）正常结束应由 [`Self::StreamEof`] 表达，若仍收到 `chunk.len == 0`
+    ///   且剩余字节 `> 0`，引擎将回收该块并按提前 EOF（[`PureError::UnexpectedEof`]）处理，绝不静默完成。
     StreamChunk {
         stream_id: StreamId,
         chunk: ChunkMeta,

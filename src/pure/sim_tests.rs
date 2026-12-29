@@ -19,16 +19,16 @@ use crate::headers_dsl::HeaderPlan;
 use crate::headers_dsl::dsl::custom;
 use crate::pure::config::{OutputTarget, PureDownloadConfig};
 use crate::pure::effect::{
-    ChunkId, ChunkMeta, Effect, Event, FileId, FsEffect, FsEvent, HookEffect, NetEffect, NetEvent,
-    OpenedFile, RequestId, ResponseHeadEvent, StreamId, TimerEffect, TimerEvent, TimerId,
-    TimerKind, WriteEffect, WriteEvent, WriteHandleId,
+    BatchId, ChunkId, ChunkMeta, Effect, Event, FileId, FsEffect, FsEvent, HookEffect, HopOptions,
+    NetEffect, NetEvent, OpenedFile, RequestId, ResponseHeadEvent, StreamId, TimerEffect,
+    TimerEvent, TimerId, TimerKind, WriteEffect,
 };
 use crate::pure::engine::{DownloadEngine, EnginePhase};
 use crate::pure::error::{PureError, PureIoError, PureTaskFailure, RedirectError};
 use crate::pure::resume::part_file_path;
-use crate::pure::writer::{PushOutcome, QueuedChunk, WriterEffect, WriterScheduler};
+use crate::pure::writer::{QueuedChunk, WriterBridge, WriterIoEffect};
 use crate::transport::header_praser::PackedTaskMeta;
-use crate::transport::interface::HttpVersion;
+use crate::transport::interface::{HttpVersion, HttpVersionPref};
 
 // ───────────────────────── 纯内存仿真运行时 ─────────────────────────
 
@@ -49,6 +49,15 @@ struct SimRequest {
     has_auth_header: bool,
 }
 
+#[derive(Debug, Clone)]
+struct HeldWriteBatch {
+    batch_id: BatchId,
+    file_id: FileId,
+    offset: u64,
+    prefer_direct_io: bool,
+    chunks: Vec<QueuedChunk>,
+}
+
 type HopHandler = Box<dyn FnMut(&SimRequest, &mut u64) -> Result<(ResponseHeadEvent, Option<SimStream>), PureError>>;
 
 struct SimRuntime {
@@ -59,9 +68,10 @@ struct SimRuntime {
     next_chunk_id: u64,
     streams: HashMap<StreamId, SimStream>,
     chunks: HashMap<ChunkId, Vec<u8>>,
-    writer: WriterScheduler,
-    /// 挂起于背压的 (handle_id, chunk_id)
-    backpressured_acks: HashMap<WriteHandleId, Vec<ChunkId>>,
+    writer: WriterBridge,
+    /// 延迟写盘开关：开启后 `SubmitBatch` 暂存在 `held_write_batches` 中，用于验证异步在途写盘收尾顺序
+    hold_write_batches: bool,
+    held_write_batches: VecDeque<HeldWriteBatch>,
     /// 模拟写盘失败开关（第 N 次 SubmitBatch 返回硬 IO 错误）
     fail_write_on_batch: Option<usize>,
     write_batch_count: usize,
@@ -80,6 +90,7 @@ struct SimRuntime {
     discarded_streams: Vec<StreamId>,
     cancelled_requests: Vec<RequestId>,
     stored_cookies: Vec<(Uri, Vec<Vec<u8>>)>,
+    seen_hop_options: Vec<HopOptions>,
     active_timers: HashMap<TimerId, TimerKind>,
     read_timer_starts: usize,
     read_timer_cancels: usize,
@@ -106,8 +117,9 @@ impl SimRuntime {
             next_chunk_id: 0,
             streams: HashMap::new(),
             chunks: HashMap::new(),
-            writer: WriterScheduler::new(suggest_flush, max_buffered),
-            backpressured_acks: HashMap::new(),
+            writer: WriterBridge::new(suggest_flush, max_buffered),
+            hold_write_batches: false,
+            held_write_batches: VecDeque::new(),
             fail_write_on_batch: None,
             write_batch_count: 0,
             fail_first_direct_io: false,
@@ -121,6 +133,7 @@ impl SimRuntime {
             discarded_streams: Vec::new(),
             cancelled_requests: Vec::new(),
             stored_cookies: Vec::new(),
+            seen_hop_options: Vec::new(),
             active_timers: HashMap::new(),
             read_timer_starts: 0,
             read_timer_cancels: 0,
@@ -216,12 +229,12 @@ impl SimRuntime {
                 }
             },
             Effect::Net(net_eff) => match net_eff {
-                NetEffect::SendHop {
-                    req_id,
-                    url,
-                    headers,
-                    ..
-                } => {
+                NetEffect::SendHop(hop) => {
+                    let req_id = hop.req_id;
+                    let url = hop.url;
+                    let headers = hop.headers;
+                    let options = hop.options;
+                    self.seen_hop_options.push(options);
                     let has_auth = headers
                         .plan
                         .iter_custom_headers()
@@ -303,85 +316,33 @@ impl SimRuntime {
                     self.sessions_shutdown = true;
                 }
             },
-            Effect::Write(w_eff) => match w_eff {
-                WriteEffect::OpenHandle {
-                    handle_id,
-                    file_id,
-                    start_offset,
-                    direct_io_enabled,
-                } => {
-                    self.open_handle_direct_io_flags.push(direct_io_enabled);
-                    let mut w_out = Vec::new();
-                    self.writer.open_handle(
-                        handle_id,
-                        file_id,
-                        start_offset,
-                        direct_io_enabled,
-                        &mut w_out,
-                    );
-                    self.drive_writer_effects(w_out, events);
-                }
-                WriteEffect::PushChunk {
-                    handle_id,
-                    chunk_id,
-                    accept_len,
-                } => {
-                    if let Some(buf) = self.chunks.get_mut(&chunk_id) {
-                        buf.truncate(accept_len);
+            Effect::Write(w_eff) => {
+                match &w_eff {
+                    WriteEffect::OpenHandle {
+                        direct_io_enabled, ..
+                    } => {
+                        self.open_handle_direct_io_flags.push(*direct_io_enabled);
                     }
-                    let mut w_out = Vec::new();
-                    let outcome = self.writer.push_chunk(
-                        handle_id,
-                        QueuedChunk {
-                            id: chunk_id,
-                            len: accept_len,
-                            addr_aligned_4k: true,
-                        },
-                        &mut w_out,
-                    );
-                    match outcome {
-                        PushOutcome::Accepted => {
-                            events.push_back(Event::Write(WriteEvent::ChunkAccepted {
-                                handle_id,
-                                chunk_id,
-                                result: Ok(()),
-                            }));
-                        }
-                        PushOutcome::Backpressured => {
-                            self.backpressured_acks
-                                .entry(handle_id)
-                                .or_default()
-                                .push(chunk_id);
-                        }
-                        PushOutcome::Rejected(err) => {
-                            events.push_back(Event::Write(WriteEvent::ChunkAccepted {
-                                handle_id,
-                                chunk_id,
-                                result: Err(err),
-                            }));
+                    WriteEffect::PushChunk {
+                        chunk_id,
+                        accept_len,
+                        ..
+                    } => {
+                        if let Some(buf) = self.chunks.get_mut(chunk_id) {
+                            buf.truncate(*accept_len);
                         }
                     }
-                    self.drive_writer_effects(w_out, events);
+                    _ => {}
                 }
-                WriteEffect::RecycleChunk { chunk_id } => {
-                    self.chunks.remove(&chunk_id);
+                let mut io_out = Vec::new();
+                let mut w_events = Vec::new();
+                self.writer
+                    .handle_write_effect(w_eff, true, &mut io_out, &mut w_events);
+                for ev in w_events {
+                    events.push_back(Event::Write(ev));
                 }
-                WriteEffect::FlushAndClose { handle_id } => {
-                    let mut w_out = Vec::new();
-                    self.writer.flush_and_close(handle_id, &mut w_out);
-                    self.drive_writer_effects(w_out, events);
-                }
-                WriteEffect::AbortAndClose { handle_id } => {
-                    let mut w_out = Vec::new();
-                    self.writer.abort_handle(handle_id, &mut w_out);
-                    self.backpressured_acks.remove(&handle_id);
-                    self.drive_writer_effects(w_out, events);
-                    events.push_back(Event::Write(WriteEvent::HandleClosed {
-                        handle_id,
-                        result: Ok(()),
-                    }));
-                }
-            },
+                self.drive_writer_io_effects(io_out, events);
+            }
             Effect::Timer(t_eff) => match t_eff {
                 TimerEffect::Start {
                     timer_id, kind, ..
@@ -436,11 +397,15 @@ impl SimRuntime {
         }
     }
 
-    fn drive_writer_effects(&mut self, initial: Vec<WriterEffect>, events: &mut VecDeque<Event>) {
-        let mut queue: VecDeque<WriterEffect> = initial.into();
+    fn drive_writer_io_effects(
+        &mut self,
+        initial: Vec<WriterIoEffect>,
+        events: &mut VecDeque<Event>,
+    ) {
+        let mut queue: VecDeque<WriterIoEffect> = initial.into();
         while let Some(we) = queue.pop_front() {
             match we {
-                WriterEffect::SubmitBatch {
+                WriterIoEffect::SubmitBatch {
                     batch_id,
                     file_id,
                     offset,
@@ -448,67 +413,102 @@ impl SimRuntime {
                     chunks,
                     ..
                 } => {
-                    self.write_batch_count += 1;
-                    if prefer_direct_io {
-                        self.submitted_direct_io_batches += 1;
+                    if self.hold_write_batches {
+                        self.held_write_batches.push_back(HeldWriteBatch {
+                            batch_id,
+                            file_id,
+                            offset,
+                            prefer_direct_io,
+                            chunks,
+                        });
+                        continue;
                     }
-                    let batch_res = if prefer_direct_io && self.fail_first_direct_io {
-                        self.fail_first_direct_io = false;
-                        Err(PureIoError::new(
-                            io::ErrorKind::InvalidInput,
-                            "direct io unsupported",
-                        ))
-                    } else if self.fail_write_on_batch == Some(self.write_batch_count) {
-                        Err(PureIoError::new(
-                            io::ErrorKind::WriteZero,
-                            "simulated disk full",
-                        ))
-                    } else {
-                        let path = self.open_files.get(&file_id).expect("open file").clone();
-                        let file_buf = self.fs.entry(path).or_default();
-                        let mut cur = offset as usize;
-                        for c in &chunks {
-                            let bytes = self.chunks.get(&c.id).expect("chunk live");
-                            let end = cur + bytes.len();
-                            if file_buf.len() < end {
-                                file_buf.resize(end, 0);
-                            }
-                            file_buf[cur..end].copy_from_slice(bytes);
-                            cur = end;
-                        }
-                        Ok(())
-                    };
-                    let mut next_out = Vec::new();
-                    self.writer
-                        .on_batch_completed(batch_id, chunks, batch_res, &mut next_out);
-                    queue.extend(next_out);
+                    self.complete_write_batch(
+                        HeldWriteBatch {
+                            batch_id,
+                            file_id,
+                            offset,
+                            prefer_direct_io,
+                            chunks,
+                        },
+                        &mut queue,
+                        events,
+                    );
                 }
-                WriterEffect::RecycleChunks(chunks) => {
+                WriterIoEffect::RecycleChunks(chunks) => {
                     for c in &chunks {
                         self.chunks.remove(&c.id);
                     }
                     self.writer.return_chunk_vec(chunks);
                 }
-                WriterEffect::WakeBackpressured(hids) => {
-                    for hid in hids {
-                        if let Some(cids) = self.backpressured_acks.remove(&hid) {
-                            for cid in cids {
-                                events.push_back(Event::Write(WriteEvent::ChunkAccepted {
-                                    handle_id: hid,
-                                    chunk_id: cid,
-                                    result: Ok(()),
-                                }));
-                            }
-                        }
-                    }
-                }
-                WriterEffect::NotifyHandleClosed { handle_id, result } => {
-                    events.push_back(Event::Write(WriteEvent::HandleClosed {
-                        handle_id,
-                        result,
-                    }));
+                WriterIoEffect::RecycleChunkId(chunk_id) => {
+                    self.chunks.remove(&chunk_id);
                 }
             }
+        }
+    }
+
+    fn complete_write_batch(
+        &mut self,
+        batch: HeldWriteBatch,
+        queue: &mut VecDeque<WriterIoEffect>,
+        events: &mut VecDeque<Event>,
+    ) {
+        self.write_batch_count += 1;
+        if batch.prefer_direct_io {
+            self.submitted_direct_io_batches += 1;
+        }
+        let batch_res = if batch.prefer_direct_io && self.fail_first_direct_io {
+            self.fail_first_direct_io = false;
+            Err(PureIoError::new(
+                io::ErrorKind::InvalidInput,
+                "direct io unsupported",
+            ))
+        } else if self.fail_write_on_batch == Some(self.write_batch_count) {
+            Err(PureIoError::new(
+                io::ErrorKind::WriteZero,
+                "simulated disk full",
+            ))
+        } else {
+            let path = self
+                .open_files
+                .get(&batch.file_id)
+                .expect("open file must remain open while batch is in flight")
+                .clone();
+            let file_buf = self.fs.entry(path).or_default();
+            let mut cur = batch.offset as usize;
+            for c in &batch.chunks {
+                let bytes = self.chunks.get(&c.id).expect("chunk live");
+                let end = cur + bytes.len();
+                if file_buf.len() < end {
+                    file_buf.resize(end, 0);
+                }
+                file_buf[cur..end].copy_from_slice(bytes);
+                cur = end;
+            }
+            Ok(())
+        };
+        let mut next_io = Vec::new();
+        let mut next_events = Vec::new();
+        self.writer.on_batch_completed(
+            batch.batch_id,
+            batch.chunks,
+            batch_res,
+            &mut next_io,
+            &mut next_events,
+        );
+        for ev in next_events {
+            events.push_back(Event::Write(ev));
+        }
+        queue.extend(next_io);
+    }
+
+    fn flush_held_write_batches(&mut self, events: &mut VecDeque<Event>) {
+        self.hold_write_batches = false;
+        let mut queue = VecDeque::new();
+        while let Some(batch) = self.held_write_batches.pop_front() {
+            self.complete_write_batch(batch, &mut queue, events);
+            self.drive_writer_io_effects(queue.drain(..).collect(), events);
         }
     }
 
@@ -543,8 +543,22 @@ impl SimRuntime {
         assert!(self.sessions_shutdown, "终态前必须发射 ShutdownSessions");
         assert!(self.open_files.is_empty(), "终态不得残留未关闭文件句柄");
         assert!(self.chunks.is_empty(), "终态不得泄漏零拷贝缓冲块");
-        assert_eq!(self.writer.total_buffered(), 0, "终态集中写入缓冲区应清空");
-        assert_eq!(self.writer.backpressured_count(), 0, "终态背压计数应归零");
+        assert_eq!(
+            self.writer.scheduler().total_buffered(),
+            0,
+            "终态集中写入缓冲区应清空"
+        );
+        assert_eq!(
+            self.writer.scheduler().backpressured_count(),
+            0,
+            "终态背压计数应归零"
+        );
+        assert_eq!(
+            self.writer.scheduler().handle_count(),
+            0,
+            "终态不得残留活跃写入句柄"
+        );
+        assert!(self.held_write_batches.is_empty(), "终态不得残留挂起写盘批次");
         assert!(self.active_timers.is_empty(), "终态不得残留未取消定时器");
 
         self.final_progress = engine.progress();
@@ -1888,4 +1902,309 @@ fn sim_redirect_error_in_multi_worker_is_fatal_without_retry() {
         sim.non_fatal_errors.is_empty(),
         "RedirectError 属于 Fatal，不得记为非致命错误"
     );
+}
+
+#[test]
+fn sim_fixed_stream_zero_len_chunk_never_silently_completes() {
+    let payload = make_payload(16_384);
+    let out_path = PathBuf::from("/out/zero_chunk.bin");
+    let cfg = PureDownloadConfig {
+        max_connections: 1,
+        buffer_size: 4096,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let mut engine = DownloadEngine::new(
+        cfg,
+        PackedTaskMeta::new("https://example.test/zero_chunk.bin".parse().unwrap()),
+        OutputTarget::File(out_path.clone()),
+    );
+    let mut sim = SimRuntime::new(
+        4096,
+        65536,
+        standard_range_handler(payload, "\"zc\"", HttpVersion::Http2, 4096, true),
+    );
+
+    let mut events = VecDeque::new();
+    let mut effects = Vec::new();
+    engine.start_into(&mut effects);
+    for eff in effects.drain(..) {
+        sim.execute_effect(eff, &mut events);
+    }
+
+    // 推进直到收到第一块 4096 字节并确认接收，紧接着对下一次 ReadChunk 注入 len == 0 的空块
+    let mut injected_empty = false;
+    while !engine.is_terminal() {
+        let ev = events.pop_front().expect("event");
+        engine.handle_event_into(ev, &mut effects);
+        for eff in effects.drain(..) {
+            if !injected_empty
+                && let Effect::Net(NetEffect::ReadChunk { stream_id, .. }) = &eff
+                && sim.chunks.is_empty()
+                && engine
+                    .progress()
+                    .is_some_and(|p| p.downloaded_bytes == 4096)
+            {
+                injected_empty = true;
+                sim.next_chunk_id += 1;
+                let cid = ChunkId(sim.next_chunk_id);
+                sim.chunks.insert(cid, Vec::new());
+                events.push_back(Event::Net(NetEvent::StreamChunk {
+                    stream_id: *stream_id,
+                    chunk: ChunkMeta::exact(cid, 0),
+                }));
+                continue;
+            }
+            sim.execute_effect(eff, &mut events);
+        }
+    }
+
+    assert!(injected_empty);
+    assert!(sim.chunks.is_empty(), "零长度块必须被立即回收");
+    assert!(sim.open_files.is_empty());
+    assert!(sim.sessions_shutdown);
+    let fail = engine
+        .into_outcome()
+        .unwrap()
+        .expect_err("定长流 remain > 0 收到空块绝不可虚报 Completed");
+    assert_eq!(
+        fail.pure_error(),
+        &PureError::UnexpectedEof {
+            expected: 16_384,
+            actual: 4096,
+        }
+    );
+    let cp = fail.checkpoint().expect("应携带可续传断点");
+    assert_eq!(cp.downloaded_offset, 4096);
+}
+
+#[test]
+fn sim_in_flight_writer_drains_before_sync_and_close_on_multi_failure_and_cancel() {
+    // 场景 1：多流下载时，流 1 已有在途写盘批次挂起，流 2 命中致命错误 ->
+    // 必须严格等待流 1 的 HandleClosed 到达后，才允许发射 SyncFile -> CloseFile
+    {
+        let payload = make_payload(32_768);
+        let out_path = PathBuf::from("/out/drain_multi.bin");
+        let holes = vec![(0u64, 16_384u64), (16_384, 32_768)];
+        let packed = PackedTaskMeta::new("https://example.test/dm.bin".parse().unwrap())
+            .with_resume(0, Some("\"dm\"".into()), None, Some(32_768))
+            .with_unfinished_ranges(holes);
+        let cfg = PureDownloadConfig {
+            max_connections: 2,
+            buffer_size: 4096,
+            suggest_flush_size: 4096,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(cfg, packed, OutputTarget::File(out_path.clone()));
+
+        let p_clone = payload.clone();
+        let mut sim = SimRuntime::new(4096, 65536, move |req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            let (s, e) = parse_range(req.range_header.as_deref().unwrap(), p_clone.len());
+            if s == 16_384 {
+                // 延迟后由测试主动放行返回致命 403
+                return Ok((ResponseHeadEvent::new(HttpVersion::Http2, 403, sid, false), None));
+            }
+            let slice = p_clone[s..=e].to_vec();
+            let cl = slice.len().to_string();
+            let cr = format!("bytes {s}-{e}/{}", p_clone.len());
+            Ok((
+                ResponseHeadEvent::from_pairs(
+                    HttpVersion::Http2,
+                    206,
+                    sid,
+                    false,
+                    [
+                        (b"Content-Length".as_slice(), cl.as_bytes()),
+                        (b"Content-Range".as_slice(), cr.as_bytes()),
+                        (b"ETag".as_slice(), b"\"dm\"".as_slice()),
+                    ],
+                ),
+                Some(SimStream {
+                    data: slice,
+                    pos: 0,
+                    chunk_step: 4096,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ))
+        });
+        sim.fs.insert(out_path, payload);
+        sim.hold_requests_after_first = true;
+        sim.hold_write_batches = true;
+
+        let mut events = VecDeque::new();
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+
+        // 推进直到流 1 产生首个挂起中的 SubmitBatch（在途写盘未完成）
+        while sim.held_write_batches.is_empty() {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert_eq!(sim.held_write_batches.len(), 1);
+        assert!(sim.writer.scheduler().has_in_flight());
+
+        // 此时放行流 2 的 403 致命失败 -> 引擎发射 AbortAndClose 给流 1，但绝不能在 HandleClosed 前发 SyncFile/CloseFile
+        let (req2, sim_req2) = sim.held_requests.pop_front().expect("held worker2 req");
+        sim.dispatch_request(req2, &sim_req2, &mut events);
+        while let Some(ev) = events.pop_front() {
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                assert!(
+                    !matches!(
+                        eff,
+                        Effect::Fs(FsEffect::SyncFile { .. } | FsEffect::CloseFile { .. })
+                    ),
+                    "在途写入批次尚未完成（未收到 HandleClosed）前绝不允许 SyncFile 或 CloseFile"
+                );
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert_eq!(engine.phase(), EnginePhase::Failing);
+        assert!(!engine.is_terminal());
+        assert_eq!(sim.open_files.len(), 1, "排空在途写盘期间文件句柄必须保持打开");
+
+        // 现在完成挂起的在途写盘批次 -> WriterBridge 发射 HandleClosed -> 引擎才发射 SyncFile -> CloseFile -> Failed
+        sim.flush_held_write_batches(&mut events);
+        while !engine.is_terminal() {
+            let ev = events.pop_front().expect("drain event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert!(sim.open_files.is_empty());
+        assert!(sim.chunks.is_empty());
+        assert!(sim.sessions_shutdown);
+        assert_eq!(sim.writer.scheduler().handle_count(), 0);
+        let fail = engine.into_outcome().unwrap().unwrap_err();
+        assert!(matches!(fail, PureTaskFailure::Inited(_)));
+    }
+
+    // 场景 2：未知长度流已进入 ClosingWriter（在途刷盘中）时收到 Cancel -> 必须先等 HandleClosed 再 SyncFile -> CloseFile
+    {
+        let payload = make_payload(8192);
+        let out_path = PathBuf::from("/out/drain_unknown.bin");
+        let cfg = PureDownloadConfig {
+            max_connections: 1,
+            buffer_size: 4096,
+            suggest_flush_size: 4096,
+            ..Default::default()
+        };
+        let mut engine = DownloadEngine::new(
+            cfg,
+            PackedTaskMeta::new("https://example.test/du.bin".parse().unwrap()),
+            OutputTarget::File(out_path),
+        );
+        let p_clone = payload.clone();
+        let mut sim = SimRuntime::new(4096, 65536, move |_req, next_sid| {
+            *next_sid += 1;
+            let sid = StreamId(*next_sid);
+            Ok((
+                ResponseHeadEvent::new(HttpVersion::Http2, 200, sid, false),
+                Some(SimStream {
+                    data: p_clone.clone(),
+                    pos: 0,
+                    chunk_step: 4096,
+                    fail_after_bytes: None,
+                    read_so_far: 0,
+                }),
+            ))
+        });
+        sim.hold_write_batches = true;
+
+        let mut events = VecDeque::new();
+        let mut effects = Vec::new();
+        engine.start_into(&mut effects);
+        for eff in effects.drain(..) {
+            sim.execute_effect(eff, &mut events);
+        }
+
+        // 推进直到 EOF 触发 FlushAndClose（进入 UnknownRunSub::ClosingWriter），且在途批次仍挂起
+        let mut saw_flush_and_close = false;
+        while !saw_flush_and_close {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                if matches!(eff, Effect::Write(WriteEffect::FlushAndClose { .. })) {
+                    saw_flush_and_close = true;
+                }
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert_eq!(engine.phase(), EnginePhase::RunningUnknownLength);
+        assert!(!sim.held_write_batches.is_empty());
+
+        // 注入 Cancel：不得在 HandleClosed 前发 SyncFile/CloseFile
+        engine.handle_event_into(Event::Cancel, &mut effects);
+        for eff in effects.drain(..) {
+            assert!(!matches!(
+                eff,
+                Effect::Fs(FsEffect::SyncFile { .. } | FsEffect::CloseFile { .. })
+            ));
+            sim.execute_effect(eff, &mut events);
+        }
+        assert_eq!(engine.phase(), EnginePhase::Failing);
+        assert_eq!(sim.open_files.len(), 1);
+
+        sim.flush_held_write_batches(&mut events);
+        while !engine.is_terminal() {
+            let ev = events.pop_front().expect("event");
+            engine.handle_event_into(ev, &mut effects);
+            for eff in effects.drain(..) {
+                sim.execute_effect(eff, &mut events);
+            }
+        }
+        assert!(sim.open_files.is_empty());
+        assert!(sim.chunks.is_empty());
+        assert!(sim.sessions_shutdown);
+        assert_eq!(sim.writer.scheduler().handle_count(), 0);
+        let fail = engine.into_outcome().unwrap().unwrap_err();
+        assert_eq!(fail.pure_error(), &PureError::TaskCancelled);
+    }
+}
+
+#[test]
+fn sim_hop_options_propagate_user_agent_http_version_and_h2_limit() {
+    let payload = make_payload(32_768);
+    let cfg = PureDownloadConfig {
+        max_connections: 2,
+        buffer_size: 4096,
+        min_segment_size: 8192,
+        user_agent: Some("custom-agent/2.0".to_string()),
+        http_version: HttpVersionPref::Http2,
+        h2_max_tcp_connections: Some(0), // 应规范化为 Some(1)
+        ..Default::default()
+    };
+    let engine = DownloadEngine::new(
+        cfg,
+        PackedTaskMeta::new("https://example.test/opts.bin".parse().unwrap()),
+        OutputTarget::File(PathBuf::from("/out/opts.bin")),
+    );
+    assert_eq!(engine.config().user_agent.as_deref(), Some("custom-agent/2.0"));
+    assert_eq!(engine.config().http_version, HttpVersionPref::Http2);
+    assert_eq!(engine.config().h2_max_tcp_connections, Some(1));
+
+    let mut sim = SimRuntime::new(
+        4096,
+        65536,
+        standard_range_handler(payload, "\"opt\"", HttpVersion::Http2, 4096, true),
+    );
+    let report = sim.run_to_completion(engine).expect("下载应成功");
+    assert_eq!(report.total_bytes, 32_768);
+    assert!(sim.seen_hop_options.len() >= 2, "应包含握手与嗅探/分段多跳请求");
+    for opts in &sim.seen_hop_options {
+        assert_eq!(opts.user_agent.as_deref(), Some("custom-agent/2.0"));
+        assert_eq!(opts.http_version, HttpVersionPref::Http2);
+        assert_eq!(opts.h2_max_tcp_connections, Some(1));
+    }
 }

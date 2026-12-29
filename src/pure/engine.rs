@@ -12,16 +12,17 @@ use crate::download::interface::DownloadProgress;
 use crate::download::result::{ConnectionMode, DownloadReport};
 use crate::pure::config::{NormalizedConfig, OutputTarget, PureDownloadConfig};
 use crate::pure::effect::{
-    Effect, Event, FileId, FsEffect, FsEvent, HookEffect, IdGen, NetEffect, NetEvent, StreamId,
-    TimerEvent, WriteEffect, WriteEvent,
+    Effect, Event, FileId, FsEffect, FsEvent, HookEffect, HopOptions, IdGen, NetEffect, NetEvent,
+    StreamId, TimerEvent, WriteEffect, WriteEvent, WriteHandleId,
 };
 use crate::pure::error::{
     PureError, PureIoError, PureTaskFailure, PureTaskInitedError, PureTaskUninitedError,
 };
 use crate::pure::redirect::{RedirectCompleted, RedirectMachine, RedirectStep};
 use crate::pure::resume::{
-    PartFileMode, ResumeTargetProbe, build_failure_checkpoint, is_local_resume_file_valid,
-    part_file_path, required_resume_file_len, resolve_output_path, resolve_working_path,
+    PartFileMode, ResumeTargetProbe, build_failure_checkpoint, collect_unfinished_ranges,
+    is_local_resume_file_valid, part_file_path, required_resume_file_len, resolve_output_path,
+    resolve_working_path,
 };
 use crate::pure::schedule::{first_align_remain, plan_aligned_segments, plan_post_sniff_cutoff};
 use crate::pure::stream_pump::{PumpPhase, StreamPump, TimerTickResult, UnknownMeta, UnknownReadMode};
@@ -112,6 +113,12 @@ impl DownloadEngine {
             Some(state) => state.phase(),
             None => EnginePhase::Failed,
         }
+    }
+
+    /// 只读访问引擎已规范化的配置（供外层运行时初始化缓冲池、写入调度器与协议超时）。
+    #[inline]
+    pub const fn config(&self) -> &NormalizedConfig {
+        &self.config
     }
 
     /// 引擎是否已进入终态（`Completed` 或 `Failed`）。
@@ -246,7 +253,7 @@ fn step_state(
         TaskState::RunningSingle(single) => handle_running_single(single, event, config, ids, out),
         TaskState::Sniffing(sniff) => handle_sniffing(sniff, event, config, ids, out),
         TaskState::RunningMulti(multi) => handle_running_multi(multi, event, config, ids, out),
-        TaskState::ClosingFile(closing) => handle_closing_file(closing, event, ids, out),
+        TaskState::ClosingFile(closing) => handle_closing_file(*closing, event, ids, out),
     };
 
     // 零泄漏防线：取消、收尾或竞态下到达的未消费数据块/响应流立即归还或丢弃
@@ -370,14 +377,22 @@ fn handle_cancel(state: TaskState, ids: &mut IdGen, out: &mut Vec<Effect>) -> Ta
             )))
         }
         TaskState::RunningUnknown(mut unk) => {
-            if let UnknownRunSub::Streaming(ref mut pump) = unk.sub {
-                pump.disarm_read_timer(out);
-                out.push(Effect::Net(NetEffect::DiscardStream {
-                    stream_id: pump.core.stream_id,
-                }));
-                out.push(Effect::Write(WriteEffect::AbortAndClose {
-                    handle_id: pump.core.handle_id,
-                }));
+            let mut pending = Vec::new();
+            match &mut unk.sub {
+                UnknownRunSub::Streaming(pump) => {
+                    pump.disarm_read_timer(out);
+                    out.push(Effect::Net(NetEffect::DiscardStream {
+                        stream_id: pump.core.stream_id,
+                    }));
+                    let handle_id = pump.core.handle_id;
+                    out.push(Effect::Write(WriteEffect::AbortAndClose { handle_id }));
+                    pending.push(handle_id);
+                }
+                UnknownRunSub::ClosingWriter { handle_id, .. } => {
+                    let handle_id = *handle_id;
+                    out.push(Effect::Write(WriteEffect::AbortAndClose { handle_id }));
+                    pending.push(handle_id);
+                }
             }
             let inited = PureTaskInitedError {
                 source: PureError::TaskCancelled,
@@ -385,11 +400,21 @@ fn handle_cancel(state: TaskState, ids: &mut IdGen, out: &mut Vec<Effect>) -> Ta
                 output_path: unk.opened.output_path.clone(),
                 working_path: unk.opened.failure_working_path(),
             };
-            enter_sync_then(unk.opened, CloseThen::Fail(Box::new(inited)), ids, out)
+            enter_drain_then_sync(
+                unk.opened,
+                pending,
+                CloseThen::Fail(Box::new(inited)),
+                ids,
+                out,
+            )
         }
         TaskState::RunningSingle(mut single) => {
             single.store.aborted = true;
-            single.worker.cancel(&mut single.store, out);
+            let pending: Vec<WriteHandleId> = single
+                .worker
+                .cancel(&mut single.store, out)
+                .into_iter()
+                .collect();
             let cp = build_running_checkpoint(
                 &single.strategy,
                 &single.opened,
@@ -403,12 +428,22 @@ fn handle_cancel(state: TaskState, ids: &mut IdGen, out: &mut Vec<Effect>) -> Ta
                 output_path: single.opened.output_path.clone(),
                 working_path: single.opened.failure_working_path(),
             };
-            enter_sync_then(single.opened, CloseThen::Fail(Box::new(inited)), ids, out)
+            enter_drain_then_sync(
+                single.opened,
+                pending,
+                CloseThen::Fail(Box::new(inited)),
+                ids,
+                out,
+            )
         }
         TaskState::Sniffing(mut sniff) => {
             out.extend(sniff.sniffer.cancel_effects());
             sniff.store.aborted = true;
-            sniff.worker0.cancel(&mut sniff.store, out);
+            let pending: Vec<WriteHandleId> = sniff
+                .worker0
+                .cancel(&mut sniff.store, out)
+                .into_iter()
+                .collect();
             let cp = build_running_checkpoint(
                 &sniff.strategy,
                 &sniff.opened,
@@ -422,10 +457,16 @@ fn handle_cancel(state: TaskState, ids: &mut IdGen, out: &mut Vec<Effect>) -> Ta
                 output_path: sniff.opened.output_path.clone(),
                 working_path: sniff.opened.failure_working_path(),
             };
-            enter_sync_then(sniff.opened, CloseThen::Fail(Box::new(inited)), ids, out)
+            enter_drain_then_sync(
+                sniff.opened,
+                pending,
+                CloseThen::Fail(Box::new(inited)),
+                ids,
+                out,
+            )
         }
         TaskState::RunningMulti(mut multi) => {
-            cancel_multi_workers(&mut multi.store, &mut multi.workers, out);
+            let pending = cancel_multi_workers(&mut multi.store, &mut multi.workers, out);
             let cp = build_running_checkpoint(
                 &multi.strategy,
                 &multi.opened,
@@ -439,7 +480,13 @@ fn handle_cancel(state: TaskState, ids: &mut IdGen, out: &mut Vec<Effect>) -> Ta
                 output_path: multi.opened.output_path.clone(),
                 working_path: multi.opened.failure_working_path(),
             };
-            enter_sync_then(multi.opened, CloseThen::Fail(Box::new(inited)), ids, out)
+            enter_drain_then_sync(
+                multi.opened,
+                pending,
+                CloseThen::Fail(Box::new(inited)),
+                ids,
+                out,
+            )
         }
         other @ (TaskState::ClosingFile(_) | TaskState::Completed(_) | TaskState::Failed(_)) => {
             other
@@ -447,11 +494,19 @@ fn handle_cancel(state: TaskState, ids: &mut IdGen, out: &mut Vec<Effect>) -> Ta
     }
 }
 
-fn cancel_multi_workers(store: &mut TaskRangeStore, workers: &mut [Worker], out: &mut Vec<Effect>) {
+fn cancel_multi_workers(
+    store: &mut TaskRangeStore,
+    workers: &mut [Worker],
+    out: &mut Vec<Effect>,
+) -> Vec<WriteHandleId> {
     store.aborted = true;
+    let mut pending = Vec::new();
     for w in workers {
-        w.cancel(store, out);
+        if let Some(hid) = w.cancel(store, out) {
+            pending.push(hid);
+        }
     }
+    pending
 }
 
 // ───────────────────────── 阶段 1：握手前本地续传预检 ─────────────────────────
@@ -520,6 +575,7 @@ fn start_handshake(
         req_url,
         req_headers,
         false,
+        HopOptions::from_config(config),
         config.max_redirects,
         req_id,
         timeout,
@@ -1136,6 +1192,7 @@ fn dispatch_running(
         probe_url,
         probe_headers,
         true,
+        HopOptions::from_config(config),
         config.max_redirects,
         req_id,
         timeout,
@@ -1436,12 +1493,12 @@ fn handle_running_single(
             );
         }
         return (
-            enter_complete_sync(
+            verify_store_completed_or_fail(
                 single.opened,
                 single.strategy,
+                &single.store,
                 single.file_size,
                 ConnectionMode::SingleConnect,
-                false,
                 ids,
                 out,
             ),
@@ -1536,12 +1593,12 @@ fn handle_sniffing(
             );
         }
         return (
-            enter_complete_sync(
+            verify_store_completed_or_fail(
                 sniff.opened,
                 sniff.strategy,
+                &sniff.store,
                 sniff.file_size,
                 ConnectionMode::SingleConnect,
-                false,
                 ids,
                 out,
             ),
@@ -1868,9 +1925,9 @@ fn handle_running_multi(
         return (TaskState::RunningMulti(multi), false);
     }
 
-    // 任一工作者失败：直接按值移出 Box<PureError>，取消全部兄弟并切入收尾（零克隆、零死字段）
+    // 任一工作者失败：直接按值移出 Box<PureError>，取消全部兄弟并等待全部写入句柄关闭后再收尾
     if let Some(err) = multi.workers[idx].take_failed_error() {
-        cancel_multi_workers(&mut multi.store, &mut multi.workers, out);
+        let pending = cancel_multi_workers(&mut multi.store, &mut multi.workers, out);
         let is_io = matches!(err.as_ref(), PureError::Io(_));
         let cp = build_running_checkpoint(
             &multi.strategy,
@@ -1886,7 +1943,13 @@ fn handle_running_multi(
             working_path: multi.opened.failure_working_path(),
         };
         return (
-            enter_sync_then(multi.opened, CloseThen::Fail(Box::new(inited)), ids, out),
+            enter_drain_then_sync(
+                multi.opened,
+                pending,
+                CloseThen::Fail(Box::new(inited)),
+                ids,
+                out,
+            ),
             true,
         );
     }
@@ -1894,12 +1957,12 @@ fn handle_running_multi(
     if multi.workers.iter().all(Worker::is_terminal) {
         let mode = multi.store.mode;
         return (
-            enter_complete_sync(
+            verify_store_completed_or_fail(
                 multi.opened,
                 multi.strategy,
+                &multi.store,
                 multi.file_size,
                 mode,
-                false,
                 ids,
                 out,
             ),
@@ -1928,6 +1991,58 @@ fn build_running_checkpoint(
         file_size,
         is_io_error,
     )
+}
+
+/// 终态不变量兜底校验：仅当活跃区间、待领队列与脏区间全部清空时才允许进入完成落盘；
+/// 若仍存在未完成字节，转为携带完整断点的失败收尾，绝不静默丢字节并虚报 `Completed`。
+fn verify_store_completed_or_fail(
+    opened: OpenedInfo,
+    strategy: DefaultHeaderStrategy,
+    store: &TaskRangeStore,
+    file_size: u64,
+    mode: ConnectionMode,
+    ids: &mut IdGen,
+    out: &mut Vec<Effect>,
+) -> TaskState {
+    if store.ranges.is_empty() && store.pending_ranges.is_empty() && store.dirty_ranges.is_empty() {
+        return enter_complete_sync(opened, strategy, file_size, mode, false, ids, out);
+    }
+    let unfinished = collect_unfinished_ranges(
+        &store.ranges,
+        store.pending_ranges.iter().copied(),
+        &store.dirty_ranges,
+    );
+    let remaining_bytes: u64 = unfinished.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+    let cp = build_running_checkpoint(&strategy, &opened, store, file_size, false);
+    let inited = PureTaskInitedError {
+        source: PureError::UnexpectedEof {
+            expected: file_size,
+            actual: file_size.saturating_sub(remaining_bytes),
+        },
+        checkpoint: cp,
+        output_path: opened.output_path.clone(),
+        working_path: opened.failure_working_path(),
+    };
+    enter_sync_then(opened, CloseThen::Fail(Box::new(inited)), ids, out)
+}
+
+fn enter_drain_then_sync(
+    opened: OpenedInfo,
+    pending_handles: Vec<WriteHandleId>,
+    then: CloseThen,
+    ids: &mut IdGen,
+    out: &mut Vec<Effect>,
+) -> TaskState {
+    if pending_handles.is_empty() {
+        return enter_sync_then(opened, then, ids, out);
+    }
+    TaskState::ClosingFile(Box::new(ClosingFileState {
+        opened,
+        step: ClosingFileStep::DrainingWriters {
+            pending_handles,
+            then,
+        },
+    }))
 }
 
 fn enter_complete_sync(
@@ -1993,15 +2108,53 @@ fn enter_close_then(
 }
 
 fn handle_closing_file(
-    closing: Box<ClosingFileState>,
+    closing: ClosingFileState,
     event: Event,
     ids: &mut IdGen,
     out: &mut Vec<Effect>,
 ) -> (TaskState, bool) {
+    let ClosingFileState { opened, step } = closing;
+
+    if let ClosingFileStep::DrainingWriters {
+        mut pending_handles,
+        then,
+    } = step
+    {
+        if let Event::Write(WriteEvent::HandleClosed { handle_id, .. }) = event
+            && let Some(pos) = pending_handles.iter().position(|&id| id == handle_id)
+        {
+            pending_handles.swap_remove(pos);
+            let next = if pending_handles.is_empty() {
+                enter_sync_then(opened, then, ids, out)
+            } else {
+                TaskState::ClosingFile(Box::new(ClosingFileState {
+                    opened,
+                    step: ClosingFileStep::DrainingWriters {
+                        pending_handles,
+                        then,
+                    },
+                }))
+            };
+            return (next, true);
+        }
+        return (
+            TaskState::ClosingFile(Box::new(ClosingFileState {
+                opened,
+                step: ClosingFileStep::DrainingWriters {
+                    pending_handles,
+                    then,
+                },
+            })),
+            false,
+        );
+    }
+
     let Event::Fs(ev) = event else {
-        return (TaskState::ClosingFile(closing), false);
+        return (
+            TaskState::ClosingFile(Box::new(ClosingFileState { opened, step })),
+            false,
+        );
     };
-    let ClosingFileState { opened, step } = *closing;
 
     match (step, ev) {
         (

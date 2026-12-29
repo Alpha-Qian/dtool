@@ -48,6 +48,7 @@ pub(super) async fn finalize_unknown_length_download(
                         source: DownloadError::Io(e),
                         checkpoint: cp,
                         output_path: Some(output_path),
+                        working_path: need_rename_part.then(|| working_path.to_path_buf()),
                     }
                     .into());
                 }
@@ -62,6 +63,7 @@ pub(super) async fn finalize_unknown_length_download(
                     source: DownloadError::Io(e),
                     checkpoint: cp,
                     output_path: Some(output_path),
+                    working_path: Some(working_path.to_path_buf()),
                 }
                 .into());
             }
@@ -90,6 +92,7 @@ pub(super) async fn finalize_unknown_length_download(
             source: err,
             checkpoint: strategy.into_data(),
             output_path: Some(output_path),
+            working_path: need_rename_part.then(|| working_path.to_path_buf()),
         }
         .into()),
     }

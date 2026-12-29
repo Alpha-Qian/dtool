@@ -17,7 +17,11 @@ pub enum ErrorClass {
     Retryable,
 }
 
-/// 纯函数判定错误是否属于确定性致命错误（与原 `worker::is_fatal_non_retryable` 完全语义一致）。
+/// 纯函数判定错误是否属于确定性致命错误。
+///
+/// 在原 `worker::is_fatal_non_retryable` 基础上，进一步将所有结构化 [`crate::pure::error::RedirectError`]
+/// （含 `MissingLocation` / `InvalidLocation` / `TooManyInterim1xx` / `MaxRedirect`）、
+/// [`PureError::RetriesExhausted`] 与 [`PureError::TaskCancelled`] 明确归为不可重试致命错误。
 pub fn classify_error(err: &PureError) -> ErrorClass {
     let fatal = match err {
         PureError::ValidatorMismatch

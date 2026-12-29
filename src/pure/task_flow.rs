@@ -214,9 +214,15 @@ pub enum CloseThen {
     Fail(Box<PureTaskInitedError>),
 }
 
-/// 统一文件收尾子步骤（`SyncFile` -> `CloseFile` -> 可选 `RenameFile`）。
+/// 统一文件收尾子步骤（可选 `DrainingWriters` -> `SyncFile` -> `CloseFile` -> 可选 `RenameFile`）。
 #[derive(Debug, Clone)]
 pub enum ClosingFileStep {
+    /// 等待全部已中止或关闭中的写入句柄回报 [`crate::pure::effect::WriteEvent::HandleClosed`]，
+    /// 确保不再有任何在途写盘批次后再执行 `SyncFile -> CloseFile`
+    DrainingWriters {
+        pending_handles: Vec<WriteHandleId>,
+        then: CloseThen,
+    },
     Syncing {
         op_id: OpId,
         then: CloseThen,
@@ -246,7 +252,11 @@ impl ClosingFileState {
     #[inline]
     pub const fn engine_phase(&self) -> EnginePhase {
         match &self.step {
-            ClosingFileStep::Syncing {
+            ClosingFileStep::DrainingWriters {
+                then: CloseThen::Fail(_),
+                ..
+            }
+            | ClosingFileStep::Syncing {
                 then: CloseThen::Fail(_),
                 ..
             }
@@ -254,7 +264,8 @@ impl ClosingFileState {
                 then: CloseThen::Fail(_),
                 ..
             } => EnginePhase::Failing,
-            ClosingFileStep::Syncing { .. }
+            ClosingFileStep::DrainingWriters { .. }
+            | ClosingFileStep::Syncing { .. }
             | ClosingFileStep::Closing { .. }
             | ClosingFileStep::Renaming { .. } => EnginePhase::Finalizing,
         }
@@ -264,7 +275,13 @@ impl ClosingFileState {
     #[inline]
     pub const fn completing_total_bytes(&self) -> Option<u64> {
         match &self.step {
-            ClosingFileStep::Syncing {
+            ClosingFileStep::DrainingWriters {
+                then:
+                    CloseThen::Complete { total_bytes, .. }
+                    | CloseThen::RenameThenComplete { total_bytes, .. },
+                ..
+            }
+            | ClosingFileStep::Syncing {
                 then:
                     CloseThen::Complete { total_bytes, .. }
                     | CloseThen::RenameThenComplete { total_bytes, .. },
@@ -277,7 +294,11 @@ impl ClosingFileState {
                 ..
             }
             | ClosingFileStep::Renaming { total_bytes, .. } => Some(*total_bytes),
-            ClosingFileStep::Syncing {
+            ClosingFileStep::DrainingWriters {
+                then: CloseThen::Fail(_),
+                ..
+            }
+            | ClosingFileStep::Syncing {
                 then: CloseThen::Fail(_),
                 ..
             }

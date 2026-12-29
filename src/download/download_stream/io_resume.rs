@@ -93,25 +93,15 @@ pub(super) fn collect_unfinished_ranges(
 }
 
 /// 计算断点续传所需的本地文件最小已落盘字节长度，防止文件缺失或被截断时被 `set_len` 静默填零。
+///
+/// 直接委托 [`crate::pure::resume::required_resume_file_len`]，确保新旧引擎对空洞间隙与
+/// `file_size == None` 边界判定完全一致。
 pub(super) fn required_resume_file_len(
     downloaded_offset: u64,
     unfinished_ranges: &[(u64, u64)],
     file_size: Option<u64>,
 ) -> u64 {
-    if unfinished_ranges.is_empty() {
-        return downloaded_offset;
-    }
-    let has_data_after_first_hole = unfinished_ranges.len() > 1
-        || unfinished_ranges
-            .last()
-            .is_some_and(|&(_, end)| file_size.is_some_and(|fs| end < fs));
-    if has_data_after_first_hole {
-        file_size
-            .unwrap_or(downloaded_offset)
-            .max(downloaded_offset)
-    } else {
-        unfinished_ranges[0].0.max(downloaded_offset)
-    }
+    crate::pure::resume::required_resume_file_len(downloaded_offset, unfinished_ranges, file_size)
 }
 
 /// 尝试以 Direct I/O 标志打开同路径的辅助写盘句柄（Windows `FILE_FLAG_NO_BUFFERING` / Linux `O_DIRECT`）。
@@ -188,6 +178,16 @@ mod tests {
         assert_eq!(
             required_resume_file_len(32768, &[(32768, 65536)], Some(65536)),
             32768
+        );
+        // file_size == None 且存在空洞间隙（[4096, 16384) 已落盘）时至少要求 16384 字节
+        assert_eq!(
+            required_resume_file_len(0, &[(0, 4096), (16384, 24576)], None),
+            16384
+        );
+        // 相邻空洞间无已落盘数据时不虚增要求长度
+        assert_eq!(
+            required_resume_file_len(0, &[(0, 4096), (4096, 8192)], None),
+            0
         );
     }
 

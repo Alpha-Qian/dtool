@@ -14,9 +14,9 @@ use crate::download::interface::DownloadProgress;
 use crate::download::result::ConnectionMode;
 use crate::pure::config::NormalizedConfig;
 use crate::pure::effect::{
-    ChunkId, ChunkMeta, Effect, Event, FileId, HookEffect, IdGen, NetEffect, NetEvent, RequestId,
-    ResponseHeadEvent, StreamId, StreamReadMode, TimerEffect, TimerEvent, TimerId, TimerKind,
-    WorkerId, WriteEffect, WriteEvent, WriteHandleId,
+    ChunkId, ChunkMeta, Effect, Event, FileId, HookEffect, HopOptions, IdGen, NetEffect, NetEvent,
+    RequestId, ResponseHeadEvent, StreamId, StreamReadMode, TimerEffect, TimerEvent, TimerId,
+    TimerKind, WorkerId, WriteEffect, WriteEvent, WriteHandleId,
 };
 use crate::pure::error::{PureError, PureIoError};
 use crate::pure::range_table::{RangeKey, RangeTable};
@@ -491,11 +491,19 @@ impl Worker {
     }
 
     /// 取消当前工作者持有的所有在途请求、流、定时器，并中止开放写入句柄。
-    pub fn cancel(&mut self, store: &mut TaskRangeStore, out: &mut Vec<Effect>) {
+    ///
+    /// 若该工作者存在尚未关闭的写入句柄（`Streaming` 或 `Closing`），
+    /// 返回其 [`WriteHandleId`] 以便上层引擎在 `DrainingWriters` 阶段严格等待
+    /// [`WriteEvent::HandleClosed`] 到齐后再执行 `SyncFile -> CloseFile`。
+    pub fn cancel(
+        &mut self,
+        store: &mut TaskRangeStore,
+        out: &mut Vec<Effect>,
+    ) -> Option<WriteHandleId> {
         if self.is_terminal() {
-            return;
+            return None;
         }
-        match &mut self.state {
+        let pending_handle = match &mut self.state {
             WorkerState::Streaming(pump) => {
                 store.active_connections = store.active_connections.saturating_sub(1);
                 pump.disarm_read_timer(out);
@@ -508,9 +516,9 @@ impl Worker {
                         pump.meta.start_pos.saturating_add(pump.meta.advanced_bytes),
                     );
                 }
-                out.push(Effect::Write(WriteEffect::AbortAndClose {
-                    handle_id: pump.core.handle_id,
-                }));
+                let handle_id = pump.core.handle_id;
+                out.push(Effect::Write(WriteEffect::AbortAndClose { handle_id }));
+                Some(handle_id)
             }
             WorkerState::Closing(closing) => {
                 if let CloseDisposition::Ok {
@@ -529,22 +537,25 @@ impl Worker {
                         closing.start_pos.saturating_add(closing.advanced_bytes),
                     );
                 }
-                out.push(Effect::Write(WriteEffect::AbortAndClose {
-                    handle_id: closing.handle_id,
-                }));
+                let handle_id = closing.handle_id;
+                out.push(Effect::Write(WriteEffect::AbortAndClose { handle_id }));
+                Some(handle_id)
             }
             WorkerState::Backoff(backoff) => {
                 out.push(Effect::Timer(TimerEffect::Cancel {
                     timer_id: backoff.timer_id,
                 }));
+                None
             }
             WorkerState::Dialing(dial) => {
                 out.extend(dial.redirect.cancel_effects());
+                None
             }
-            WorkerState::Done | WorkerState::Failed(_) => return,
-        }
+            WorkerState::Done | WorkerState::Failed(_) => return None,
+        };
         self.state = WorkerState::Done;
         store.note_worker_finished();
+        pending_handle
     }
 
     /// 唯一单点事件入口：
@@ -569,6 +580,28 @@ impl Worker {
                     pump.meta.wire_body_bytes.saturating_add(chunk.wire_len as u64);
                 pump.meta.has_trailing_bytes |= chunk.has_trailing_bytes;
 
+                if chunk.len == 0 {
+                    out.push(Effect::Write(WriteEffect::RecycleChunk {
+                        chunk_id: chunk.id,
+                    }));
+                    let cur_rem = env.store.ranges.remaining(pump.meta.range_key);
+                    self.swap_state(env, |state, env| match state {
+                        WorkerState::Streaming(pump) => {
+                            let err = if cur_rem == 0 {
+                                None
+                            } else {
+                                Some(PureError::UnexpectedEof {
+                                    expected: pump.meta.requested_len,
+                                    actual: pump.meta.requested_len.saturating_sub(cur_rem),
+                                })
+                            };
+                            enter_closing(pump, err, env.store, out)
+                        }
+                        other => other,
+                    });
+                    return true;
+                }
+
                 let (accepted, finished) = env.store.ranges.advance_range(pump.meta.range_key, chunk.len);
                 pump.meta.advanced_bytes = pump.meta.advanced_bytes.saturating_add(accepted);
 
@@ -580,8 +613,19 @@ impl Worker {
                 out.push(Effect::Write(WriteEffect::RecycleChunk {
                     chunk_id: chunk.id,
                 }));
+                let cur_rem = env.store.ranges.remaining(pump.meta.range_key);
                 self.swap_state(env, |state, env| match state {
-                    WorkerState::Streaming(pump) => enter_closing(pump, None, env.store, out),
+                    WorkerState::Streaming(pump) => {
+                        let err = if cur_rem == 0 {
+                            None
+                        } else {
+                            Some(PureError::UnexpectedEof {
+                                expected: pump.meta.requested_len,
+                                actual: pump.meta.requested_len.saturating_sub(cur_rem),
+                            })
+                        };
+                        enter_closing(pump, err, env.store, out)
+                    }
                     other => other,
                 });
                 true
@@ -1131,8 +1175,15 @@ fn begin_dial_attempt(
         .config
         .connect_timeout
         .map(|dur| (env.ids.next_timer(), dur));
-    let (redirect, effs) =
-        RedirectMachine::start(url, headers, true, env.config.max_redirects, req_id, timeout);
+    let (redirect, effs) = RedirectMachine::start(
+        url,
+        headers,
+        true,
+        HopOptions::from_config(env.config),
+        env.config.max_redirects,
+        req_id,
+        timeout,
+    );
     out.extend(effs);
 
     WorkerState::Dialing(Box::new(DialState {
@@ -1283,6 +1334,80 @@ mod tests {
             })
         );
         assert_eq!(env.store.active_workers, 0);
+    }
+
+    #[test]
+    fn fixed_stream_zero_len_chunk_triggers_unexpected_eof_and_recycles_chunk() {
+        let config = NormalizedConfig::from(PureDownloadConfig {
+            max_retries: 0,
+            ..Default::default()
+        });
+        let strategy = test_strategy();
+        let mut store = TaskRangeStore::new(0, Some(16_384));
+        let key = store.ranges.insert_range(0, 16_384).unwrap();
+        let mut ids = IdGen::new();
+        let mut out = Vec::new();
+        let mut env = WorkerEnv {
+            config: &config,
+            strategy: &strategy,
+            file_id: FileId(1),
+            direct_io_enabled: true,
+            store: &mut store,
+            ids: &mut ids,
+        };
+        let wid = env.ids.next_worker();
+        let mut w = Worker::start(
+            wid,
+            WorkerInit::ExistingDirect {
+                range_key: key,
+                start_pos: 0,
+                requested_len: 16_384,
+                stream_id: StreamId(1),
+                version: HttpVersion::Http2,
+                connection_close: false,
+            },
+            &mut env,
+            &mut out,
+        );
+        let handle_id = out
+            .iter()
+            .find_map(|e| match e {
+                Effect::Write(WriteEffect::OpenHandle { handle_id, .. }) => Some(*handle_id),
+                _ => None,
+            })
+            .unwrap();
+        out.clear();
+
+        assert!(w.handle_event(
+            WorkerEvent::StreamChunk {
+                stream_id: StreamId(1),
+                chunk: ChunkMeta::exact(ChunkId(99), 0),
+            },
+            &mut env,
+            &mut out,
+        ));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Effect::Write(WriteEffect::RecycleChunk {
+                chunk_id: ChunkId(99)
+            })
+        )));
+        assert!(w.handle_event(
+            WorkerEvent::HandleClosed {
+                handle_id,
+                result: Ok(()),
+            },
+            &mut env,
+            &mut out,
+        ));
+        assert_eq!(
+            w.failed_error(),
+            Some(&PureError::UnexpectedEof {
+                expected: 16_384,
+                actual: 0,
+            })
+        );
+        assert!(!env.store.ranges.is_empty(), "未完成区间不得被错误移除");
     }
 
     #[test]

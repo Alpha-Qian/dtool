@@ -33,6 +33,9 @@ pub struct TaskInitedError {
     pub checkpoint: PackedTaskMeta,
     /// 已解析确定的最终目标落盘路径（便于目录输出模式下自动保存 `.dtool.meta` 侧车文件）
     pub output_path: Option<PathBuf>,
+    /// 当数据仍停留在独立 `.dtool.part` 临时文件而尚未原子落位至 `output_path` 时为 `Some(part_path)`；
+    /// 直接写入 `output_path` 时为 `None`
+    pub working_path: Option<PathBuf>,
 }
 
 /// 顶层统一任务失败类型，区分初始化前失败与初始化后可恢复失败。
@@ -82,6 +85,14 @@ impl TaskFailure {
             Self::Inited(e) => e.output_path.as_deref(),
         }
     }
+
+    /// 若任务已初始化且数据仍停留在独立 `.dtool.part` 临时文件中，返回该工作路径。
+    pub fn working_path(&self) -> Option<&Path> {
+        match self {
+            Self::Uninited(_) => None,
+            Self::Inited(e) => e.working_path.as_deref(),
+        }
+    }
 }
 
 /// 实际执行的下载连接模式。
@@ -89,7 +100,7 @@ impl TaskFailure {
 pub enum ConnectionMode {
     /// 单流下载（或从 Sniffing 平滑回退到单流）
     SingleConnect,
-    /// 多流并发分段下载（记录本任务实际启动的分段流数量，保留历史拼写 `MutiConnect`）
+    /// 多流并发分段下载（记录本任务的并发分段流数量；`pure/` 引擎口径为历史峰值并发工作者数，保留历史拼写 `MutiConnect`）
     MutiConnect(usize),
 }
 

@@ -37,9 +37,9 @@ mod sim_tests;
 pub use config::{NormalizedConfig, OutputTarget, PureDownloadConfig};
 pub use effect::{
     BatchId, ChunkId, ChunkMeta, Effect, Event, FileId, FsEffect, FsEvent, HeaderSlice,
-    HookEffect, IdGen, NetEffect, NetEvent, OpId, OpenedFile, RequestId, ResponseHeadEvent,
-    StreamId, StreamReadMode, TimerEffect, TimerEvent, TimerId, TimerKind, WorkerId, WriteEffect,
-    WriteEvent, WriteHandleId,
+    HookEffect, HopOptions, IdGen, NetEffect, NetEvent, OpId, OpenedFile, RequestId,
+    ResponseHeadEvent, SendHopRequest, StreamId, StreamReadMode, TimerEffect, TimerEvent, TimerId,
+    TimerKind, WorkerId, WriteEffect, WriteEvent, WriteHandleId,
 };
 pub use engine::{DownloadEngine, EnginePhase};
 pub use error::{
@@ -75,6 +75,6 @@ pub use worker::{
 };
 pub use writer::{
     HandleState, MAX_DIRECT_GATHER_BYTES, MAX_IOV_BUFFERS_PER_BATCH, PlannedWriteBatch,
-    PushOutcome, QueuedChunk, WriteHandle, WriterEffect, WriterScheduler,
-    is_batch_direct_io_eligible, is_direct_io_fallback_error, split_write_batches,
+    PushOutcome, QueuedChunk, WriteHandle, WriterBridge, WriterEffect, WriterIoEffect,
+    WriterScheduler, is_batch_direct_io_eligible, is_direct_io_fallback_error, split_write_batches,
 };

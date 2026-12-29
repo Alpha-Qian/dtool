@@ -430,7 +430,9 @@ fn is_fatal_non_retryable(err: &DownloadError) -> bool {
     match err {
         DownloadError::ValidatorMismatch
         | DownloadError::Io(_)
-        | DownloadError::InvalidUrl(_, _) => true,
+        | DownloadError::InvalidUrl(_, _)
+        | DownloadError::RetriesExhausted { .. }
+        | DownloadError::TaskCancelled => true,
         DownloadError::Transport(TransportError::Header(header_err)) => match header_err {
             HeaderError::ValidatorMismatch
             | HeaderError::ContentRangeMismatch { .. }

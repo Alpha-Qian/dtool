@@ -233,48 +233,15 @@ where
 
 // ───────────────────────── 重定向 ─────────────────────────
 
-/// 解析 `Location` 响应头：支持绝对 URL、`//authority/path`、`/abs/path` 与相对路径。
+/// 连续 `1xx` 临时响应最大允许次数（与 `pure::redirect::MAX_INTERIM_1XX` 对齐）。
+pub(crate) const MAX_INTERIM_1XX: usize = 16;
+
+/// 解析 `Location` 响应头：委托 [`crate::pure::redirect::resolve_location`] 执行完整 RFC 3986
+/// 校验（支持绝对 URL、`//authority/path`、`/abs/path`、纯查询 `?q`、目录相对路径、`.`/`..` 归并、
+/// `#fragment` 剥离与非法 scheme/控制字符拦截）。
 pub(crate) fn resolve_location(base: &Uri, value: &[u8]) -> Result<Uri, H1Error> {
-    let raw = std::str::from_utf8(value)
-        .map_err(|_| H1Error::BadResponse("Location 不是合法 UTF-8"))?
-        .trim();
-    if raw.is_empty() {
-        return Err(H1Error::BadResponse("Location 为空"));
-    }
-
-    // 1. 协议相对 URL："//cdn.example.com/file"
-    if let Some(rest) = raw.strip_prefix("//") {
-        let scheme = base.scheme_str().unwrap_or("http");
-        return format!("{scheme}://{rest}")
-            .parse::<Uri>()
-            .map_err(|_| H1Error::BadResponse("协议相对 Location 格式非法"));
-    }
-
-    // 2. 尝试直接解析为完整 URL（含 scheme）
-    if let Ok(loc) = raw.parse::<Uri>()
-        && loc.scheme().is_some()
-    {
-        return Ok(loc);
-    }
-
-    // 3. 站点根相对路径 "/path?query" 或当前目录相对路径 "sub/file"
-    let mut parts = base.clone().into_parts();
-    let new_pq = if raw.starts_with('/') {
-        raw.to_string()
-    } else {
-        let base_path = base.path();
-        let dir = match base_path.rfind('/') {
-            Some(idx) => &base_path[..=idx],
-            None => "/",
-        };
-        format!("{dir}{raw}")
-    };
-    parts.path_and_query = Some(
-        new_pq
-            .parse()
-            .map_err(|_| H1Error::BadResponse("相对 Location 路径非法"))?,
-    );
-    Uri::from_parts(parts).map_err(|_| H1Error::BadResponse("无法拼接重定向 URL"))
+    crate::pure::redirect::resolve_location(base, value)
+        .map_err(|_| H1Error::BadResponse("重定向 Location 格式无效或协议不受支持"))
 }
 
 enum RedirectProbe {
@@ -381,11 +348,16 @@ where
         write_res.map_err(|e| Ok(H1Error::Io(e)))?;
 
         buffer.clear();
-        // 跳过 100 Continue / 103 Early Hints 等 1xx 临时响应头（101 除外）
+        // 跳过 100 Continue / 103 Early Hints 等 1xx 临时响应头（101 除外），带连续次数上限防护
+        let mut interim_1xx = 0usize;
         let (head_len, next) = loop {
             let head_len = read_head(&mut stream, buffer).await.map_err(Ok)?;
             match inspect_redirect_head(&url, &buffer[..head_len], cookie_jar).map_err(Ok)? {
                 RedirectProbe::Skip1xx => {
+                    interim_1xx += 1;
+                    if interim_1xx > MAX_INTERIM_1XX {
+                        return Err(Ok(H1Error::BadResponse("超过连续 1xx 临时响应上限")));
+                    }
                     buffer.drain(..head_len);
                     continue;
                 }

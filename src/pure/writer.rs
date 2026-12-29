@@ -1,16 +1,25 @@
-//! Sans-I/O 集中式写入缓冲、软上限背压与 Direct I/O 分批调度器。
+//! Sans-I/O 集中式写入缓冲、软上限背压与 Direct I/O 分批调度器（含 [`WriterBridge`] 协议适配层）。
 //!
 //! 采用扁平 [`WriteHandle`] 结构体 + [`HandleState`] 状态枚举与稠密 `Vec<WriteHandle>` 槽位表，
 //! 零 `HashMap`、零 `PhantomData`、零 `Transitioning` 占位态、零 `unreachable!()`：
 //! - 支持边缘触发入队、全局软上限背压（`max_buffered_size`）、反死锁兜底刷盘；
 //! - 支持 512-IOV / 4 MiB Direct I/O 分批与文件系统不支持时的零克隆降级重放；
 //! - 每次 `open_handle` 均分配单调递增代数 `generation`，彻底杜绝同 `handle_id` 覆盖时的 ABA 错乱与块泄漏；
-//! - 复用 `Vec<QueuedChunk>` 容量池，稳态每批落盘零克隆、零额外 `Vec` 分配。
+//! - 复用 `Vec<QueuedChunk>` 容量池，稳态每批落盘零克隆、零额外 `Vec` 分配；
+//! - 通过 [`WriterBridge`] 将 [`crate::pure::engine::DownloadEngine`] 的 [`crate::pure::effect::WriteEffect`] /
+//!   [`crate::pure::effect::WriteEvent`] 协议与多任务共享 [`WriterScheduler`] 无缝桥接。
+//!
+//! ## 与旧 `write_client` 的有意架构演进说明
+//! - **跨平台 4 MiB Direct I/O 批次上限**：调度层统一按 [`MAX_DIRECT_GATHER_BYTES`] 切分，与 Windows `WriteFileGather` 硬件限制对齐；
+//! - **句柄级永久 Direct I/O 降级**：一旦底层文件系统/驱动返回不支持，关闭该句柄后续全部批次的 Direct I/O 路由，避免重复触发失败重试；
+//! - **全量尾块统一经 `flush_queue` 单在途提交**：消除多协程与后台写入器对同一文件的并发落盘竞争；
+//! - **单块部分对齐尾页拆分**：保持调度层 `ChunkId` 所有权 1:1 映射不分裂；若未来运行时需极致尾页吞吐，
+//!   可在执行单块 `prefer_direct_io == false` 且 `addr_aligned_4k && len > 4096` 批次时原地按整页前缀 + 尾块拆分写入。
 
 use std::collections::VecDeque;
 use std::io;
 
-use crate::pure::effect::{BatchId, ChunkId, FileId, WriteHandleId};
+use crate::pure::effect::{BatchId, ChunkId, FileId, WriteEffect, WriteEvent, WriteHandleId};
 use crate::pure::error::PureIoError;
 use crate::pure::schedule::ALIGN;
 
@@ -157,9 +166,9 @@ pub enum HandleState {
     Queued,
     /// 后台正在异步落盘中（`requeued` 表示在途期间已再次请求排队）
     Writing { requeued: bool },
-    /// 已请求优雅刷盘关闭，等待在途批次与残余缓冲写完
-    Closing,
-    /// 取消托孤态（待在途批次结束后自动清理）
+    /// 已请求优雅刷盘关闭，等待在途批次与残余缓冲写完（`requeued` 防止重复入队 `flush_queue`）
+    Closing { requeued: bool },
+    /// 取消托孤态（待在途批次结束后自动清理并通知 `NotifyHandleClosed`）
     Aborted,
     /// 后台写盘失败，等待调用方提取首个 I/O 错误
     Failed(PureIoError),
@@ -403,7 +412,7 @@ impl WriterScheduler {
                         "写入句柄已因先前错误毒化",
                     ));
                 }
-                HandleState::Closing => {
+                HandleState::Closing { .. } => {
                     out.push(WriterEffect::RecycleChunks(vec![chunk]));
                     return PushOutcome::Rejected(PureIoError::new(
                         io::ErrorKind::BrokenPipe,
@@ -416,6 +425,12 @@ impl WriterScheduler {
                         io::ErrorKind::BrokenPipe,
                         "写入句柄已中止",
                     ));
+                }
+                HandleState::Idle | HandleState::Queued | HandleState::Writing { .. }
+                    if chunk.len == 0 =>
+                {
+                    out.push(WriterEffect::RecycleChunks(vec![chunk]));
+                    return PushOutcome::Accepted;
                 }
                 HandleState::Idle => {
                     let prev_bp = h.backpressured;
@@ -522,44 +537,60 @@ impl WriterScheduler {
                 });
             }
             HandleState::Idle => {
-                self.handles[idx].state = HandleState::Closing;
+                self.handles[idx].state = HandleState::Closing { requeued: true };
                 self.flush_queue.push_back(handle_id);
                 self.pump_next_batch(out);
             }
-            HandleState::Queued | HandleState::Writing { .. } => {
-                self.handles[idx].state = HandleState::Closing;
+            HandleState::Queued => {
+                self.handles[idx].state = HandleState::Closing { requeued: true };
                 self.pump_next_batch(out);
             }
-            HandleState::Closing | HandleState::Aborted => {}
+            HandleState::Writing { requeued } => {
+                self.handles[idx].state = HandleState::Closing { requeued };
+                self.pump_next_batch(out);
+            }
+            HandleState::Closing { .. } | HandleState::Aborted => {}
         }
     }
 
-    /// 立即中止句柄（无在途写入时立刻删除并回收缓冲；有在途写入时切入 `Aborted` 托孤态）。
+    /// 立即中止句柄（无在途写入时立刻删除、回收缓冲并通知 `NotifyHandleClosed`；
+    /// 存在该句柄的在途写盘批次时切入 `Aborted` 托孤态，待在途批次完成后再回收并发射 `NotifyHandleClosed`）。
     pub fn abort_handle(&mut self, handle_id: WriteHandleId, out: &mut Vec<WriterEffect>) {
         let Some(idx) = self.find_idx(handle_id) else {
+            out.push(WriterEffect::NotifyHandleClosed {
+                handle_id,
+                result: Ok(()),
+            });
             return;
         };
 
-        let discarded = match self.handles[idx].state {
-            HandleState::Idle
-            | HandleState::Queued
-            | HandleState::Failed(_)
-            | HandleState::Poisoned => self.remove_at(idx).chunks,
-            HandleState::Writing { .. } | HandleState::Closing => {
-                let h = &mut self.handles[idx];
-                let was_bp = h.backpressured;
-                h.backpressured = false;
-                h.buffered_len = 0;
-                h.state = HandleState::Aborted;
-                let chunks = std::mem::take(&mut h.chunks);
-                self.update_backpressure_count(was_bp, false);
-                chunks
-            }
-            HandleState::Aborted => Vec::new(),
-        };
+        let is_in_flight = self.in_flight.as_ref().is_some_and(|f| {
+            f.handle_id == handle_id && f.handle_gen == self.handles[idx].generation
+        });
 
+        if is_in_flight {
+            let h = &mut self.handles[idx];
+            if matches!(h.state, HandleState::Aborted) {
+                return;
+            }
+            let was_bp = h.backpressured;
+            h.backpressured = false;
+            h.buffered_len = 0;
+            h.state = HandleState::Aborted;
+            let discarded = std::mem::take(&mut h.chunks);
+            self.update_backpressure_count(was_bp, false);
+            self.reclaim_discarded(discarded, out);
+            self.maybe_wake_backpressured(out);
+            return;
+        }
+
+        let discarded = self.remove_at(idx).chunks;
         self.reclaim_discarded(discarded, out);
         self.maybe_wake_backpressured(out);
+        out.push(WriterEffect::NotifyHandleClosed {
+            handle_id,
+            result: Ok(()),
+        });
         self.pump_next_batch(out);
     }
 
@@ -630,6 +661,10 @@ impl WriterScheduler {
             if let Some(i) = live_idx {
                 let removed = self.remove_at(i);
                 self.reclaim_discarded(removed.chunks, out);
+                out.push(WriterEffect::NotifyHandleClosed {
+                    handle_id: inflight.handle_id,
+                    result: Ok(()),
+                });
             }
             self.maybe_wake_backpressured(out);
             self.pump_next_batch(out);
@@ -677,7 +712,7 @@ impl WriterScheduler {
                                 HandleState::Idle
                             };
                         }
-                        HandleState::Closing if self.handles[i].chunks.is_empty() => {
+                        HandleState::Closing { .. } if self.handles[i].chunks.is_empty() => {
                             let removed = self.remove_at(i);
                             self.return_chunk_vec(removed.chunks);
                             out.push(WriterEffect::NotifyHandleClosed {
@@ -685,12 +720,19 @@ impl WriterScheduler {
                                 result: Ok(()),
                             });
                         }
-                        HandleState::Closing => {
-                            self.flush_queue.push_back(handle_id);
+                        HandleState::Closing { requeued } => {
+                            if !requeued {
+                                self.handles[i].state = HandleState::Closing { requeued: true };
+                                self.flush_queue.push_back(handle_id);
+                            }
                         }
                         HandleState::Aborted => {
                             let removed = self.remove_at(i);
                             self.reclaim_discarded(removed.chunks, out);
+                            out.push(WriterEffect::NotifyHandleClosed {
+                                handle_id,
+                                result: Ok(()),
+                            });
                         }
                         _ => {}
                     }
@@ -704,11 +746,17 @@ impl WriterScheduler {
                     match self.handles[i].state {
                         HandleState::Writing { .. } => {
                             let discarded = std::mem::take(&mut self.handles[i].chunks);
+                            let was_bp = self.handles[i].backpressured;
+                            self.handles[i].backpressured = false;
                             self.handles[i].buffered_len = 0;
                             self.handles[i].state = HandleState::Failed(io_err);
+                            self.update_backpressure_count(was_bp, false);
                             self.reclaim_discarded(discarded, out);
+                            if was_bp {
+                                out.push(WriterEffect::WakeBackpressured(vec![handle_id]));
+                            }
                         }
-                        HandleState::Closing => {
+                        HandleState::Closing { .. } => {
                             let removed = self.remove_at(i);
                             self.reclaim_discarded(removed.chunks, out);
                             out.push(WriterEffect::NotifyHandleClosed {
@@ -719,6 +767,10 @@ impl WriterScheduler {
                         HandleState::Aborted => {
                             let removed = self.remove_at(i);
                             self.reclaim_discarded(removed.chunks, out);
+                            out.push(WriterEffect::NotifyHandleClosed {
+                                handle_id,
+                                result: Ok(()),
+                            });
                         }
                         _ => {}
                     }
@@ -809,7 +861,7 @@ impl WriterScheduler {
                     );
                     return;
                 }
-                HandleState::Closing if self.handles[idx].chunks.is_empty() => {
+                HandleState::Closing { .. } if self.handles[idx].chunks.is_empty() => {
                     let removed = self.remove_at(idx);
                     self.return_chunk_vec(removed.chunks);
                     out.push(WriterEffect::NotifyHandleClosed {
@@ -817,13 +869,14 @@ impl WriterScheduler {
                         result: Ok(()),
                     });
                 }
-                HandleState::Closing => {
+                HandleState::Closing { .. } => {
                     let replacement = self.pop_chunk_vec();
                     let h = &mut self.handles[idx];
                     let handle_gen = h.generation;
                     let file_id = h.file_id;
                     let direct_io = h.direct_io_enabled;
                     let (offset, total_len, chunks) = h.take_batch(replacement);
+                    h.state = HandleState::Closing { requeued: false };
                     self.start_batches_owned(
                         hid, handle_gen, file_id, offset, total_len, direct_io, chunks, out,
                     );
@@ -878,9 +931,10 @@ impl WriterScheduler {
 
         // 单批次零分配快速路径：满足 <= 512 IOV 且无需切分时直接移交 `chunks` 所有权
         if chunks.len() <= MAX_IOV_BUFFERS_PER_BATCH {
-            let direct_ok = total_len <= MAX_DIRECT_GATHER_BYTES
-                && is_batch_direct_io_eligible(direct_io_enabled, offset, &chunks);
-            let single_buffered = !direct_io_enabled;
+            let direct_eligible = is_batch_direct_io_eligible(direct_io_enabled, offset, &chunks);
+            let direct_ok =
+                direct_eligible && (total_len <= MAX_DIRECT_GATHER_BYTES || chunks.len() == 1);
+            let single_buffered = !direct_eligible && (!direct_io_enabled || chunks.len() == 1);
             if direct_ok || single_buffered {
                 let batch_id = self.alloc_batch_id();
                 out.push(WriterEffect::SubmitBatch {
@@ -931,6 +985,213 @@ impl WriterScheduler {
             prefer_direct_io: first.prefer_direct_io,
             remaining_batches: planned,
         });
+    }
+}
+
+// ───────────────────────── DownloadEngine <-> WriterScheduler 纯协议桥接层 ─────────────────────────
+
+/// 经 [`WriterBridge`] 适配后输出给运行时磁盘 I/O 与内存池层的副作用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriterIoEffect {
+    /// 提交一个连续的定位向量化写盘批次（完成后将 `chunks` 原样交回 [`WriterBridge::on_batch_completed`]）
+    SubmitBatch {
+        batch_id: BatchId,
+        handle_id: WriteHandleId,
+        file_id: FileId,
+        offset: u64,
+        prefer_direct_io: bool,
+        chunks: Vec<QueuedChunk>,
+    },
+    /// 批量归还已完成或已丢弃的零拷贝缓冲块到 `MemPool`（调用方可随后调用 [`WriterBridge::return_chunk_vec`] 归还空向量容量）
+    RecycleChunks(Vec<QueuedChunk>),
+    /// 归还引擎直接丢弃的单个零拷贝缓冲块到 `MemPool`
+    RecycleChunkId(ChunkId),
+}
+
+/// 纯 Sans-I/O 协议桥接器：将单任务 [`crate::pure::engine::DownloadEngine`] 的
+/// [`WriteEffect`] / [`WriteEvent`] 协议与全局跨任务 [`WriterScheduler`] 无缝对接。
+///
+/// 职责契约：
+/// - `WriteEffect::PushChunk` -> `WriterScheduler::push_chunk`：
+///   - `PushOutcome::Accepted` => 立即回传 `WriteEvent::ChunkAccepted(Ok(()))`；
+///   - `PushOutcome::Backpressured` => 暂存 `(handle_id, chunk_id)`，待收到 `WriterEffect::WakeBackpressured` 时回传 `ChunkAccepted(Ok(()))`；
+///   - `PushOutcome::Rejected(err)` => 立即回传 `WriteEvent::ChunkAccepted(Err(err))`。
+/// - `WriteEffect::FlushAndClose` / `WriteEffect::AbortAndClose` => 统一以 `WriterEffect::NotifyHandleClosed` 驱动回传 `WriteEvent::HandleClosed`
+///   （若存在在途写盘批次，严格等待 `on_batch_completed` 结束后才回传 `HandleClosed`）。
+/// - 多任务共享同一 [`WriterBridge`] 时，由外层运行时保证各任务传入全局唯一的 [`WriteHandleId`] 与 [`FileId`] 命名空间。
+pub struct WriterBridge {
+    scheduler: WriterScheduler,
+    backpressured_acks: Vec<(WriteHandleId, ChunkId)>,
+    scratch_effects: Vec<WriterEffect>,
+}
+
+impl WriterBridge {
+    /// 创建桥接器及其内部全局 [`WriterScheduler`]。
+    pub fn new(suggest_flush_size: usize, max_buffered_size: usize) -> Self {
+        Self {
+            scheduler: WriterScheduler::new(suggest_flush_size, max_buffered_size),
+            backpressured_acks: Vec::new(),
+            scratch_effects: Vec::new(),
+        }
+    }
+
+    /// 只读访问底层 [`WriterScheduler`]（用于监控总积压、在途状态与背压计数）。
+    #[inline]
+    pub const fn scheduler(&self) -> &WriterScheduler {
+        &self.scheduler
+    }
+
+    /// 归还已消费完毕的 `Vec<QueuedChunk>` 容量给内部向量池复用。
+    #[inline]
+    pub fn return_chunk_vec(&mut self, buf: Vec<QueuedChunk>) {
+        self.scheduler.return_chunk_vec(buf);
+    }
+
+    /// 消费一条来自 [`crate::pure::engine::DownloadEngine`] 的 [`WriteEffect`]，
+    /// 分别产出待执行的磁盘/池副作用 `io_out` 与待喂回引擎的 [`WriteEvent`] 列表 `events_out`。
+    ///
+    /// `addr_aligned_4k` 仅在 [`WriteEffect::PushChunk`] 时生效，表示运行时实际持有的数据块内存地址是否满足 4KB 对齐。
+    pub fn handle_write_effect(
+        &mut self,
+        effect: WriteEffect,
+        addr_aligned_4k: bool,
+        io_out: &mut Vec<WriterIoEffect>,
+        events_out: &mut Vec<WriteEvent>,
+    ) {
+        self.scratch_effects.clear();
+        match effect {
+            WriteEffect::OpenHandle {
+                handle_id,
+                file_id,
+                start_offset,
+                direct_io_enabled,
+            } => {
+                self.backpressured_acks.retain(|(hid, _)| *hid != handle_id);
+                self.scheduler.open_handle(
+                    handle_id,
+                    file_id,
+                    start_offset,
+                    direct_io_enabled,
+                    &mut self.scratch_effects,
+                );
+            }
+            WriteEffect::PushChunk {
+                handle_id,
+                chunk_id,
+                accept_len,
+            } => {
+                let outcome = self.scheduler.push_chunk(
+                    handle_id,
+                    QueuedChunk {
+                        id: chunk_id,
+                        len: accept_len,
+                        addr_aligned_4k,
+                    },
+                    &mut self.scratch_effects,
+                );
+                match outcome {
+                    PushOutcome::Accepted => {
+                        events_out.push(WriteEvent::ChunkAccepted {
+                            handle_id,
+                            chunk_id,
+                            result: Ok(()),
+                        });
+                    }
+                    PushOutcome::Backpressured => {
+                        self.backpressured_acks.push((handle_id, chunk_id));
+                    }
+                    PushOutcome::Rejected(err) => {
+                        events_out.push(WriteEvent::ChunkAccepted {
+                            handle_id,
+                            chunk_id,
+                            result: Err(err),
+                        });
+                    }
+                }
+            }
+            WriteEffect::RecycleChunk { chunk_id } => {
+                io_out.push(WriterIoEffect::RecycleChunkId(chunk_id));
+                return;
+            }
+            WriteEffect::FlushAndClose { handle_id } => {
+                self.scheduler
+                    .flush_and_close(handle_id, &mut self.scratch_effects);
+            }
+            WriteEffect::AbortAndClose { handle_id } => {
+                self.backpressured_acks.retain(|(hid, _)| *hid != handle_id);
+                self.scheduler
+                    .abort_handle(handle_id, &mut self.scratch_effects);
+            }
+        }
+        self.translate_scratch_effects(io_out, events_out);
+    }
+
+    /// 运行时完成一次 [`WriterIoEffect::SubmitBatch`] 后回调本方法，
+    /// 推进调度器并将产生的后续磁盘/池副作用与引擎写入事件分别写入 `io_out` 与 `events_out`。
+    pub fn on_batch_completed(
+        &mut self,
+        batch_id: BatchId,
+        chunks: Vec<QueuedChunk>,
+        result: Result<(), PureIoError>,
+        io_out: &mut Vec<WriterIoEffect>,
+        events_out: &mut Vec<WriteEvent>,
+    ) {
+        self.scratch_effects.clear();
+        self.scheduler
+            .on_batch_completed(batch_id, chunks, result, &mut self.scratch_effects);
+        self.translate_scratch_effects(io_out, events_out);
+    }
+
+    fn translate_scratch_effects(
+        &mut self,
+        io_out: &mut Vec<WriterIoEffect>,
+        events_out: &mut Vec<WriteEvent>,
+    ) {
+        for eff in self.scratch_effects.drain(..) {
+            match eff {
+                WriterEffect::SubmitBatch {
+                    batch_id,
+                    handle_id,
+                    file_id,
+                    offset,
+                    prefer_direct_io,
+                    chunks,
+                } => {
+                    io_out.push(WriterIoEffect::SubmitBatch {
+                        batch_id,
+                        handle_id,
+                        file_id,
+                        offset,
+                        prefer_direct_io,
+                        chunks,
+                    });
+                }
+                WriterEffect::RecycleChunks(chunks) => {
+                    io_out.push(WriterIoEffect::RecycleChunks(chunks));
+                }
+                WriterEffect::WakeBackpressured(handle_ids) => {
+                    for woken_id in handle_ids {
+                        let mut i = 0;
+                        while i < self.backpressured_acks.len() {
+                            if self.backpressured_acks[i].0 == woken_id {
+                                let (handle_id, chunk_id) = self.backpressured_acks.remove(i);
+                                events_out.push(WriteEvent::ChunkAccepted {
+                                    handle_id,
+                                    chunk_id,
+                                    result: Ok(()),
+                                });
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                WriterEffect::NotifyHandleClosed { handle_id, result } => {
+                    self.backpressured_acks.retain(|(hid, _)| *hid != handle_id);
+                    events_out.push(WriteEvent::HandleClosed { handle_id, result });
+                }
+            }
+        }
     }
 }
 
@@ -1135,6 +1396,13 @@ mod tests {
             e,
             WriterEffect::RecycleChunks(cs) if cs.len() == 1 && cs[0].id == ChunkId(1)
         )));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            WriterEffect::NotifyHandleClosed {
+                handle_id,
+                result: Ok(())
+            } if *handle_id == h1
+        )));
         assert_eq!(sched.handle_count(), 0);
         assert_eq!(sched.total_buffered(), 0);
         assert_eq!(sched.backpressured_count(), 0);
@@ -1292,5 +1560,246 @@ mod tests {
         assert_eq!(buffered_batches.len(), 2);
         assert_eq!(buffered_batches[0].total_len, 100);
         assert_eq!(buffered_batches[1].total_len, usize::MAX);
+    }
+
+    #[test]
+    fn writer_scheduler_p3_zero_len_closing_dedup_single_fast_path_and_queued_abort() {
+        // 1. 零长度块立即回收且不破坏 Direct I/O 判定
+        let mut sched = WriterScheduler::new(4096, 65536);
+        let h1 = WriteHandleId(1);
+        let mut out = Vec::new();
+        sched.open_handle(h1, FileId(1), 0, true, &mut out);
+        assert_eq!(
+            sched.push_chunk(
+                h1,
+                QueuedChunk {
+                    id: ChunkId(1),
+                    len: 0,
+                    addr_aligned_4k: false,
+                },
+                &mut out,
+            ),
+            PushOutcome::Accepted
+        );
+        assert!(out.iter().any(|e| matches!(
+            e,
+            WriterEffect::RecycleChunks(cs) if cs.len() == 1 && cs[0].id == ChunkId(1)
+        )));
+        assert_eq!(sched.total_buffered(), 0);
+        out.clear();
+
+        // 2. 单块非对齐快速路径 + 单块 > 4MiB 对齐保留 Direct I/O
+        sched.push_chunk(
+            h1,
+            QueuedChunk {
+                id: ChunkId(2),
+                len: 123,
+                addr_aligned_4k: false,
+            },
+            &mut out,
+        );
+        sched.flush_and_close(h1, &mut out);
+        let (b1, p1, c1) = out
+            .drain(..)
+            .find_map(|e| match e {
+                WriterEffect::SubmitBatch {
+                    batch_id,
+                    prefer_direct_io,
+                    chunks,
+                    ..
+                } => Some((batch_id, prefer_direct_io, chunks)),
+                _ => None,
+            })
+            .expect("单块非对齐应提交");
+        assert!(!p1);
+        sched.on_batch_completed(b1, c1, Ok(()), &mut out);
+        out.clear();
+
+        let h_big = WriteHandleId(2);
+        sched.open_handle(h_big, FileId(1), 0, true, &mut out);
+        sched.push_chunk(
+            h_big,
+            QueuedChunk {
+                id: ChunkId(3),
+                len: MAX_DIRECT_GATHER_BYTES + 4096,
+                addr_aligned_4k: true,
+            },
+            &mut out,
+        );
+        let (b_big, p_big, c_big) = out
+            .drain(..)
+            .find_map(|e| match e {
+                WriterEffect::SubmitBatch {
+                    batch_id,
+                    prefer_direct_io,
+                    chunks,
+                    ..
+                } => Some((batch_id, prefer_direct_io, chunks)),
+                _ => None,
+            })
+            .expect("单块 > 4MiB 对齐块应直接提交");
+        assert!(p_big, "单块 > 4MiB 对齐块仍应保持 prefer_direct_io=true");
+        sched.on_batch_completed(b_big, c_big, Ok(()), &mut out);
+        sched.flush_and_close(h_big, &mut out);
+        out.clear();
+
+        // 3. 排队中的 Closing 句柄被 abort 时立刻清理并发 NotifyHandleClosed（不泄漏槽位）
+        let ha = WriteHandleId(10);
+        let hb = WriteHandleId(11);
+        sched.open_handle(ha, FileId(1), 0, false, &mut out);
+        sched.open_handle(hb, FileId(1), 4096, false, &mut out);
+        sched.push_chunk(
+            ha,
+            QueuedChunk {
+                id: ChunkId(10),
+                len: 4096,
+                addr_aligned_4k: false,
+            },
+            &mut out,
+        );
+        let (ba, ca) = out
+            .drain(..)
+            .find_map(|e| match e {
+                WriterEffect::SubmitBatch {
+                    batch_id, chunks, ..
+                } => Some((batch_id, chunks)),
+                _ => None,
+            })
+            .unwrap();
+        // ha 在途写盘期间，hb 推数据并 flush_and_close 进入排队的 Closing，再 abort_handle(hb)
+        sched.push_chunk(
+            hb,
+            QueuedChunk {
+                id: ChunkId(11),
+                len: 4096,
+                addr_aligned_4k: false,
+            },
+            &mut out,
+        );
+        sched.flush_and_close(hb, &mut out);
+        out.clear();
+        sched.abort_handle(hb, &mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            WriterEffect::NotifyHandleClosed {
+                handle_id,
+                result: Ok(())
+            } if *handle_id == hb
+        )));
+        assert_eq!(sched.handle_count(), 1, "排队中的 Closing 句柄中止后应立即释放");
+        out.clear();
+        sched.on_batch_completed(ba, ca, Ok(()), &mut out);
+        sched.abort_handle(ha, &mut out);
+        assert_eq!(sched.handle_count(), 0);
+    }
+
+    #[test]
+    fn writer_bridge_backpressure_and_failed_handle_wake_without_deadlock() {
+        let mut bridge = WriterBridge::new(4096, 8192);
+        let mut io_out = Vec::new();
+        let mut ev_out = Vec::new();
+        let h1 = WriteHandleId(1);
+        let h2 = WriteHandleId(2);
+        bridge.handle_write_effect(
+            WriteEffect::OpenHandle {
+                handle_id: h1,
+                file_id: FileId(1),
+                start_offset: 0,
+                direct_io_enabled: false,
+            },
+            false,
+            &mut io_out,
+            &mut ev_out,
+        );
+        bridge.handle_write_effect(
+            WriteEffect::OpenHandle {
+                handle_id: h2,
+                file_id: FileId(1),
+                start_offset: 65536,
+                direct_io_enabled: false,
+            },
+            false,
+            &mut io_out,
+            &mut ev_out,
+        );
+
+        // h1 推 4096 -> 触发 SubmitBatch（进入 Writing）
+        bridge.handle_write_effect(
+            WriteEffect::PushChunk {
+                handle_id: h1,
+                chunk_id: ChunkId(1),
+                accept_len: 4096,
+            },
+            false,
+            &mut io_out,
+            &mut ev_out,
+        );
+        assert_eq!(ev_out.len(), 1);
+        let (b1, c1) = io_out
+            .drain(..)
+            .find_map(|e| match e {
+                WriterIoEffect::SubmitBatch {
+                    batch_id, chunks, ..
+                } => Some((batch_id, chunks)),
+                _ => None,
+            })
+            .unwrap();
+        ev_out.clear();
+
+        // h2 推 8192 使全局积压超限，随后 h1 在 Writing 期间再推 4096 触发背压
+        bridge.handle_write_effect(
+            WriteEffect::PushChunk {
+                handle_id: h2,
+                chunk_id: ChunkId(2),
+                accept_len: 8192,
+            },
+            false,
+            &mut io_out,
+            &mut ev_out,
+        );
+        bridge.handle_write_effect(
+            WriteEffect::PushChunk {
+                handle_id: h1,
+                chunk_id: ChunkId(3),
+                accept_len: 4096,
+            },
+            false,
+            &mut io_out,
+            &mut ev_out,
+        );
+        assert!(ev_out.is_empty(), "h1 与 h2 均被软上限背压挂起");
+
+        // b1 写盘失败 -> 即使 h2 仍占满 8192 >= max_buffered_size，h1 也必须被立刻唤醒而非死锁
+        bridge.on_batch_completed(
+            b1,
+            c1,
+            Err(PureIoError::new(io::ErrorKind::WriteZero, "disk full")),
+            &mut io_out,
+            &mut ev_out,
+        );
+        assert!(ev_out.iter().any(|e| matches!(
+            e,
+            WriteEvent::ChunkAccepted {
+                handle_id,
+                chunk_id,
+                result: Ok(())
+            } if *handle_id == h1 && *chunk_id == ChunkId(3)
+        )));
+
+        // h1 随后 FlushAndClose 立即拿到 Failed(io_err)
+        ev_out.clear();
+        bridge.handle_write_effect(
+            WriteEffect::FlushAndClose { handle_id: h1 },
+            false,
+            &mut io_out,
+            &mut ev_out,
+        );
+        assert!(ev_out.iter().any(|e| matches!(
+            e,
+            WriteEvent::HandleClosed {
+                handle_id,
+                result: Err(_)
+            } if *handle_id == h1
+        )));
     }
 }

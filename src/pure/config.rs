@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::download::client::DownloadConfig;
+use crate::download::client::{DownloadConfig, DownloadRequest};
 use crate::download::download_stream::OutputTarget as LegacyOutputTarget;
 use crate::headers_dsl::HeaderPlan;
 use crate::page_alloc::{DEFAULT_BUFFER_SIZE, PAGE_SIZE};
@@ -41,7 +41,14 @@ impl From<OutputTarget> for LegacyOutputTarget {
 
 /// 供纯 Sans-I/O 下载引擎使用的规范化配置。
 ///
-/// 通过 [`PureDownloadConfig::normalized`] 构造后，保证所有尺寸均满足 4KB 对齐与最小下界不变量。
+/// 通过 [`PureDownloadConfig::normalized`] 或 [`NormalizedConfig::new`] 构造后，
+/// 保证所有尺寸均满足 4KB 对齐与最小下界不变量。
+///
+/// ## 归属外层运行时（`Client`）管理的字段说明
+/// - `pool_initial_buffers`、`tls: TlsConfig` 以及推式 `ProgressHook` 属于运行时基础设施与传输连接器配置，
+///   由外层 `Client` 持有并在执行 [`crate::pure::effect::NetEffect::SendHop`] 或轮询
+///   [`crate::pure::engine::DownloadEngine::progress`] 时使用，不进入纯引擎内核；
+/// - 单任务覆盖项可通过 [`PureDownloadConfig::from_config_and_request`] 一次性合并生成。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PureDownloadConfig {
     /// 单任务最大并发分段流数量（至少为 `1`）
@@ -58,21 +65,24 @@ pub struct PureDownloadConfig {
     pub max_redirects: usize,
     /// 单分段失败最大重试次数
     pub max_retries: usize,
-    /// 可选自定义 `User-Agent`
+    /// 可选自定义 `User-Agent`（随 [`crate::pure::effect::HopOptions`] 透传给每跳请求）
     pub user_agent: Option<String>,
     /// 客户端级默认自定义请求头蓝图
     pub default_headers: HeaderPlan,
     /// 单次连接建立（含重定向响应头读取）超时时间（`None` 表示不限制）
     pub connect_timeout: Option<Duration>,
-    /// 响应体单次网络读取空闲超时时间（`None` 表示不限制）
+    /// 响应体看门狗空闲读取超时窗口（`None` 表示不限制）。
+    ///
+    /// 内核采用每流复用的看门狗定时器降低热路径定时器启停开销：若窗口初段有读入活动随后卡死，
+    /// 实际空闲触发耗时介于 `1×..2× read_timeout` 之间。
     pub read_timeout: Option<Duration>,
     /// 单分段失败后指数退避初始等待时长
     pub retry_initial_backoff: Duration,
     /// 是否先写入 `<output>.dtool.part` 并在完成后原子重命名
     pub use_part_file: bool,
-    /// HTTP 协议版本协商偏好
+    /// HTTP 协议版本协商偏好（随 [`crate::pure::effect::HopOptions`] 透传给每跳请求）
     pub http_version: HttpVersionPref,
-    /// HTTP/2 同源最大并发 TCP 连接数
+    /// HTTP/2 同源最大并发 TCP 连接数（已规范化下限为 `1`，随 [`crate::pure::effect::HopOptions`] 透传）
     pub h2_max_tcp_connections: Option<usize>,
 }
 
@@ -115,6 +125,27 @@ impl PureDownloadConfig {
     /// 纯函数规范化：确保所有 4KB 对齐尺寸、并发下限与零超时过滤满足不变量。
     pub fn normalized(&self) -> Self {
         self.clone().into_normalized()
+    }
+
+    /// 合并客户端级 [`DownloadConfig`] 与单任务 [`DownloadRequest`] 的覆盖字段并完成规范化。
+    pub fn from_config_and_request(cfg: &DownloadConfig, req: &DownloadRequest) -> Self {
+        let mut pure = Self::from(cfg);
+        if let Some(max_conns) = req.max_connections_override {
+            pure.max_connections = max_conns;
+        }
+        if let Some(min_seg) = req.min_segment_size_override {
+            pure.min_segment_size = min_seg;
+        }
+        if let Some(use_part) = req.use_part_file_override {
+            pure.use_part_file = use_part;
+        }
+        if let Some(ver) = req.http_version_override {
+            pure.http_version = ver;
+        }
+        if let Some(h2_max) = req.h2_max_tcp_connections_override {
+            pure.h2_max_tcp_connections = Some(h2_max);
+        }
+        pure.into_normalized()
     }
 }
 
@@ -220,5 +251,31 @@ mod tests {
         assert_eq!(norm.connect_timeout, None);
         assert_eq!(norm.read_timeout, None);
         assert_eq!(norm.h2_max_tcp_connections, Some(1));
+    }
+
+    #[test]
+    fn from_config_and_request_applies_overrides_and_normalizes() {
+        let cfg = DownloadConfig {
+            max_connections: 8,
+            min_segment_size: 65_536,
+            use_part_file: false,
+            http_version: HttpVersionPref::Auto,
+            h2_max_tcp_connections: None,
+            ..Default::default()
+        };
+        let req = DownloadRequest::to_file("https://example.test/a.bin", "/tmp/a.bin")
+            .unwrap()
+            .with_max_connections(0)
+            .with_min_segment_size(5000)
+            .with_part_file(true)
+            .with_http_version(HttpVersionPref::Http3)
+            .with_h2_max_tcp_connections(0);
+
+        let merged = PureDownloadConfig::from_config_and_request(&cfg, &req);
+        assert_eq!(merged.max_connections, 1);
+        assert_eq!(merged.min_segment_size, 8192);
+        assert!(merged.use_part_file);
+        assert_eq!(merged.http_version, HttpVersionPref::Http3);
+        assert_eq!(merged.h2_max_tcp_connections, Some(1));
     }
 }

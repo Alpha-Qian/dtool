@@ -926,6 +926,7 @@ where
         unsafe { (&mut *ctx.mem_pool.get()).new_buffer() }
     };
 
+    let mut interim_1xx = 0usize;
     let (head_len, status, headers, conn_close) = loop {
         let head_len = match read_head(&mut stream, &mut head_buf).await {
             Ok(n) => n,
@@ -939,6 +940,14 @@ where
         let parse_res = parse_h1_head_owned(&head_buf[..head_len]);
         match parse_res {
             Ok(None) => {
+                interim_1xx += 1;
+                if interim_1xx > crate::transport::http_methods::MAX_INTERIM_1XX {
+                    // SAFETY: 失败前归还池化缓冲区。
+                    unsafe { (&mut *ctx.mem_pool.get()).recycle_buffer(head_buf) };
+                    return Err(DownloadError::from(H1Error::BadResponse(
+                        "超过连续 1xx 临时响应上限",
+                    )));
+                }
                 // 跳过 100 / 103 等 1xx 临时响应头
                 head_buf.drain(..head_len);
                 continue;

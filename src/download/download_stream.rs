@@ -276,6 +276,7 @@ where
                 )),
                 checkpoint: reset_cp,
                 output_path: Some(output_path),
+                working_path: need_rename_part.then_some(working_path),
             }
             .into());
         }
@@ -314,6 +315,7 @@ where
             source: DownloadError::Io(e),
             checkpoint: strategy.into_data(),
             output_path: Some(output_path),
+            working_path: need_rename_part.then_some(working_path),
         }
         .into());
     }
@@ -350,6 +352,7 @@ where
                 source: DownloadError::Io(e),
                 checkpoint: strategy.into_data(),
                 output_path: Some(output_path),
+                working_path: Some(working_path),
             }
             .into());
         }
@@ -468,6 +471,7 @@ where
                         source: DownloadError::Io(e),
                         checkpoint: cp,
                         output_path: Some(output_path),
+                        working_path: need_rename_part.then_some(working_path),
                     }
                     .into());
                 }
@@ -481,6 +485,7 @@ where
                     source: DownloadError::Io(e),
                     checkpoint: cp,
                     output_path: Some(output_path),
+                    working_path: Some(working_path),
                 }
                 .into());
             }
@@ -534,6 +539,7 @@ where
                 source: err,
                 checkpoint,
                 output_path: Some(output_path),
+                working_path: need_rename_part.then_some(working_path),
             }
             .into())
         }

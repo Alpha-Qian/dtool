@@ -158,6 +158,8 @@ pub enum PureError {
     InvalidUrl { url: String, reason: String },
     #[error("远端资源校验（ETag/Last-Modified）不一致")]
     ValidatorMismatch,
+    /// 连接提前关闭（跨 H1/H2/H3 统一语义：`expected` 为本次请求或任务期望总字节数，
+    /// `actual` 为已推进接收的实际字节数）
     #[error("连接提前关闭（预期 {expected} 字节，实际仅收到 {actual} 字节）")]
     UnexpectedEof { expected: u64, actual: u64 },
     #[error("网络操作超时 ({stage})")]
@@ -407,7 +409,29 @@ impl From<PureTaskFailure> for TaskFailure {
                 source: i.source.into(),
                 checkpoint: i.checkpoint,
                 output_path: Some(i.output_path),
+                working_path: i.working_path,
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_failure_conversion_preserves_output_and_working_path() {
+        let pure_fail = PureTaskFailure::from(PureTaskInitedError {
+            source: PureError::TaskCancelled,
+            checkpoint: PackedTaskMeta::new("https://example.test/a.bin".parse().unwrap()),
+            output_path: PathBuf::from("/out/a.bin"),
+            working_path: Some(PathBuf::from("/out/a.bin.dtool.part")),
+        });
+        let legacy: TaskFailure = pure_fail.into();
+        assert_eq!(legacy.output_path(), Some(Path::new("/out/a.bin")));
+        assert_eq!(
+            legacy.working_path(),
+            Some(Path::new("/out/a.bin.dtool.part"))
+        );
     }
 }

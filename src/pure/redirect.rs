@@ -11,7 +11,8 @@ use http::Uri;
 
 use crate::headers_dsl::RequestHeaders;
 use crate::pure::effect::{
-    Effect, NetEffect, RequestId, ResponseHeadEvent, StreamId, TimerEffect, TimerId, TimerKind,
+    Effect, HopOptions, NetEffect, RequestId, ResponseHeadEvent, SendHopRequest, StreamId,
+    TimerEffect, TimerId, TimerKind,
 };
 use crate::pure::error::{PureError, PureTransportError, RedirectError};
 
@@ -244,6 +245,7 @@ pub struct RedirectMachine {
     persistent_url: Uri,
     base_headers: RequestHeaders,
     allow_idle_h1_reuse: bool,
+    hop_options: HopOptions,
     max_redirects: usize,
     redirected: usize,
     interim_1xx: usize,
@@ -259,17 +261,19 @@ impl RedirectMachine {
         url: Uri,
         headers: RequestHeaders,
         allow_idle_h1_reuse: bool,
+        hop_options: HopOptions,
         max_redirects: usize,
         req_id: RequestId,
         connect_timeout: Option<(TimerId, std::time::Duration)>,
     ) -> (Self, Vec<Effect>) {
         let mut effects = Vec::with_capacity(2);
-        effects.push(Effect::Net(NetEffect::SendHop {
+        effects.push(Effect::Net(NetEffect::SendHop(Box::new(SendHopRequest {
             req_id,
             url: url.clone(),
             headers: headers.clone(),
             allow_idle_h1_reuse,
-        }));
+            options: hop_options.clone(),
+        }))));
         let timeout_timer = connect_timeout.map(|(timer_id, duration)| {
             effects.push(Effect::Timer(TimerEffect::Start {
                 timer_id,
@@ -285,6 +289,7 @@ impl RedirectMachine {
             persistent_url: url,
             base_headers: headers,
             allow_idle_h1_reuse,
+            hop_options,
             max_redirects,
             redirected: 0,
             interim_1xx: 0,
@@ -436,12 +441,13 @@ impl RedirectMachine {
 
             let new_req = next_req_id();
             self.active_req = new_req;
-            out.push(Effect::Net(NetEffect::SendHop {
+            out.push(Effect::Net(NetEffect::SendHop(Box::new(SendHopRequest {
                 req_id: new_req,
                 url: next_url,
                 headers: effective_headers,
                 allow_idle_h1_reuse: self.allow_idle_h1_reuse,
-            }));
+                options: self.hop_options.clone(),
+            }))));
             return Some(RedirectStep::Continue);
         }
 
@@ -519,6 +525,7 @@ mod tests {
             "http://origin.test/a".parse().unwrap(),
             RequestHeaders::default(),
             false,
+            HopOptions::default(),
             5,
             RequestId(1),
             None,
@@ -553,6 +560,7 @@ mod tests {
             "http://origin.test/a".parse().unwrap(),
             RequestHeaders::default(),
             false,
+            HopOptions::default(),
             5,
             RequestId(1),
             None,
@@ -583,6 +591,7 @@ mod tests {
             "http://origin.test/a".parse().unwrap(),
             RequestHeaders::default(),
             false,
+            HopOptions::default(),
             1,
             RequestId(1),
             None,
@@ -630,6 +639,7 @@ mod tests {
             "http://origin.test/file".parse().unwrap(),
             RequestHeaders::default(),
             false,
+            HopOptions::default(),
             5,
             RequestId(1),
             Some((TimerId(9), std::time::Duration::from_secs(10))),
@@ -683,6 +693,7 @@ mod tests {
             "http://origin.test/start".parse().unwrap(),
             RequestHeaders::from_plan(plan),
             false,
+            HopOptions::default(),
             5,
             RequestId(1),
             None,
@@ -736,7 +747,7 @@ mod tests {
             .unwrap();
         assert_eq!(step2, RedirectStep::Continue);
         let next_send = out.iter().find_map(|e| match e {
-            Effect::Net(NetEffect::SendHop { headers, .. }) => Some(headers),
+            Effect::Net(NetEffect::SendHop(req)) => Some(&req.headers),
             _ => None,
         });
         let next_headers = next_send.expect("应发出第 3 跳请求");
